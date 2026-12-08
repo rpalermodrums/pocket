@@ -974,7 +974,12 @@ def _measure_overlap_lag(
     ea /= float(np.sqrt(np.sum(ea**2)) + 1e-12)
     eb /= float(np.sqrt(np.sum(eb**2)) + 1e-12)
     z = float(np.dot(ea, eb))
-    max_sh = min(14, grid_n // 4)
+    local_bpm = (win_b / max(0.1, dur_s)) * 60.0 if dur_s > 0.05 else float(tempo_bpm)
+    beat_ms = 60000.0 / max(40.0, min(260.0, local_bpm))
+    # Keep lag search strictly below one 16th-note (0.25 * beat_ms) so high-BPM breakbeats/jungle
+    # never falsely alias onto syncopated 16th-note or dotted-16th ghost hits.
+    max_search_ms = max(40.0, min(85.0, 0.21 * beat_ms))
+    max_sh = min(max(1, round(max_search_ms / 10.0)), grid_n // 4)
     bc, bl = z, 0.0
     for sh in range(-max_sh, max_sh + 1):
         c = z if sh == 0 else (float(np.dot(ea[sh:], eb[:-sh])) if sh > 0 else float(np.dot(ea[:sh], eb[-sh:])))
@@ -1138,6 +1143,7 @@ def solve_all_overlap_phases(
     tempo_curve: list | None = None,
     max_lag_ms: float = 15.0,
     step_beats: float = 4.0,
+    max_slope_pct: float = 0.015,
 ) -> list[dict]:
     """IMP-13 & IMP-30 loop_start_beat-aware two-endpoint full-overlap phase & tempo-slope solver.
 
@@ -1219,7 +1225,13 @@ def solve_all_overlap_phases(
             best_score = base_score
             best_choice: tuple[str, list[list[float]]] | None = None
             d1_s, d2_s = l1 / 1000.0, l2 / 1000.0
-            dt_candidates = [
+            half_dur_s = max(
+                0.5,
+                _beat_to_sec_local(arr_st + half, tempo_bpm, tempo_curve)
+                - _beat_to_sec_local(arr_st, tempo_bpm, tempo_curve),
+            )
+            max_dt_diff = max(0.0, float(max_slope_pct)) * half_dur_s
+            raw_dt_candidates = [
                 (-d1_s, -d2_s),
                 (+d1_s, +d2_s),
                 (-0.5 * (d1_s + d2_s), -0.5 * (d1_s + d2_s)),
@@ -1231,6 +1243,8 @@ def solve_all_overlap_phases(
                 (-d1_s, +d2_s),
                 (+d1_s, -d2_s),
             ]
+            # Reject unphysical affine slopes (> max_slope_pct local tempo distortion across overlap)
+            dt_candidates = [(a, b) for a, b in raw_dt_candidates if abs(b - a) <= max_dt_diff + 1e-6]
             for dt1, dt2 in dt_candidates:
                 cand_b = _apply_affine_overlap_shift(cur_wms, ls_b, cur_dur_b, ov, dt1, dt2, inf_b.duration - 0.005)
                 if cand_b is not None:
