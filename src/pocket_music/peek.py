@@ -14,6 +14,7 @@ from scipy import signal
 from scipy.ndimage import median_filter
 
 from pocket_music.assets import identify_audio
+from pocket_music.aural_signal import validate_preloaded_pcm
 from pocket_music.errors import PocketError
 from pocket_music.rhythm_continuity import analyze_phase_continuity, compare_grids
 
@@ -22,6 +23,7 @@ ANALYSIS_VERSION = "1.1.2"
 MAX_REGION_SECONDS = 600.0
 _RATE = 12000
 _HOP = 120
+_ONSET_MIN_SPACING_SECONDS = .075
 _PITCH_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
 
@@ -71,7 +73,7 @@ def _onsets(audio: np.ndarray, rate: int, original: np.ndarray, original_rate: i
         return [], np.zeros_like(novelty), times
     novelty /= scale
     indices, _ = signal.find_peaks(novelty, height=.07, prominence=.045,
-                                  distance=max(1, round(.075 * rate / hop)))
+                                  distance=max(1, round(_ONSET_MIN_SPACING_SECONDS * rate / hop)))
     # Refine within the original waveform using a 2 ms envelope rise. This gives
     # exact *coordinates*, not a claim that the musical attack is sample-exact.
     envelope = np.mean(original ** 2, axis=1)
@@ -468,19 +470,78 @@ def analyze_region(path: str | Path, start_seconds: float = 0, duration_seconds:
         end_frame = math.floor(np.nextafter(end * rate, np.inf))
     if end_frame <= start_frame:
         raise PocketError("Requested region contains no complete source frames")
-    try:
-        original, read_rate = sf.read(source, start=start_frame, stop=end_frame, dtype="float64", always_2d=True)
-    except (OSError, RuntimeError) as exc:
-        raise PocketError(f"Cannot read audio region: {exc}") from exc
-    if read_rate != rate or len(original) != end_frame - start_frame:
-        raise PocketError("Audio changed or region could not be read completely")
+    return _analyze_crop(source, asset, stat, start_frame, end_frame, hint, beats_per_bar,
+                         requested_seconds=None if frame_addressing else (beginning, duration))
+
+
+def _read_analysis_audio(
+    source,
+    rate,
+    start_frame,
+    end_frame,
+    *,
+    channels: int | None = None,
+    total_frames: int | None = None,
+    preloaded_pcm: tuple[np.ndarray, int] | None = None,
+):
+    """Read exact original frames plus the detector's resampled channels."""
+    if preloaded_pcm is None:
+        try:
+            original, read_rate = sf.read(source, start=start_frame, stop=end_frame, dtype="float64", always_2d=True)
+        except (OSError, RuntimeError) as exc:
+            raise PocketError(f"Cannot read audio region: {exc}") from exc
+        if read_rate != rate or len(original) != end_frame - start_frame:
+            raise PocketError("Audio changed or region could not be read completely")
+    else:
+        pcm, _ = validate_preloaded_pcm(
+            preloaded_pcm,
+            sample_rate=rate,
+            channels=channels,
+            frames=total_frames,
+            check_finite=False,
+            context="Peek region analysis",
+        )
+        if start_frame < 0 or end_frame < start_frame or end_frame > len(pcm):
+            raise PocketError("Audio changed or region could not be read completely")
+        original = np.ascontiguousarray(pcm[start_frame:end_frame], dtype=np.float64)
+        if len(original) != end_frame - start_frame:
+            raise PocketError("Audio changed or region could not be read completely")
     if not np.isfinite(original).all():
         raise PocketError("Audio region contains nonfinite samples")
-    peak = float(np.max(np.abs(original), initial=0))
-    rms = float(np.sqrt(np.mean(original ** 2)))
     analysis_rate = min(_RATE, rate)
     divisor = math.gcd(rate, analysis_rate)
     audio = signal.resample_poly(original, analysis_rate // divisor, rate // divisor, axis=0) if rate != analysis_rate else original
+    return original, audio, analysis_rate
+
+
+def _analyze_crop(
+    source,
+    asset,
+    stat,
+    start_frame,
+    end_frame,
+    hint,
+    beats_per_bar,
+    *,
+    requested_seconds=None,
+    preloaded_pcm: tuple[np.ndarray, int] | None = None,
+):
+    """Analyze validated bounds against one source identity and its pre-identification stat."""
+    rate = int(asset["sample_rate"])
+    frame_addressing = requested_seconds is None
+    beginning, duration = ((start_frame / rate, (end_frame - start_frame) / rate)
+                           if frame_addressing else requested_seconds)
+    original, audio, analysis_rate = _read_analysis_audio(
+        source,
+        rate,
+        start_frame,
+        end_frame,
+        channels=int(asset["channels"]),
+        total_frames=int(asset["frames"]),
+        preloaded_pcm=preloaded_pcm,
+    )
+    peak = float(np.max(np.abs(original), initial=0))
+    rms = float(np.sqrt(np.mean(original ** 2)))
     source_start = start_frame / rate
     actual_duration = len(original) / rate
     silent = rms < 10 ** (-70 / 20)
@@ -527,7 +588,7 @@ def analyze_region(path: str | Path, start_seconds: float = 0, duration_seconds:
         "provenance": {"analysis_version": ANALYSIS_VERSION, "deterministic": True,
                        "analysis_sample_rate": analysis_rate,
                        "parameters": {"onset_fft_size_max": 512, "onset_hop_samples_max": _HOP,
-                                      "onset_minimum_spacing_seconds": .075,
+                                      "onset_minimum_spacing_seconds": _ONSET_MIN_SPACING_SECONDS,
                                       "onset_relative_height": .07, "onset_relative_prominence": .045,
                                       "silence_rms_threshold_dbfs": -70,
                                       "tempo_autocorrelation_search_bpm": [20, 400],
