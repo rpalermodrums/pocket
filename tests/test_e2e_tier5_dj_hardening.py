@@ -1022,6 +1022,11 @@ def test_t5_imp35_quantized_preroll_and_warp_grid_preservation_without_resnap(tm
     expected_b8_t = round(8.0 * 60.0 / 130.0, 8)
     assert [expected_b8_t, 8.0] in wms
 
+    from pocket_music.dsp_adapters import discover_dsp_adapters
+
+    if not discover_dsp_adapters()["profiles"][PROFILE_LIBRUBBERBAND_MIXED_FORMANT]["available"]:
+        pytest.skip("Optional ffmpeg (librubberband) binary unavailable in this environment")
+
     # 3) End-to-end pre-warped slice + set_build_als preserves loop_start_beat == 8.0 without .aural re-snap!
     src_wav = _synth_feel_track(tmp_path / "src_126.wav", bpm=126.0, duration_sec=36.0, sr=24000)
     aural_p = tmp_path / "src_126.aural"

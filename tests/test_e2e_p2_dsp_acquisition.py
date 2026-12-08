@@ -458,7 +458,10 @@ def test_t1_f20_dsp_adapters_discovers_ffmpeg_with_soxr_and_rubberband():
 
 
 def test_t1_f20_libsoxr_28bit_resamples_preserving_high_frequency_air(tmp_path):
-    from pocket_music.dsp_adapters import resample_pcm_profile
+    from pocket_music.dsp_adapters import discover_dsp_adapters, resample_pcm_profile
+
+    if not discover_dsp_adapters()["profiles"]["libsoxr_28bit/v1"]["available"]:
+        pytest.skip("Optional ffmpeg (libsoxr) binary unavailable in this environment")
 
     sr_in = 44100
     t = np.arange(sr_in * 2, dtype=np.float64) / sr_in
@@ -473,7 +476,10 @@ def test_t1_f20_libsoxr_28bit_resamples_preserving_high_frequency_air(tmp_path):
 
 
 def test_t1_f20_librubberband_mixed_formant_stretches_tempo_preserving_pitch():
-    from pocket_music.dsp_adapters import time_stretch_pcm_profile
+    from pocket_music.dsp_adapters import discover_dsp_adapters, time_stretch_pcm_profile
+
+    if not discover_dsp_adapters()["profiles"]["librubberband_mixed_formant/v1"]["available"]:
+        pytest.skip("Optional ffmpeg (librubberband) binary unavailable in this environment")
 
     sr = 48000
     t = np.arange(sr * 3, dtype=np.float64) / sr

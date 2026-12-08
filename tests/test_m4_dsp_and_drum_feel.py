@@ -139,6 +139,12 @@ def test_catmull_rom_cubic_resample_1d_and_2d_without_binaries(monkeypatch):
 
 
 def test_resample_audio_and_warp_audio_file_roundtrip_and_no_overwrite(tmp_path):
+    profiles = discover_dsp_adapters()["profiles"]
+    if not (
+        profiles[PROFILE_LIBSOXR_28BIT]["available"]
+        and profiles[PROFILE_LIBRUBBERBAND_MIXED_FORMANT]["available"]
+    ):
+        pytest.skip("Optional ffmpeg (libsoxr/librubberband) binary unavailable in this environment")
     sr = 44100
     t = np.arange(sr * 3, dtype=np.float64) / sr
     tone = 0.35 * np.sin(2.0 * math.pi * 440.0 * t)
@@ -183,24 +189,25 @@ def test_pedalboard_effect_chain_and_validation(monkeypatch):
     t = np.arange(sr, dtype=np.float64) / sr
     pcm = np.column_stack([0.4 * np.sin(2.0 * math.pi * 60.0 * t) + 0.4 * np.sin(2.0 * math.pi * 1000.0 * t)] * 2)
 
-    out = apply_effect_profile(
-        pcm,
-        sr,
-        profile=PROFILE_PEDALBOARD_DSP,
-        chain=[{"type": "highpass", "cutoff_hz": 250.0}, {"type": "gain", "gain_db": 0.0}],
-    )
-    assert out.shape == pcm.shape
-    # 60 Hz should be heavily attenuated relative to 1000 Hz (1st-order 6 dB/oct HPF at 250 Hz -> ~12 dB down)
-    spec_in = np.abs(np.fft.rfft(pcm[:, 0]))
-    spec = np.abs(np.fft.rfft(out[:, 0]))
-    freqs = np.fft.rfftfreq(len(out), 1.0 / sr)
-    i60 = int(np.argmin(np.abs(freqs - 60.0)))
-    i1000 = int(np.argmin(np.abs(freqs - 1000.0)))
-    assert float(spec[i60]) < 0.35 * float(spec_in[i60])
-    assert float(spec[i60]) < 0.35 * float(spec[i1000])
+    if discover_dsp_adapters()["profiles"][PROFILE_PEDALBOARD_DSP]["available"]:
+        out = apply_effect_profile(
+            pcm,
+            sr,
+            profile=PROFILE_PEDALBOARD_DSP,
+            chain=[{"type": "highpass", "cutoff_hz": 250.0}, {"type": "gain", "gain_db": 0.0}],
+        )
+        assert out.shape == pcm.shape
+        # 60 Hz should be heavily attenuated relative to 1000 Hz (1st-order 6 dB/oct HPF at 250 Hz -> ~12 dB down)
+        spec_in = np.abs(np.fft.rfft(pcm[:, 0]))
+        spec = np.abs(np.fft.rfft(out[:, 0]))
+        freqs = np.fft.rfftfreq(len(out), 1.0 / sr)
+        i60 = int(np.argmin(np.abs(freqs - 60.0)))
+        i1000 = int(np.argmin(np.abs(freqs - 1000.0)))
+        assert float(spec[i60]) < 0.35 * float(spec_in[i60])
+        assert float(spec[i60]) < 0.35 * float(spec[i1000])
 
-    with pytest.raises(PocketError, match=r"(?i)(unsupported|effect)"):
-        apply_effect_profile(pcm, sr, chain=[{"type": "alien_reverb"}])
+        with pytest.raises(PocketError, match=r"(?i)(unsupported|effect)"):
+            apply_effect_profile(pcm, sr, chain=[{"type": "alien_reverb"}])
 
     monkeypatch.setitem(__import__("sys").modules, "pedalboard", None)
     with pytest.raises(PocketError, match=r"(?i)(pedalboard|unavailable|missing)"):
@@ -250,6 +257,8 @@ def test_quantized_pre_roll_beats_exact_integer_bars():
 
 
 def test_warp_slice_with_quantized_preroll_preserves_beat1_parity(tmp_path):
+    if not discover_dsp_adapters()["profiles"][PROFILE_LIBRUBBERBAND_MIXED_FORMANT]["available"]:
+        pytest.skip("Optional ffmpeg (librubberband) binary unavailable in this environment")
     sr = 48000
     src_bpm = 127.5
     play_bpm = 132.0

@@ -1811,8 +1811,12 @@ def test_t2_f19_open_staging_clamps_gain_linear_to_1_28(tmp_path):
 
 
 def test_t2_f19_pitch_preserving_warp_engages_when_delta_bpm_exceeds_0_65(tmp_path):
+    from pocket_music.dsp_adapters import discover_dsp_adapters
     from pocket_music.set_audition import set_audition_plan
     from pocket_music.set_build_als import set_build_als
+
+    if not discover_dsp_adapters()["profiles"]["librubberband_mixed_formant/v1"]["available"]:
+        pytest.skip("Optional ffmpeg (librubberband) binary unavailable in this environment")
 
     tpl = write_minimal_template_als(tmp_path / "tpl.als")
     w1 = synth_groove(

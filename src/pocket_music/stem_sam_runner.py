@@ -15,6 +15,7 @@ import platform
 import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -560,13 +561,27 @@ def _run_separate(req: dict) -> dict:
     }
 
 
+def _safe_runner_json_path(raw: str) -> str:
+    """Resolve and validate that an IPC JSON path resides inside a system temp root."""
+    tmp_root = os.path.realpath(tempfile.gettempdir())
+    mac_var_root = os.path.realpath("/var/folders")
+    full = os.path.realpath(os.path.normpath(raw))
+    if not (full.startswith(tmp_root + os.sep) or full.startswith(mac_var_root + os.sep)):
+        raise ValueError("Runner request/response path must reside inside a system temp directory")
+    return full
+
+
 def main() -> int:
     if len(sys.argv) != 3:
         return 2
-    req_path = Path(sys.argv[1])
-    resp_path = Path(sys.argv[2])
     try:
-        req = json.loads(req_path.read_text(encoding="utf-8"))
+        req_file = _safe_runner_json_path(sys.argv[1])
+        resp_file = _safe_runner_json_path(sys.argv[2])
+    except ValueError:
+        return 2
+    try:
+        with open(req_file, encoding="utf-8") as fh:
+            req = json.load(fh)
         mode = req.get("mode")
         if mode == "preflight":
             out = _run_preflight(req)
@@ -578,7 +593,8 @@ def main() -> int:
             out = {"status": "error", "error": f"Unknown mode: {mode!r}"}
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, ImportError) as exc:
         out = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
-    resp_path.write_text(json.dumps(out, sort_keys=True), encoding="utf-8")
+    with open(resp_file, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(out, sort_keys=True))
     return 0 if out.get("status") == "ok" else 1
 
 
