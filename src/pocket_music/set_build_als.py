@@ -1725,6 +1725,7 @@ def set_build_als(
     bass_mono_hz: float | None = None,
     return_fx: dict | None = None,
     auto_subdivision_pivot: bool = True,
+    auto_bar1_parity: bool = False,
     strict_energy_floor: bool = True,
     strict_tempo_fold_check: bool = False,
 ) -> dict:
@@ -1739,6 +1740,8 @@ def set_build_als(
         raise PocketError("multi_warp must be a boolean")
     if type(snap_backbeat) is not bool:
         raise PocketError("snap_backbeat must be a boolean")
+    if type(auto_bar1_parity) is not bool:
+        raise PocketError("auto_bar1_parity must be a boolean")
     if warp_step_beats != "auto" and (type(warp_step_beats) is not int or warp_step_beats < 2):
         raise PocketError("warp_step_beats must be an integer >= 2 or 'auto'")
     if staging_audio_format not in ("preserve", "wav24"):
@@ -2060,7 +2063,24 @@ def set_build_als(
         start_b = 0.0 if idx == 0 else max(0.0, cur_end - overlap_prev)
         end_b = start_b + dur_beats
         slot_bar_align = 1 if skip_aural_resnap else int(slot.get("bar_align_beats", bar_align_beats))
-        slot_bar_off = int(slot.get("bar_offset_beats", 0))
+        raw_bar_off = slot.get("bar_offset_beats")
+        if raw_bar_off == "auto" or (
+            auto_bar1_parity
+            and raw_bar_off is None
+            and slot.get("warp_markers") is None
+            and src_start_sec > 0.0
+            and slot_bar_align > 1
+        ):
+            locked_s = parity_info.get("locked_bar1_beat1_sec")
+            if locked_s is not None and clip_warps and len(clip_warps) >= 2:
+                locked_b = _sec_to_beat_on_markers(float(locked_s), clip_warps)
+                slot_bar_off = round(locked_b) % slot_bar_align
+            else:
+                slot_bar_off = int(parity_info.get("recommended_bar_offset_beats", 0)) % max(1, slot_bar_align)
+            parity_info["applied_bar_offset_beats"] = slot_bar_off
+        else:
+            slot_bar_off = int(raw_bar_off or 0)
+            parity_info["applied_bar_offset_beats"] = slot_bar_off
         clip_el, slot_play_meta = _build_clip(
             template_clip,
             clip_id=clip_id,
