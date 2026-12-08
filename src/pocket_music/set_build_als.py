@@ -244,6 +244,21 @@ def _beat_to_sec_on_markers(beat: float, markers: list[list[float]] | list[tuple
     return max(0.0, float(np.interp(beat, beats, secs)))
 
 
+def _arr_beat_to_source_sec(clip_meta: dict, arr_beat: float) -> float:
+    """Map a single arrangement beat onto source seconds, wrapping modulo loop boundaries."""
+    c_start = float(clip_meta["arr_start_beat"])
+    l_start = float(clip_meta["loop_start_beat"])
+    l_end = float(clip_meta["loop_end_beat"])
+    wms = clip_meta["warp_markers"]
+    rel = max(0.0, float(arr_beat) - c_start)
+    b_pos = l_start + rel
+    if clip_meta.get("loop_on") and l_end > l_start:
+        span = l_end - l_start
+        rem = rel % span
+        b_pos = l_end if (rel > 0.0 and rem <= 1e-6) else (l_start + rem)
+    return _beat_to_sec_on_markers(b_pos, wms)
+
+
 def _arr_span_to_source_sec(clip_meta: dict, arr_lo: float, arr_hi: float) -> tuple[float, float]:
     c_start = float(clip_meta["arr_start_beat"])
     l_start = float(clip_meta["loop_start_beat"])
@@ -302,6 +317,9 @@ def _build_clip(
     bar_offset_beats: int = 0,
     warp_mode: str | None = None,
     is_aux: bool = False,
+    is_warped: bool = True,
+    real_duration_sec: float | None = None,
+    snap_constant_tempo: bool = False,
 ):
     clip = copy.deepcopy(template_clip)
     clip.attrib["Id"] = str(clip_id)
@@ -321,7 +339,20 @@ def _build_clip(
         else:
             wm_el.attrib["Value"] = str(_WARP_MODE_MAP[warp_mode])
 
-    if warp_markers is not None:
+    unwarped_loop_start_s = 0.0
+    unwarped_loop_end_s = 0.0
+    unwarped_out_s = 0.0
+    if not is_warped:
+        eff_dur_sec = float(real_duration_sec) if real_duration_sec is not None else (dur_beats * sec_per_beat)
+        needs_loop = (src_start_sec + eff_dur_sec) > max_sec + 0.05
+        avail_sec = max(0.05, max(0.0, max_sec - src_start_sec))
+        unwarped_loop_start_s = float(src_start_sec)
+        unwarped_out_s = float(src_start_sec + eff_dur_sec)
+        unwarped_loop_end_s = float(src_start_sec + avail_sec) if needs_loop else unwarped_out_s
+        src_start_beat = unwarped_loop_start_s
+        src_end_beat = unwarped_out_s
+        raw_avail = avail_sec
+    elif warp_markers is not None:
         raw_start_beat = _sec_to_beat_on_markers(src_start_sec, warp_markers)
         # IMP-14: Sub-beat phase markers near 0.0s (first_marker_beat in [0, 1)) must NOT skip
         # forward a full 4-beat bar via ceil(first_marker_beat).
@@ -347,15 +378,32 @@ def _build_clip(
         needs_loop = src_end_beat > max_beat + 0.05
         raw_avail = max(4.0, max_beat - src_start_beat)
     else:
-        src_start_beat = src_start_sec / sec_per_beat
+        raw_start_beat = src_start_sec / sec_per_beat
+        max_beat_const = max_sec / sec_per_beat
+        if (snap_constant_tempo or int(bar_offset_beats) != 0) and int(bar_align_beats) > 1 and not (is_aux and allow_loop):
+            step = max(1, int(bar_align_beats))
+            off = int(bar_offset_beats) % step
+            snapped = round((raw_start_beat - off) / step) * step + off
+            while snapped < 0:
+                snapped += step
+            if not allow_loop and (snapped + dur_beats) > max_beat_const + 0.05:
+                while snapped - step >= 0 and (snapped + dur_beats) > max_beat_const + 0.05:
+                    snapped -= step
+                if (snapped + dur_beats) > max_beat_const + 0.05 and (raw_start_beat + dur_beats) <= max_beat_const + 0.05:
+                    snapped = max(0.0, float(raw_start_beat))
+            src_start_beat = float(snapped)
+        else:
+            src_start_beat = raw_start_beat
         src_end_beat = src_start_beat + dur_beats
-        src_end_sec = src_start_sec + dur_beats * sec_per_beat
+        src_end_sec = src_end_beat * sec_per_beat
         needs_loop = src_end_sec > max_sec + 0.02
-        raw_avail = max(4.0, max_sec / sec_per_beat - src_start_beat)
+        raw_avail = max(4.0, max_beat_const - src_start_beat)
 
     # IMP-20: Enforce exact integer-bar loop spans on allow_loop=True aux_clips (and close beat spans)
     # so looped primitives stay locked to the arrangement grid across every repeat.
-    if allow_loop and (is_aux or needs_loop):
+    if not is_warped:
+        avail_beats = raw_avail
+    elif allow_loop and (is_aux or needs_loop):
         nearest_bar4 = max(4.0, round(raw_avail / 4.0) * 4.0)
         if raw_avail >= 2.0 and abs(raw_avail - nearest_bar4) <= 1.25:
             avail_beats = float(nearest_bar4)
@@ -374,25 +422,39 @@ def _build_clip(
     clip.find("./CurrentStart").attrib["Value"] = f"{arr_start:.6f}"
     clip.find("./CurrentEnd").attrib["Value"] = f"{arr_end:.6f}"
     loop = clip.find("./Loop")
-    loop.find("./LoopStart").attrib["Value"] = f"{src_start_beat:.6f}"
-    if needs_loop:
-        loop.find("./LoopEnd").attrib["Value"] = f"{src_start_beat + avail_beats:.6f}"
-        loop.find("./LoopOn").attrib["Value"] = "true"
+    if not is_warped:
+        # Ableton Live interprets LoopStart/LoopEnd/OutMarker/HiddenLoop* in seconds when IsWarped="false".
+        loop.find("./LoopStart").attrib["Value"] = f"{unwarped_loop_start_s:.6f}"
+        loop.find("./LoopEnd").attrib["Value"] = f"{unwarped_loop_end_s:.6f}"
+        loop.find("./LoopOn").attrib["Value"] = "true" if needs_loop else "false"
+        if loop.find("./StartRelative") is not None:
+            loop.find("./StartRelative").attrib["Value"] = "0"
+        if loop.find("./OutMarker") is not None:
+            loop.find("./OutMarker").attrib["Value"] = f"{unwarped_out_s:.6f}"
+        if loop.find("./HiddenLoopStart") is not None:
+            loop.find("./HiddenLoopStart").attrib["Value"] = f"{unwarped_loop_start_s:.6f}"
+        if loop.find("./HiddenLoopEnd") is not None:
+            loop.find("./HiddenLoopEnd").attrib["Value"] = f"{unwarped_out_s:.6f}"
     else:
-        loop.find("./LoopEnd").attrib["Value"] = f"{src_end_beat:.6f}"
-        loop.find("./LoopOn").attrib["Value"] = "false"
-    if loop.find("./StartRelative") is not None:
-        loop.find("./StartRelative").attrib["Value"] = "0"
-    if loop.find("./OutMarker") is not None:
-        loop.find("./OutMarker").attrib["Value"] = f"{src_end_beat:.6f}"
-    if loop.find("./HiddenLoopStart") is not None:
-        loop.find("./HiddenLoopStart").attrib["Value"] = f"{src_start_beat:.6f}"
-    if loop.find("./HiddenLoopEnd") is not None:
-        loop.find("./HiddenLoopEnd").attrib["Value"] = f"{src_end_beat:.6f}"
+        loop.find("./LoopStart").attrib["Value"] = f"{src_start_beat:.6f}"
+        if needs_loop:
+            loop.find("./LoopEnd").attrib["Value"] = f"{src_start_beat + avail_beats:.6f}"
+            loop.find("./LoopOn").attrib["Value"] = "true"
+        else:
+            loop.find("./LoopEnd").attrib["Value"] = f"{src_end_beat:.6f}"
+            loop.find("./LoopOn").attrib["Value"] = "false"
+        if loop.find("./StartRelative") is not None:
+            loop.find("./StartRelative").attrib["Value"] = "0"
+        if loop.find("./OutMarker") is not None:
+            loop.find("./OutMarker").attrib["Value"] = f"{src_end_beat:.6f}"
+        if loop.find("./HiddenLoopStart") is not None:
+            loop.find("./HiddenLoopStart").attrib["Value"] = f"{src_start_beat:.6f}"
+        if loop.find("./HiddenLoopEnd") is not None:
+            loop.find("./HiddenLoopEnd").attrib["Value"] = f"{src_end_beat:.6f}"
 
     clip.find("./Name").attrib["Value"] = name
     if clip.find("./IsWarped") is not None:
-        clip.find("./IsWarped").attrib["Value"] = "true"
+        clip.find("./IsWarped").attrib["Value"] = "true" if is_warped else "false"
     if clip.find("./SampleVolume") is not None:
         clip.find("./SampleVolume").attrib["Value"] = f"{gain_linear:.6f}"
 
@@ -426,11 +488,20 @@ def _build_clip(
         for idx, (s_val, b_val) in enumerate(effective_warps):
             ET.SubElement(wm, "WarpMarker", {"Id": str(idx), "SecTime": f"{s_val:.8f}", "BeatTime": f"{b_val:.8f}"})
 
-    loop_end_val = src_start_beat + avail_beats if needs_loop else src_end_beat
+    loop_end_val = unwarped_loop_end_s if not is_warped else (src_start_beat + avail_beats if needs_loop else src_end_beat)
     playback_meta = {
-        "loop_start_beat": round(float(src_start_beat), 6),
+        "loop_start_beat": round(float(unwarped_loop_start_s if not is_warped else src_start_beat), 6),
         "loop_end_beat": round(float(loop_end_val), 6),
         "loop_on": bool(needs_loop),
+        "loop_coordinate_unit": "seconds" if not is_warped else "source_pulses",
+        **(
+            {
+                "loop_start_sec": round(float(unwarped_loop_start_s), 6),
+                "loop_end_sec": round(float(unwarped_loop_end_s), 6),
+            }
+            if not is_warped
+            else {}
+        ),
         "warp_markers": [[round(float(s), 8), round(float(b), 8)] for s, b in effective_warps],
         **({"warp_mode": warp_mode} if warp_mode is not None else {}),
     }
@@ -957,6 +1028,8 @@ def _measure_overlap_lag(
     win_b: float,
     tempo_bpm: float,
     tc: list | None,
+    *,
+    max_search_ms_override: float | None = None,
 ) -> tuple[float, float, float]:
     """Return `(best_lag_ms, gain_over_zero, zero_corr)` for overlap sub-window `[seg_off, seg_off + win_b]`."""
     dur_s = _beat_to_sec_local(arr_st + seg_off + win_b, tempo_bpm, tc) - _beat_to_sec_local(
@@ -978,7 +1051,10 @@ def _measure_overlap_lag(
     beat_ms = 60000.0 / max(40.0, min(260.0, local_bpm))
     # Keep lag search strictly below one 16th-note (0.25 * beat_ms) so high-BPM breakbeats/jungle
     # never falsely alias onto syncopated 16th-note or dotted-16th ghost hits.
-    max_search_ms = max(40.0, min(85.0, 0.21 * beat_ms))
+    if max_search_ms_override is not None:
+        max_search_ms = max(20.0, float(max_search_ms_override))
+    else:
+        max_search_ms = max(40.0, min(85.0, 0.21 * beat_ms))
     max_sh = min(max(1, round(max_search_ms / 10.0)), grid_n // 4)
     bc, bl = z, 0.0
     for sh in range(-max_sh, max_sh + 1):
@@ -1036,10 +1112,12 @@ def _apply_affine_overlap_shift(
         if b_recover < last_b - 1e-4:
             extra_beats.append(b_recover)
     if extra_beats:
-        existing_b = [b for _, b in work_wms]
+        orig_wms = list(work_wms)
+        existing_b = [b for _, b in orig_wms]
+        min_b, terminal_b = existing_b[0], existing_b[-1]
         for eb in extra_beats:
-            if existing_b[0] < eb < existing_b[-1] and not any(abs(b - eb) <= 1e-4 for b in existing_b):
-                es = _beat_to_sec_on_markers(eb, work_wms)
+            if min_b < eb < terminal_b and not any(abs(b - eb) <= 1e-4 for b in existing_b):
+                es = _beat_to_sec_on_markers(eb, orig_wms)
                 work_wms.append((es, eb))
                 existing_b.append(eb)
         work_wms.sort(key=lambda x: x[1])
@@ -1293,10 +1371,10 @@ def solve_all_overlap_phases(
                 prev_s["warp_markers"] = new_wms
 
         # Final two-endpoint + sub-window verification (IMP-30)
-        fl1, _fg1, _fz1 = _measure_overlap_lag(
+        fl1, fg1, fz1 = _measure_overlap_lag(
             pa, pb, prev_s, cur_s, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve
         )
-        fl2, _fg2, _fz2 = _measure_overlap_lag(
+        fl2, fg2, fz2 = _measure_overlap_lag(
             pa, pb, prev_s, cur_s, arr_st, prev_st, half, half, tempo_bpm, tempo_curve
         )
         q_lags = []
@@ -1312,14 +1390,41 @@ def solve_all_overlap_phases(
             q_worst = max(q_lags, key=abs)
             if abs(q_worst) > abs(post_worst) + 5.0:
                 post_worst = q_worst
+
+        # Diagnostic check: require positive correlation evidence and detect out-of-window
+        # genuine phase offsets (e.g., 120 ms offset when the safe window was 80 ms) so an
+        # unmeasured offset is never falsely reported as verified alignment.
+        has_corr_evidence = (fz1 + fg1) >= 0.05 and (fz2 + fg2) >= 0.05
+        out_of_window_offset = False
+        if not has_corr_evidence or fz1 < 0.08 or fz2 < 0.08:
+            dl1, dg1, dz1 = _measure_overlap_lag(
+                pa, pb, prev_s, cur_s, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve, max_search_ms_override=160.0
+            )
+            dl2, dg2, dz2 = _measure_overlap_lag(
+                pa, pb, prev_s, cur_s, arr_st, prev_st, half, half, tempo_bpm, tempo_curve, max_search_ms_override=160.0
+            )
+            if (
+                (abs(dl1) > max_lag_ms and (dz1 + dg1) >= max(0.15, (fz1 + fg1) * 1.8))
+                or (abs(dl2) > max_lag_ms and (dz2 + dg2) >= max(0.15, (fz2 + fg2) * 1.8))
+            ):
+                out_of_window_offset = True
+                if abs(dl1) > abs(post_worst):
+                    post_worst = dl1
+                if abs(dl2) > abs(post_worst):
+                    post_worst = dl2
+
         verified = bool(
-            abs(fl1) <= max_lag_ms
+            has_corr_evidence
+            and not out_of_window_offset
+            and abs(fl1) <= max_lag_ms
             and abs(fl2) <= max_lag_ms
             and abs(fl2 - fl1) <= max_lag_ms
             and (not q_lags or max(abs(q) for q in q_lags) <= max_lag_ms + 5.0)
         )
         cur_s["lag_1_ms"] = round(float(fl1), 3)
         cur_s["lag_2_ms"] = round(float(fl2), 3)
+        if out_of_window_offset:
+            cur_s["out_of_window_offset_detected"] = True
         cur_s["lag_slope_delta_ms"] = round(float(abs(fl2 - fl1)), 3)
         cur_s["post_shift_lag_ms"] = round(float(post_worst), 3)
         cur_s["overlap_phase_verified"] = verified
@@ -2064,16 +2169,23 @@ def set_build_als(
         end_b = start_b + dur_beats
         slot_bar_align = 1 if skip_aural_resnap else int(slot.get("bar_align_beats", bar_align_beats))
         raw_bar_off = slot.get("bar_offset_beats")
-        if raw_bar_off == "auto" or (
-            auto_bar1_parity
-            and raw_bar_off is None
-            and slot.get("warp_markers") is None
-            and src_start_sec > 0.0
-            and slot_bar_align > 1
-        ):
+        auto_parity_requested = bool(
+            raw_bar_off == "auto"
+            or (
+                auto_bar1_parity
+                and raw_bar_off is None
+                and slot.get("warp_markers") is None
+                and src_start_sec > 0.0
+                and slot_bar_align > 1
+            )
+        )
+        if auto_parity_requested:
             locked_s = parity_info.get("locked_bar1_beat1_sec")
             if locked_s is not None and clip_warps and len(clip_warps) >= 2:
                 locked_b = _sec_to_beat_on_markers(float(locked_s), clip_warps)
+                slot_bar_off = round(locked_b) % slot_bar_align
+            elif locked_s is not None:
+                locked_b = float(locked_s) / (60.0 / native_bpm)
                 slot_bar_off = round(locked_b) % slot_bar_align
             else:
                 slot_bar_off = int(parity_info.get("recommended_bar_offset_beats", 0)) % max(1, slot_bar_align)
@@ -2098,6 +2210,7 @@ def set_build_als(
             bar_align_beats=slot_bar_align,
             bar_offset_beats=slot_bar_off,
             warp_mode=warp_mode,
+            snap_constant_tempo=auto_parity_requested or (raw_bar_off is not None),
         )
         lane_map[deck].find("./DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events").append(clip_el)
         clip_id += 1
@@ -2417,6 +2530,7 @@ def set_build_als(
             src_start_sec = float(a_clip.get("source_start_sec", 0.0))
             native_bpm = float(a_clip.get("native_bpm", tempo_bpm))
             allow_loop = bool(a_clip.get("allow_loop", False))
+            unwarped = bool(a_clip.get("unwarped", False))
             gain_linear = float(a_clip.get("gain_linear", 0.85))
             a_warp_mode = a_clip.get("warp_mode")
             a_lpf_cuts = _validate_freq_cuts(a_clip.get("lpf_cuts"), "aux_clips.lpf_cuts")
@@ -2428,15 +2542,24 @@ def set_build_als(
 
             a_warps: list[tuple[float, float]] | None = None
             raw_warps = a_clip.get("relative_warp_markers") or a_clip.get("warp_markers")
-            if raw_warps is not None:
-                a_warps = _validate_warp_markers(raw_warps)
-            elif multi_warp and a_clip.get("aural_path"):
-                w_info = compute_beat_locked_warps(
-                    str(Path(a_clip["aural_path"]).expanduser().resolve()),
-                    nominal_bpm=native_bpm,
-                    snap_backbeat=snap_backbeat,
+            if not unwarped:
+                if raw_warps is not None:
+                    a_warps = _validate_warp_markers(raw_warps)
+                elif multi_warp and a_clip.get("aural_path"):
+                    w_info = compute_beat_locked_warps(
+                        str(Path(a_clip["aural_path"]).expanduser().resolve()),
+                        nominal_bpm=native_bpm,
+                        snap_backbeat=snap_backbeat,
+                    )
+                    a_warps = [(float(s), float(b)) for s, b in w_info["warp_markers"]]
+
+            real_dur_s: float | None = None
+            if unwarped:
+                real_dur_s = max(
+                    0.0,
+                    _beat_to_sec_local(a_end, float(tempo_bpm), validated_tempo_curve)
+                    - _beat_to_sec_local(a_start, float(tempo_bpm), validated_tempo_curve),
                 )
-                a_warps = [(float(s), float(b)) for s, b in w_info["warp_markers"]]
 
             slot_fmt = a_clip.get("staging_audio_format", staging_audio_format)
             dst_sample, media_entry = _stage_media_file(src_path, samples_dir, asset, slot_fmt)
@@ -2458,6 +2581,8 @@ def set_build_als(
                 warp_markers=a_warps,
                 warp_mode=a_warp_mode,
                 is_aux=True,
+                is_warped=not unwarped,
+                real_duration_sec=real_dur_s,
             )
             lane_map[lane].find("./DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events").append(clip_el)
             clip_id += 1
@@ -2477,6 +2602,9 @@ def set_build_als(
             if a_clip.get("hpf_hz") is not None:
                 f_hz = float(a_clip["hpf_hz"])
                 hp_pts[lane].extend([(max(0.0, a_start - 0.0625), _DEFAULT_EQ8_HPF), (a_start, f_hz), (a_end, f_hz)])
+            if a_clip.get("lpf_hz") is not None:
+                f_hz = float(a_clip["lpf_hz"])
+                lp_pts[lane].extend([(max(0.0, a_start - 0.0625), _DEFAULT_EQ8_LPF), (a_start, f_hz), (a_end, f_hz)])
             for cut in a_hpf_cuts:
                 c0 = a_start + float(cut["rel_start_beat"])
                 c1 = a_start + float(cut["rel_end_beat"])
@@ -2520,11 +2648,15 @@ def set_build_als(
                     "arr_end_beat": a_end,
                     "source_start_sec": src_start_sec,
                     "native_bpm": native_bpm,
+                    "unwarped": unwarped,
+                    "allow_loop": allow_loop,
                     "gain_linear": gain_linear,
                     "volume_linear": vol_level,
                     "fade_in_beats": fin_b,
                     "fade_out_beats": fout_b,
                     "hpf_hz": float(a_clip["hpf_hz"]) if a_clip.get("hpf_hz") is not None else None,
+                    "lpf_hz": float(a_clip["lpf_hz"]) if a_clip.get("lpf_hz") is not None else None,
+                    "hpf_cuts": list(a_hpf_cuts) if a_hpf_cuts else [],
                     "lpf_cuts": list(a_lpf_cuts) if a_lpf_cuts else [],
                     "duck_main_mids_db": duck_db,
                     "mid_gain_db": aux_mid_spec,
@@ -2623,8 +2755,8 @@ def set_build_als(
             and (abs(shift_cents_a) >= 15.0 or abs(shift_cents_b) >= 15.0)
         )
 
-        # Vocal cutoff check at outgoing swap/exit beat
-        _, cut_src_sec = _arr_span_to_source_sec(s_out, max(s_out["arr_start_beat"], cut_beat_for_vox - 4.0), cut_beat_for_vox)
+        # Vocal cutoff check at outgoing swap/exit beat (mapped independently across loop boundaries)
+        cut_src_sec = _arr_beat_to_source_sec(s_out, cut_beat_for_vox)
         body_lo_s, body_hi_s = _arr_span_to_source_sec(s_out, float(s_out["arr_start_beat"]), float(s_out["arr_end_beat"]))
         vox_chk = detect_vocal_cutoff_risk(
             src_out_path,
@@ -2712,7 +2844,16 @@ def set_build_als(
 
     aux_harmonic_pairings: list[dict] = []
     for a_obj in placed_aux:
-        a_lo_s, a_hi_s = _arr_span_to_source_sec(a_obj, a_obj["arr_start_beat"], a_obj["arr_end_beat"])
+        if a_obj.get("unwarped"):
+            a_lo_s = float(a_obj.get("source_start_sec", 0.0))
+            real_span_s = max(
+                0.5,
+                _beat_to_sec_local(float(a_obj["arr_end_beat"]), float(tempo_bpm), validated_tempo_curve)
+                - _beat_to_sec_local(float(a_obj["arr_start_beat"]), float(tempo_bpm), validated_tempo_curve),
+            )
+            a_hi_s = a_lo_s + real_span_s
+        else:
+            a_lo_s, a_hi_s = _arr_span_to_source_sec(a_obj, a_obj["arr_start_beat"], a_obj["arr_end_beat"])
         win_aux = compute_audio_span_chroma(str(dest / a_obj["collected_file"]), a_lo_s, a_hi_s)
         eff_aux_key = win_aux["top_key"] if win_aux["tonal_salient"] else (a_obj.get("top_key") or win_aux["top_key"])
         if not eff_aux_key:
