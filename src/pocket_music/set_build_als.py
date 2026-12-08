@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import gzip
 import hashlib
+import itertools
 import json
 import math
 import shutil
@@ -28,6 +29,8 @@ from .aural_harmony import (
     assess_chroma_dissonance,
     classify_harmonic_relation,
     compute_audio_span_chroma,
+    detect_vocal_cutoff_risk,
+    measure_upper_band_tonality,
     read_chroma_profile,
 )
 from .aural_signal import DROPOUT_LAYER, measure_span_loudness
@@ -51,6 +54,7 @@ _VALID_TRANSITION_MODES = (
     "tight_hat_breakbeat",
     "rotary_groove_blend",
     "breakbeat_quick_blend",
+    "melodic_cadence_handoff",
     "auto",
 )
 _WARP_MODE_MAP = {
@@ -1992,6 +1996,28 @@ def set_build_als(
                 prev_deck = placed_slots[-1]["deck"]
                 vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < start_b - 0.0625]
                 vol_pts[prev_deck].extend([(max(0.0, start_b - 0.0625), 0.85), (start_b, 0.0), (cur_end, 0.0)])
+        elif mode == "melodic_cadence_handoff":
+            # Zero pitched harmonic clash for slow/melodic/vocal tracks in distant keys:
+            # Track A finishes its phrase cleanly; Track B stays silent across Sub/Body/Mid/High
+            # until the Beat-1 cadence swap, where Track A exits cleanly and Track B opens 100%.
+            sw = start_b + (swap_beats if swap_beats > 0 else 0.5 * overlap_prev)
+            swap_arr_beat = sw
+            breath = min(2.0, max(0.5, 0.25 * max(overlap_prev, 4.0)))
+            vol_pts[deck].extend(
+                [(max(0.0, start_b - 0.0625), 0.0), (max(start_b, sw - 0.25), 0.0), (sw, 0.85)]
+            )
+            if fout_b > 0:
+                vol_pts[deck].extend([(end_b - fout_b, 0.85), (end_b, 0.0)])
+            else:
+                vol_pts[deck].append((end_b, 0.85))
+            hp_pts[deck].append((start_b, _DEFAULT_EQ8_HPF))
+            hi_pts[deck].append((start_b, 0.0))
+            if idx > 0 and overlap_prev > 0:
+                prev_deck = placed_slots[-1]["deck"]
+                vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < max(start_b, sw - breath)]
+                vol_pts[prev_deck].extend(
+                    [(max(start_b, sw - breath), 0.85), (sw, 0.0), (cur_end, 0.0)]
+                )
         elif mode == "subdivision_pivot":
             b_mid = start_b + min(8.0, 0.5 * overlap_prev) if overlap_prev >= 8.0 else start_b + 0.5 * overlap_prev
             sw = start_b + (swap_beats if swap_beats > 0 else overlap_prev)
@@ -2337,36 +2363,109 @@ def set_build_als(
     # Round-trip validation through Pocket's Thread inspector.
     thread_map = inspect_set(str(als_path))
 
+    def _instantaneous_bpm(b_q: float) -> float:
+        if not validated_tempo_curve:
+            return float(tempo_bpm)
+        if b_q <= validated_tempo_curve[0][0]:
+            return float(validated_tempo_curve[0][1])
+        for (b0, t0), (b1, t1) in itertools.pairwise(validated_tempo_curve):
+            if b_q <= b1:
+                if b1 <= b0:
+                    return float(t1)
+                return float(t0 + (t1 - t0) * ((b_q - b0) / (b1 - b0)))
+        return float(validated_tempo_curve[-1][1])
+
     harmonic_transitions: list[dict] = []
+    vocal_cutoff_warnings: list[dict] = []
     for idx in range(len(placed_slots) - 1):
         s_out = placed_slots[idx]
         s_in = placed_slots[idx + 1]
         ov_start = float(s_in["arr_start_beat"])
         ov_end = float(s_out["arr_end_beat"])
         mode = s_in["transition_mode"]
+        sw_beat = float(s_in.get("swap_arr_beat", 0.5 * (ov_start + max(ov_start, ov_end))))
         if mode in ("hardcut", "stark", "chapter_breath") or ov_end <= ov_start:
             out_lo, out_hi = _arr_span_to_source_sec(s_out, max(s_out["arr_start_beat"], ov_start - 8.0), ov_start)
             in_lo, in_hi = _arr_span_to_source_sec(s_in, ov_start, min(s_in["arr_end_beat"], ov_start + 8.0))
+            bpm_ov = _instantaneous_bpm(ov_start)
+            cut_beat_for_vox = ov_start
         else:
             out_lo, out_hi = _arr_span_to_source_sec(s_out, ov_start, ov_end)
             in_lo, in_hi = _arr_span_to_source_sec(s_in, ov_start, ov_end)
-        win_a = compute_audio_span_chroma(str(dest / s_out["collected_file"]), out_lo, out_hi)
-        win_b = compute_audio_span_chroma(str(dest / s_in["collected_file"]), in_lo, in_hi)
+            bpm_ov = _instantaneous_bpm(0.5 * (ov_start + ov_end))
+            cut_beat_for_vox = sw_beat
+
+        src_out_path = str(dest / s_out["collected_file"])
+        src_in_path = str(dest / s_in["collected_file"])
+        win_a = compute_audio_span_chroma(src_out_path, out_lo, out_hi)
+        win_b = compute_audio_span_chroma(src_in_path, in_lo, in_hi)
+        hi_a = measure_upper_band_tonality(src_out_path, out_lo, out_hi)
+        hi_b = measure_upper_band_tonality(src_in_path, in_lo, in_hi)
+
+        # Varispeed pitch-shift exposure (cents) if decoded without time-varying pitch-lock.
+        nbpm_a = max(float(s_out.get("native_bpm", tempo_bpm)), 1.0)
+        nbpm_b = max(float(s_in.get("native_bpm", tempo_bpm)), 1.0)
+        shift_cents_a = round(1200.0 * math.log2(max(bpm_ov, 1.0) / nbpm_a), 2)
+        shift_cents_b = round(1200.0 * math.log2(max(bpm_ov, 1.0) / nbpm_b), 2)
+        microtonal_detune_warning = bool(
+            ov_end > ov_start
+            and (win_a["tonal_salient"] or win_b["tonal_salient"])
+            and (abs(shift_cents_a) >= 15.0 or abs(shift_cents_b) >= 15.0)
+        )
+
+        # Vocal cutoff check at outgoing swap/exit beat
+        _, cut_src_sec = _arr_span_to_source_sec(s_out, max(s_out["arr_start_beat"], cut_beat_for_vox - 4.0), cut_beat_for_vox)
+        body_lo_s, body_hi_s = _arr_span_to_source_sec(s_out, float(s_out["arr_start_beat"]), float(s_out["arr_end_beat"]))
+        vox_chk = detect_vocal_cutoff_risk(
+            src_out_path,
+            cut_sec=cut_src_sec,
+            body_start_sec=body_lo_s,
+            body_end_sec=body_hi_s,
+        )
+        if vox_chk["vocal_cutoff_risk"]:
+            vocal_cutoff_warnings.append(
+                {
+                    "transition_id": f"T{idx + 1:02d}",
+                    "outgoing_slot_index": s_out["index"],
+                    "outgoing_label": s_out["label"],
+                    "cut_arr_beat": round(cut_beat_for_vox, 3),
+                    **vox_chk,
+                }
+            )
+
         eff_key_a = win_a["top_key"] if win_a["tonal_salient"] else (s_out.get("top_key") or win_a["top_key"])
         eff_key_b = win_b["top_key"] if win_b["tonal_salient"] else (s_in.get("top_key") or win_b["top_key"])
         if eff_key_a and eff_key_b:
             rel = classify_harmonic_relation(eff_key_a, eff_key_b)
             diss = assess_chroma_dissonance(win_a["pitch_class_profile"], win_b["pitch_class_profile"])
+            diss_varispeed = assess_chroma_dissonance(
+                win_a["pitch_class_profile"],
+                win_b["pitch_class_profile"],
+                shift_cents_a=shift_cents_a,
+                shift_cents_b=shift_cents_b,
+            )
+            has_harmonic_conflict = bool(
+                rel["relation"] in ("semitone_clash", "key_signature_clash")
+                or (rel.get("cof_distance", 0) >= 4 and rel.get("semitone_distance", 0) != 6)
+                or diss["acoustic_clash"]
+            )
+            overlapping_pitched_mode = (
+                ov_end > ov_start
+                and mode not in ("hardcut", "stark", "chapter_breath", "melodic_cadence_handoff")
+            )
             audible_clash = bool(
-                mode in ("sculpt", "harmonic_weave")
-                and ov_end > ov_start
+                overlapping_pitched_mode
                 and win_a["tonal_salient"]
                 and win_b["tonal_salient"]
-                and (
-                    rel["relation"] in ("semitone_clash", "key_signature_clash")
-                    or (rel.get("cof_distance", 0) >= 4 and rel.get("semitone_distance", 0) != 6)
-                    or diss["acoustic_clash"]
-                )
+                and has_harmonic_conflict
+            )
+            melodic_high_band_clash_risk = bool(
+                audible_clash and (hi_a["melodic_upper_band"] or hi_b["melodic_upper_band"])
+            )
+            recommended_mode = (
+                "melodic_cadence_handoff"
+                if melodic_high_band_clash_risk
+                else ("stem_handoff" if audible_clash else mode)
             )
             harmonic_transitions.append(
                 {
@@ -2384,8 +2483,19 @@ def set_build_als(
                     "window_confidence_b": win_b["tonal_confidence"],
                     "window_tonal_dbfs_b": win_b["tonal_rms_dbfs"],
                     "window_salient_b": win_b["tonal_salient"],
+                    "upper_band_tonality_a": hi_a["upper_band_tonality"],
+                    "upper_band_tonality_b": hi_b["upper_band_tonality"],
+                    "melodic_upper_band_a": hi_a["melodic_upper_band"],
+                    "melodic_upper_band_b": hi_b["melodic_upper_band"],
+                    "varispeed_pitch_shift_cents_a": shift_cents_a,
+                    "varispeed_pitch_shift_cents_b": shift_cents_b,
+                    "microtonal_detune_warning": microtonal_detune_warning,
                     "acoustic_dissonance": diss,
+                    "varispeed_dissonance": diss_varispeed,
                     "audible_clash": audible_clash,
+                    "melodic_high_band_clash_risk": melodic_high_band_clash_risk,
+                    "recommended_transition_mode": recommended_mode,
+                    "vocal_cutoff_risk": vox_chk["vocal_cutoff_risk"],
                     **rel,
                 }
             )
@@ -2469,6 +2579,7 @@ def set_build_als(
         "slots": placed_slots,
         "aux_clips": placed_aux,
         "harmonic_transitions": harmonic_transitions,
+        "vocal_cutoff_warnings": vocal_cutoff_warnings,
         "aux_harmonic_pairings": aux_harmonic_pairings,
         "thread_validation": {
             "verified": True,
