@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import shutil
@@ -38,6 +39,7 @@ _FOUR_BAND_MODES = (
     "tight_hat_breakbeat",
     "rotary_groove_blend",
     "breakbeat_quick_blend",
+    "melodic_cadence_handoff",
 )
 _DEFAULT_HPF_HZ = 32.0
 _HANDOFF_HPF_HZ = 240.0
@@ -207,6 +209,175 @@ def _time_stretch_pitch_locked(pcm: np.ndarray, sr: int, ratio: float) -> tuple[
     n_out = max(4, round(len(pcm) / ratio))
     idx = np.linspace(0.0, max(0.0, float(len(pcm) - 1)), n_out)
     return _cubic_resample_2ch(pcm, idx), "catmull_rom_cubic/v1"
+
+
+def _decode_pitch_locked_slot_span(
+    manifest_dir: Path,
+    clip_obj: dict,
+    b_sub: np.ndarray,
+    default_bpm: float,
+    sample_rate: int,
+    *,
+    gain_override: float | None = None,
+    max_segment_ratio_spread: float = 0.008,
+    min_stretch_deviation: float = 0.0035,
+) -> tuple[np.ndarray, bool, str | None, int]:
+    """Piecewise pitch-locked decoding across constant plateaus and tempo glides.
+
+    Partitions `b_sub` by instantaneous source playback speed `r = ds_src / dt` so every
+    constant-BPM solo body AND every outgoing/incoming overlap plateau is time-stretched
+    via `librubberband` (`pitch=1.0`, `formant=preserved`) at its exact local speed (`0.0 cents`),
+    and any intermediate tempo glide steps cleanly with raised-cosine crossfades keeping pitch
+    error below ~7 cents everywhere (eliminating varispeed microtonal clash across overlaps).
+    """
+    n_out = len(b_sub)
+    if n_out == 0:
+        return np.zeros((0, 2), dtype=np.float64), False, None, 0
+    rel = clip_obj.get("collected_file")
+    src = (manifest_dir / rel) if rel else None
+    if src is None or not src.is_file():
+        return np.zeros((n_out, 2), dtype=np.float64), False, None, 0
+
+    c_start = float(clip_obj["arr_start_beat"])
+    native_bpm = float(clip_obj.get("native_bpm", default_bpm))
+    src_start_sec = float(clip_obj.get("source_start_sec", 0.0))
+    sec_per_beat = 60.0 / max(native_bpm, 1.0)
+    loop_start = float(clip_obj.get("loop_start_beat", src_start_sec / sec_per_beat))
+    loop_end = float(clip_obj.get("loop_end_beat", loop_start + (float(clip_obj["arr_end_beat"]) - c_start)))
+    loop_on = bool(clip_obj.get("loop_on", False))
+    gain = float(gain_override) if gain_override is not None else float(clip_obj.get("gain_linear", 0.85))
+
+    rel_b = b_sub - c_start
+    if loop_on and loop_end > loop_start + 1e-6:
+        b_clip = loop_start + np.mod(rel_b, loop_end - loop_start)
+    else:
+        b_clip = loop_start + rel_b
+
+    info = sf.info(str(src))
+    sr_in = int(info.samplerate)
+    total_frames = int(info.frames)
+    if total_frames < 4:
+        return np.zeros((n_out, 2), dtype=np.float64), False, None, 0
+    max_sec = total_frames / float(sr_in)
+
+    wms = clip_obj.get("warp_markers")
+    if not wms or len(wms) < 2:
+        wms = [[0.0, 0.0], [max_sec, max_sec / sec_per_beat]]
+    s_src = _beat_to_sec_on_warps_vec(b_clip, wms)
+
+    # Estimate instantaneous speed ratio r = ds_src / dt in ~0.25s blocks (ignoring loop wrap jumps).
+    blk = max(64, round(0.25 * sample_rate))
+    edges = list(range(0, n_out, blk))
+    if edges[-1] != n_out:
+        edges.append(n_out)
+    blk_ratios: list[float] = []
+    for k0, k1 in itertools.pairwise(edges):
+        if k1 <= k0 + 1:
+            blk_ratios.append(1.0)
+            continue
+        ds = float(s_src[k1 - 1] - s_src[k0])
+        dt = float(k1 - 1 - k0) / float(sample_rate)
+        r = ds / max(dt, 1e-9)
+        if r <= 0.25 or r >= 4.0:
+            # Handle loop-wrap discontinuity inside block by taking median per-sample positive step
+            diffs = np.diff(s_src[k0:k1]) * float(sample_rate)
+            pos = diffs[(diffs > 0.25) & (diffs < 4.0)]
+            r = float(np.median(pos)) if len(pos) else 1.0
+        blk_ratios.append(r)
+
+    max_dev = max((abs(r - 1.0) for r in blk_ratios), default=0.0)
+    if max_dev <= min_stretch_deviation:
+        # Already within ~6 cents of native pitch everywhere — zero stretch needed.
+        warped = _decode_warped_clip_span(
+            manifest_dir,
+            clip_obj,
+            b_sub,
+            default_bpm,
+            dsp_profile="catmull_rom_cubic/v1",
+            gain_override=gain,
+        )
+        return warped, False, "bypass", 0
+
+    # Merge contiguous blocks whose speed ratio spread stays within max_segment_ratio_spread (~13c max, ~6.5c from mean).
+    segments: list[tuple[int, int, float]] = []
+    seg_i0 = edges[0]
+    seg_r_min = blk_ratios[0]
+    seg_r_max = blk_ratios[0]
+    seg_rs = [blk_ratios[0]]
+    for b_idx in range(1, len(blk_ratios)):
+        r_cur = blk_ratios[b_idx]
+        cand_min = min(seg_r_min, r_cur)
+        cand_max = max(seg_r_max, r_cur)
+        if cand_max - cand_min <= max_segment_ratio_spread:
+            seg_r_min, seg_r_max = cand_min, cand_max
+            seg_rs.append(r_cur)
+        else:
+            segments.append((seg_i0, edges[b_idx], float(np.median(seg_rs))))
+            seg_i0 = edges[b_idx]
+            seg_r_min = seg_r_max = r_cur
+            seg_rs = [r_cur]
+    segments.append((seg_i0, n_out, float(np.median(seg_rs))))
+
+    xfade_n = min(round(0.030 * sample_rate), max(64, n_out // 16))
+    out = np.zeros((n_out, 2), dtype=np.float64)
+    w_sum = np.zeros(n_out, dtype=np.float64)
+    backend_used: str | None = None
+    stretched_count = 0
+
+    for seg_idx, (k0, k1, r_seg) in enumerate(segments):
+        p0 = max(0, k0 - (xfade_n if seg_idx > 0 else 0))
+        p1 = min(n_out, k1 + (xfade_n if seg_idx + 1 < len(segments) else 0))
+        seg_s = s_src[p0:p1]
+        if len(seg_s) < 2:
+            continue
+
+        if abs(r_seg - 1.0) <= min_stretch_deviation:
+            f_pos = np.clip(seg_s * sr_in, 0.0, max(0.0, float(total_frames - 1)))
+            f_min = max(0, math.floor(float(np.min(f_pos))) - 4)
+            f_max = min(total_frames, math.ceil(float(np.max(f_pos))) + 5)
+            raw_seg, _ = sf.read(str(src), start=f_min, frames=max(1, f_max - f_min), dtype="float64", always_2d=True)
+            if raw_seg.shape[1] == 1:
+                raw_seg = np.repeat(raw_seg, 2, axis=1)
+            seg_pcm = _cubic_resample_2ch(raw_seg[:, :2], np.clip(f_pos - f_min, 0.0, max(0.0, float(len(raw_seg) - 1))))
+        else:
+            s_min_sec = float(np.min(seg_s))
+            s_max_sec = float(np.max(seg_s))
+            # Pad source read by 80 ms so rubberband transient buffers settle cleanly outside the kept span
+            pad_src_s = 0.08
+            read_s0 = max(0.0, s_min_sec - pad_src_s)
+            read_s1 = min(max_sec, s_max_sec + pad_src_s)
+            f_min = max(0, math.floor(read_s0 * sr_in))
+            f_max = min(total_frames, math.ceil(read_s1 * sr_in))
+            raw_seg, _ = sf.read(str(src), start=f_min, frames=max(4, f_max - f_min), dtype="float64", always_2d=True)
+            if raw_seg.shape[1] == 1:
+                raw_seg = np.repeat(raw_seg, 2, axis=1)
+            stretched, bk = _time_stretch_pitch_locked(raw_seg[:, :2], sr_in, r_seg)
+            backend_used = bk
+            stretched_count += 1
+            actual_read_s0 = f_min / float(sr_in)
+            actual_read_dur_s = len(raw_seg) / float(sr_in)
+            # Map each requested source timestamp `seg_s` proportionally into the stretched buffer
+            rel_frac = (seg_s - actual_read_s0) / max(actual_read_dur_s, 1e-9)
+            q_idx = np.clip(rel_frac * max(0.0, float(len(stretched) - 1)), 0.0, max(0.0, float(len(stretched) - 1)))
+            seg_pcm = _cubic_resample_2ch(stretched, q_idx)
+
+        # Raised-cosine crossfade weights across overlapping segment edges
+        w = np.ones(p1 - p0, dtype=np.float64)
+        if seg_idx > 0 and k0 > p0:
+            n_in = min(k0 - p0, len(w))
+            u = np.linspace(0.0, 1.0, n_in, dtype=np.float64)
+            w[:n_in] = 0.5 - 0.5 * np.cos(math.pi * u)
+        if seg_idx + 1 < len(segments) and p1 > k1:
+            n_out_f = min(p1 - k1, len(w))
+            u = np.linspace(0.0, 1.0, n_out_f, dtype=np.float64)
+            w[-n_out_f:] *= 0.5 + 0.5 * np.cos(math.pi * u)
+
+        out[p0:p1] += seg_pcm * w[:, None]
+        w_sum[p0:p1] += w
+
+    valid = w_sum > 1e-9
+    out[valid] /= w_sum[valid, None]
+    return out * gain, (stretched_count > 0), backend_used or "bypass", stretched_count
 
 
 def _decode_warped_clip_span(
@@ -452,6 +623,12 @@ def _apply_4band_slot_envelopes(
                 g_harm[m] = w_b3
                 g_body[m] = 0.55 * w_b3 + 0.45 * w_sw
                 g_sub[m] = w_sw
+            elif in_style == "melodic_cadence_handoff":
+                # Zero clashing pitched overlap across Sub/Body/Harm/Tops for slow/melodic distant-key pairs.
+                # Track B enters bit-pure on Beat 1 (p_sw) with a brief 0.5-beat micro-attack.
+                micro = min(0.04, 0.5 / max(in_ov, 1.0))
+                w_in = _cos_fade_in(p, max(0.0, p_sw - micro), min(1.0, p_sw + micro))
+                g_sub[m], g_body[m], g_harm[m], g_tops[m] = w_in, w_in, w_in, w_in
             elif in_style == "tight_hat_breakbeat":
                 # Bars 1-2 highs muffled (<=0.02); Bars 3-4 gentle preview (<=0.28); after swap opens to 1.0
                 p_b3 = min(0.45, 8.0 / max(in_ov, 1.0)) if in_ov >= 16.0 else 0.40
@@ -491,13 +668,27 @@ def _apply_4band_slot_envelopes(
                 ) * _cos_fade_out(p, min(0.95, p_sw + 0.10), 1.0)
                 g_tops[m] *= _cos_fade_out(p, min(0.95, p_sw + 0.08), 1.0)
             elif out_style == "subdivision_pivot":
-                # Bars 1-2: immediately darken highs (>2.8 kHz -> 0); Bar 5 Beat 1: complete exit across all bands
+                # Bars 1-2: immediately darken highs (>2.8 kHz -> 0); Bar 5 Beat 1: complete exit across all bands.
+                # When mid-carve / harmonic clash is present, clear Track A harmonics before Track B enters Bars 3-4!
                 p_exit = max(0.55, p_sw)
+                p_b3 = min(0.45, 8.0 / max(out_ov, 1.0)) if out_ov >= 16.0 else 0.40
                 g_tops[m] *= 0.0
-                g_harm[m] *= 0.25 * _cos_fade_out(p, max(0.0, p_exit - 0.05), min(1.0, p_exit + 0.02))
+                if out_has_explicit_mid:
+                    g_harm[m] *= _cos_fade_out(p, max(0.0, p_b3 - 0.12), max(0.05, p_b3))
+                else:
+                    g_harm[m] *= 0.25 * _cos_fade_out(p, max(0.0, p_exit - 0.05), min(1.0, p_exit + 0.02))
                 w_exit = _cos_fade_out(p, max(0.0, p_exit - 0.04), min(1.0, p_exit + 0.02))
                 g_body[m] *= w_exit
                 g_sub[m] *= w_exit
+            elif out_style == "melodic_cadence_handoff":
+                # Track A holds 100% clean ownership through the end of its phrase, then exits all 4 bands
+                # smoothly over a tight cadence breath right into Beat 1 (p_sw) — zero polytonal overlap!
+                breath = min(0.14, 2.0 / max(out_ov, 1.0))
+                w_out = _cos_fade_out(p, max(0.0, p_sw - breath), min(1.0, p_sw + 0.01))
+                g_sub[m] *= w_out
+                g_body[m] *= w_out
+                g_harm[m] *= w_out
+                g_tops[m] *= w_out
             elif out_style == "tight_hat_breakbeat":
                 w_sw = _cos_fade_out(p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05))
                 g_sub[m] *= w_sw
@@ -767,9 +958,14 @@ def _render_rough_preview_prints(
             if not np.any(mask):
                 continue
             b_sub = b_vec[mask]
-            pcm_sub = _decode_warped_clip_span(
-                manifest_dir, s_obj, b_sub, base_bpm, dsp_profile=dsp_profile
-            )
+            if dsp_profile == "librubberband_mixed_formant/v1":
+                pcm_sub, _, _, _ = _decode_pitch_locked_slot_span(
+                    manifest_dir, s_obj, b_sub, base_bpm, sample_rate
+                )
+            else:
+                pcm_sub = _decode_warped_clip_span(
+                    manifest_dir, s_obj, b_sub, base_bpm, dsp_profile=dsp_profile
+                )
 
             mode = s_obj.get("transition_mode", "sculpt")
             next_slot = slots[s_idx + 1] if (s_idx + 1) < len(slots) else None
@@ -1009,30 +1205,32 @@ def _render_full_set_print(
         native_bpm = float(s_obj.get("native_bpm", base_bpm))
         dur_s_play = max(0.1, (i1 - i0) / float(sample_rate))
         play_bpm = ((s_end - s_start) / dur_s_play) * 60.0
-        if abs(play_bpm - native_bpm) > 0.65 or dsp_profile == "librubberband_mixed_formant/v1":
-            rel = s_obj.get("collected_file")
-            src = (manifest_dir / rel) if rel else None
-            if src is not None and src.is_file():
-                raw_pcm, sr_raw = sf.read(str(src), always_2d=True, dtype="float64")
-                if raw_pcm.shape[1] == 1:
-                    raw_pcm = np.repeat(raw_pcm, 2, axis=1)
-                ratio = play_bpm / max(native_bpm, 1.0)
-                warped_buf, backend_used = _time_stretch_pitch_locked(raw_pcm[:, :2], int(sr_raw), ratio)
-                prewarped_cache[idx] = (warped_buf, int(sr_raw), ratio)
-                pitch_preserved = True
-                warping_backend = backend_used
-
         b_sub = b_vec[i0:i1]
-        pcm = _decode_warped_clip_span(
-            manifest_dir,
-            s_obj,
-            b_sub,
-            base_bpm,
-            dsp_profile=dsp_profile or "catmull_rom_cubic/v1",
-            gain_override=eff_g,
-            prewarped_pcm_cache=prewarped_cache,
-            slot_cache_key=idx,
-        )
+        # Use piecewise pitch-locked decoding across tempo glides & overlap plateaus whenever
+        # librubberband is requested OR any tempo deviation exceeds ~0.4% (~7 cents).
+        if dsp_profile == "librubberband_mixed_formant/v1" or abs(play_bpm - native_bpm) > 0.65 or tempo_curve:
+            pcm, seg_pitch_locked, seg_bk, _seg_n = _decode_pitch_locked_slot_span(
+                manifest_dir,
+                s_obj,
+                b_sub,
+                base_bpm,
+                sample_rate,
+                gain_override=eff_g,
+            )
+            if seg_pitch_locked:
+                pitch_preserved = True
+                warping_backend = seg_bk
+        else:
+            pcm = _decode_warped_clip_span(
+                manifest_dir,
+                s_obj,
+                b_sub,
+                base_bpm,
+                dsp_profile=dsp_profile or "catmull_rom_cubic/v1",
+                gain_override=eff_g,
+                prewarped_pcm_cache=prewarped_cache,
+                slot_cache_key=idx,
+            )
         pcm = _clamp_outlier_spikes(pcm)
 
         mode = s_obj.get("transition_mode", "sculpt")

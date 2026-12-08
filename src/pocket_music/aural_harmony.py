@@ -413,11 +413,34 @@ def classify_harmonic_relation(key_a: str, key_b: str) -> dict:
     }
 
 
-def assess_chroma_dissonance(pcp_a: list[float] | np.ndarray, pcp_b: list[float] | np.ndarray) -> dict:
+def _shift_chroma_continuous(vec: np.ndarray, shift_cents: float) -> np.ndarray:
+    """Linearly interpolate a 12-bin pitch-class distribution by a continuous cent offset."""
+    if abs(shift_cents) <= 1e-6:
+        return vec.copy()
+    semitones = float(shift_cents) / 100.0
+    base = math.floor(semitones)
+    frac = semitones - base
+    v0 = np.roll(vec, base % 12)
+    if frac <= 1e-6:
+        return v0
+    v1 = np.roll(vec, (base + 1) % 12)
+    return (1.0 - frac) * v0 + frac * v1
+
+
+def assess_chroma_dissonance(
+    pcp_a: list[float] | np.ndarray,
+    pcp_b: list[float] | np.ndarray,
+    *,
+    shift_cents_a: float = 0.0,
+    shift_cents_b: float = 0.0,
+) -> dict:
     """Measure label-free acoustic dissonance between two overlapping pitch-class distributions.
 
     Combines shared 7-note diatonic scale coverage (can both tracks live inside one diatonic
-    collection?) with excess simultaneous minor-2nd (+/- 1 semitone) clash energy.
+    collection?), excess simultaneous minor-2nd (+/- 1 semitone) clash energy, prominent
+    pitch-class semitone collisions (catching melodic semitone clashes even when each track's
+    internal diatonic roughness is high), and microtonal varispeed detuning clash when either
+    deck is shifted by a fractional semitone.
     """
     va = np.maximum(0.0, np.asarray(pcp_a, dtype=np.float64))
     vb = np.maximum(0.0, np.asarray(pcp_b, dtype=np.float64))
@@ -427,10 +450,15 @@ def assess_chroma_dissonance(pcp_a: list[float] | np.ndarray, pcp_b: list[float]
             "shared_diatonic_fit": 1.0,
             "cross_semitone_roughness": 0.0,
             "excess_roughness": 0.0,
+            "peak_semitone_clash": 0.0,
+            "relative_detune_cents": 0.0,
+            "microtonal_detune_clash": False,
             "acoustic_clash": False,
         }
-    pa = va / sa
-    pb = vb / sb
+    pa = _shift_chroma_continuous(va / sa, shift_cents_a)
+    pb = _shift_chroma_continuous(vb / sb, shift_cents_b)
+    pa = pa / max(float(np.sum(pa)), 1e-12)
+    pb = pb / max(float(np.sum(pb)), 1e-12)
     combined = 0.5 * (pa + pb)
     best_diatonic = max(float(np.dot(combined, np.roll(_MAJ_SCALE_MASK, r))) for r in range(12))
 
@@ -440,17 +468,257 @@ def assess_chroma_dissonance(pcp_a: list[float] | np.ndarray, pcp_b: list[float]
     cross_r = _rough(pa, pb)
     self_r = 0.5 * (_rough(pa, pa) + _rough(pb, pb))
     excess_r = cross_r - self_r
-    # Acoustic clash triggers when the combined harmonic content either breaks a single 7-note
-    # diatonic collection with excess minor-2nd beating OR drives heavy simultaneous minor-2nd grinding.
+
+    # Prominent pitch-class minor-2nd collision: only counts strong tonal bins (>= 0.10 share)
+    # colliding at +/- 1 semitone, catching real melodic semitone clashes masked by rich self_r.
+    peak_a = np.where(pa >= 0.10, pa, 0.0)
+    peak_b = np.where(pb >= 0.10, pb, 0.0)
+    peak_semitone_clash = _rough(peak_a, peak_b)
+
+    # Fractional-semitone (microtonal) detuning between decks (e.g., +35c to +84c from varispeed).
+    rel_shift = abs(float(shift_cents_a) - float(shift_cents_b))
+    mod_100 = rel_shift % 100.0
+    relative_detune_cents = min(mod_100, 100.0 - mod_100)
+    microtonal_detune_clash = bool(relative_detune_cents >= 18.0)
+
+    # Acoustic clash triggers on:
+    # 1. Original excess minor-2nd beating outside a diatonic collection, OR
+    # 2. Prominent minor-2nd pitch-class collisions with positive excess roughness (catches
+    #    rich melodic semitone clashes like E maj vs Eb min without false-firing on broadband percussion), OR
+    # 3. Microtonal varispeed detuning (>= 18 cents modulo 100c) between overlapping tonal decks.
     acoustic_clash = bool(
         (best_diatonic < 0.78 and excess_r > 0.035)
         or (excess_r > 0.12 and best_diatonic < 0.90)
+        or (peak_semitone_clash >= 0.085 and excess_r >= 0.012 and best_diatonic < 0.86)
+        or microtonal_detune_clash
     )
     return {
         "shared_diatonic_fit": round(best_diatonic, 4),
         "cross_semitone_roughness": round(cross_r, 4),
         "excess_roughness": round(excess_r, 4),
+        "peak_semitone_clash": round(peak_semitone_clash, 4),
+        "relative_detune_cents": round(relative_detune_cents, 2),
+        "microtonal_detune_clash": microtonal_detune_clash,
         "acoustic_clash": acoustic_clash,
+    }
+
+
+def measure_upper_band_tonality(
+    audio_path: str,
+    start_sec: float = 0.0,
+    end_sec: float | None = None,
+    *,
+    cutoff_hz: float = 2800.0,
+    max_hz: float = 7500.0,
+) -> dict:
+    """Measure harmonicity/tonality of the upper band (>2800 Hz) to distinguish pitched guitars/vocals/synths from hi-hats.
+
+    Returns median spectral tonality (1 - spectral_flatness in [cutoff_hz, max_hz]),
+    upper-band RMS in dBFS, and `melodic_upper_band` boolean. Pure signal measurement,
+    never a listening verdict.
+    """
+    p = Path(audio_path).expanduser().resolve()
+    if not p.is_file():
+        raise PocketError(f"Audio path does not exist: {audio_path}")
+    with sf.SoundFile(str(p)) as af:
+        sr = int(af.samplerate)
+        total_frames = int(af.frames)
+        f0 = max(0, min(total_frames, round(max(0.0, float(start_sec)) * sr)))
+        f1 = total_frames if end_sec is None else max(f0, min(total_frames, round(float(end_sec) * sr)))
+        if f1 - f0 < 2048 or sr < 8000:
+            return {
+                "start_sec": round(f0 / float(max(sr, 1)), 4),
+                "end_sec": round(f1 / float(max(sr, 1)), 4),
+                "cutoff_hz": float(cutoff_hz),
+                "upper_band_tonality": 0.0,
+                "upper_band_rms_dbfs": -120.0,
+                "melodic_upper_band": False,
+            }
+        af.seek(f0)
+        pcm = af.read(f1 - f0, dtype="float64", always_2d=True)
+
+    mono = np.mean(pcm, axis=1)
+    hi_edge = min(float(max_hz), sr * 0.45)
+    lo_edge = min(float(cutoff_hz), hi_edge * 0.85)
+    if lo_edge >= hi_edge - 50.0:
+        return {
+            "start_sec": round(f0 / float(sr), 4),
+            "end_sec": round(f1 / float(sr), 4),
+            "cutoff_hz": float(cutoff_hz),
+            "upper_band_tonality": 0.0,
+            "upper_band_rms_dbfs": -120.0,
+            "melodic_upper_band": False,
+        }
+    from scipy.signal import butter, sosfiltfilt
+
+    hi = sosfiltfilt(butter(4, lo_edge, btype="highpass", fs=sr, output="sos"), mono)
+    upper_rms = math.sqrt(float(np.mean(hi * hi)) + 1e-24)
+    upper_dbfs = round(20.0 * math.log10(max(upper_rms, 1e-12)), 2)
+
+    hop = 2048
+    win = np.hanning(hop)
+    freqs = np.fft.rfftfreq(hop, 1.0 / sr)
+    # Evaluate strictly above the filter transition band so HPF rolloff never lowers noise flatness.
+    eval_lo = min(hi_edge - 100.0, lo_edge * 1.15)
+    fmask = (freqs >= eval_lo) & (freqs <= hi_edge)
+    frame_specs: list[np.ndarray] = []
+    if np.any(fmask):
+        for k in range(0, len(hi) - hop + 1, hop // 2):
+            seg = hi[k : k + hop]
+            if float(np.mean(seg * seg)) < 1e-10:
+                continue
+            frame_specs.append((np.abs(np.fft.rfft(seg * win)) ** 2)[fmask] + 1e-18)
+
+    # Welch-style 4-frame power averaging drives white-noise hi-hat flatness toward ~0.82
+    # while keeping steady pitched guitar/vocal/synth harmonics razor-sharp (tonality > 0.65).
+    flats: list[float] = []
+    grp = 4
+    if len(frame_specs) >= grp:
+        for i in range(0, len(frame_specs) - grp + 1, grp):
+            avg_spec = np.mean(frame_specs[i : i + grp], axis=0)
+            gm = math.exp(float(np.mean(np.log(avg_spec))))
+            am = float(np.mean(avg_spec))
+            flats.append(gm / max(am, 1e-18))
+    elif frame_specs:
+        avg_spec = np.mean(frame_specs, axis=0)
+        gm = math.exp(float(np.mean(np.log(avg_spec))))
+        am = float(np.mean(avg_spec))
+        flats.append(gm / max(am, 1e-18))
+
+    tonality = round(max(0.0, min(1.0, 1.0 - float(np.median(flats)))), 4) if flats else 0.0
+    melodic_upper = bool(tonality >= 0.50 and upper_dbfs >= -48.0)
+    return {
+        "start_sec": round(f0 / float(sr), 4),
+        "end_sec": round(f1 / float(sr), 4),
+        "cutoff_hz": float(cutoff_hz),
+        "upper_band_tonality": tonality,
+        "upper_band_rms_dbfs": upper_dbfs,
+        "melodic_upper_band": melodic_upper,
+    }
+
+
+def detect_vocal_cutoff_risk(
+    audio_path: str,
+    *,
+    cut_sec: float,
+    body_start_sec: float = 0.0,
+    body_end_sec: float | None = None,
+    window_sec: float = 4.0,
+) -> dict:
+    """Measure center-channel vocal-band (320-3000 Hz) activity across an outgoing cut/swap point.
+
+    Detects when an outgoing track is actively carrying strong center-panned vocal-band energy
+    right up to `cut_sec` without a natural pre-cut drop-off/breath, risking a mid-phrase vocal cut.
+    Pure deterministic signal measurement; never edits audio or claims a listening verdict.
+    """
+    p = Path(audio_path).expanduser().resolve()
+    if not p.is_file():
+        raise PocketError(f"Audio path does not exist: {audio_path}")
+    with sf.SoundFile(str(p)) as af:
+        sr = int(af.samplerate)
+        total_frames = int(af.frames)
+        if total_frames < 2048 or sr < 8000:
+            return {
+                "cut_sec": round(float(cut_sec), 4),
+                "vocal_mid_dbfs": -120.0,
+                "center_dominance_db": 0.0,
+                "body_vocal_p75_dbfs": -120.0,
+                "pre_cut_drop_db": 0.0,
+                "vocal_cutoff_risk": False,
+                "reason": "insufficient_audio",
+            }
+        b0 = max(0, min(total_frames, round(max(0.0, float(body_start_sec)) * sr)))
+        b1 = (
+            total_frames
+            if body_end_sec is None
+            else max(b0, min(total_frames, round(float(body_end_sec) * sr)))
+        )
+        # Bound body read around [max(0, cut_sec - 45), min(dur, cut_sec + 12)] for speed & accuracy
+        c_f = max(0, min(total_frames, round(float(cut_sec) * sr)))
+        w_f = max(int(sr * 1.0), round(float(window_sec) * sr))
+        r0 = max(0, min(b0, c_f - int(45.0 * sr)))
+        r1 = min(total_frames, max(b1, c_f + int(4.0 * sr)))
+        # Keep memory bounded for very long recordings: max 90s span centered before cut_sec
+        if r1 - r0 > int(90.0 * sr):
+            r0 = max(0, c_f - int(80.0 * sr))
+            r1 = min(total_frames, c_f + int(10.0 * sr))
+        af.seek(r0)
+        pcm = af.read(r1 - r0, dtype="float64", always_2d=True)
+
+    if pcm.shape[1] == 1:
+        mid = pcm[:, 0]
+        side = np.zeros_like(mid)
+    else:
+        mid = 0.5 * (pcm[:, 0] + pcm[:, 1])
+        side = 0.5 * (pcm[:, 0] - pcm[:, 1])
+
+    from scipy.signal import butter, sosfiltfilt
+
+    sos_vox = butter(4, [320.0, min(3000.0, sr * 0.45)], btype="bandpass", fs=sr, output="sos")
+    vm = sosfiltfilt(sos_vox, mid)
+    vs = sosfiltfilt(sos_vox, side)
+
+    # Frame-level vocal-band RMS (0.5s hop) across body for relative reference
+    hop = max(1, int(0.5 * sr))
+    n_hops = len(vm) // hop
+    if n_hops < 2:
+        return {
+            "cut_sec": round(float(cut_sec), 4),
+            "vocal_mid_dbfs": -120.0,
+            "center_dominance_db": 0.0,
+            "body_vocal_p75_dbfs": -120.0,
+            "pre_cut_drop_db": 0.0,
+            "vocal_cutoff_risk": False,
+            "reason": "short_span",
+        }
+    hop_rms_db = 20.0 * np.log10(
+        np.sqrt(np.mean(vm[: n_hops * hop].reshape(n_hops, hop) ** 2, axis=1) + 1e-24)
+    )
+    active_hops = hop_rms_db[hop_rms_db > -55.0]
+    body_p75_db = float(np.percentile(active_hops, 75)) if len(active_hops) else -120.0
+
+    # Cut window: [cut_sec - window_sec, cut_sec + 0.5s]
+    rel_c = max(0, min(len(vm), c_f - r0))
+    win_lo = max(0, rel_c - w_f)
+    win_hi = min(len(vm), rel_c + int(0.5 * sr))
+    if win_hi <= win_lo + int(0.25 * sr):
+        return {
+            "cut_sec": round(float(cut_sec), 4),
+            "vocal_mid_dbfs": -120.0,
+            "center_dominance_db": 0.0,
+            "body_vocal_p75_dbfs": round(body_p75_db, 2),
+            "pre_cut_drop_db": 0.0,
+            "vocal_cutoff_risk": False,
+            "reason": "cut_out_of_bounds",
+        }
+
+    vm_cut_db = 20.0 * math.log10(math.sqrt(float(np.mean(vm[win_lo:win_hi] ** 2)) + 1e-24))
+    vs_cut_db = 20.0 * math.log10(math.sqrt(float(np.mean(vs[win_lo:win_hi] ** 2)) + 1e-24))
+    center_dom_db = vm_cut_db - vs_cut_db
+
+    # Compare the final 0.75s immediately straddling cut_sec against the earlier part of the window
+    tail_lo = max(win_lo, rel_c - int(0.75 * sr))
+    tail_hi = min(len(vm), rel_c + int(0.25 * sr))
+    tail_db = 20.0 * math.log10(math.sqrt(float(np.mean(vm[tail_lo:tail_hi] ** 2)) + 1e-24))
+    pre_cut_drop_db = vm_cut_db - tail_db  # positive = vocal dropped/breathed right before cut!
+
+    # Risk triggers when strong center-dominant vocal energy is active right at cut_sec
+    # (near the track's own active vocal level, >= +5.5 dB center dominance, and no >= 4.5 dB breath/drop).
+    is_active_vocal = bool(
+        vm_cut_db >= -30.0
+        and tail_db >= max(-30.0, body_p75_db - 4.0)
+        and center_dom_db >= 5.5
+        and pre_cut_drop_db < 4.5
+    )
+    return {
+        "cut_sec": round(float(cut_sec), 4),
+        "vocal_mid_dbfs": round(vm_cut_db, 2),
+        "tail_vocal_dbfs": round(tail_db, 2),
+        "center_dominance_db": round(center_dom_db, 2),
+        "body_vocal_p75_dbfs": round(body_p75_db, 2),
+        "pre_cut_drop_db": round(pre_cut_drop_db, 2),
+        "vocal_cutoff_risk": is_active_vocal,
+        "reason": "active_center_vocal_across_cut" if is_active_vocal else "clear_or_post_cadence",
     }
 
 
