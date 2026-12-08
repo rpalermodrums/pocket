@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from urllib.parse import urlparse
@@ -16,10 +18,59 @@ import soundfile as sf
 from .assets import identify_audio, sha256_file
 from .errors import PocketError
 from .spotify_bridge import _checked_plan, _new_dir
-from .stitch import _integer, _now, _seal, _text
+from .stitch import _integer, _now, _number, _seal, _text
 
 _SCHEMA = "pocket.acquisition-plan/v1"
 _COMMON = ["--ignore-config", "--no-plugin-dirs", "--no-cache-dir"]
+_MAX_SOURCE_SECONDS_WITH_SECTION = 43200.0
+_TOOL_NAMES = ("yt-dlp", "ffmpeg", "ffprobe", "deno")
+
+
+def _tool_search_dirs() -> tuple[Path, ...]:
+    return (
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+        Path.home() / ".local" / "bin",
+    )
+
+
+def _find_executable(executable: str) -> str | None:
+    if not isinstance(executable, str) or not executable.strip():
+        return None
+    if os.sep in executable or (os.altsep and os.altsep in executable):
+        candidate = Path(executable).expanduser()
+        return str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
+    found = shutil.which(executable)
+    if found:
+        return found
+    for directory in _tool_search_dirs():
+        candidate = directory / executable
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _resolve_executable(executable: str) -> str:
+    return _find_executable(executable) or executable
+
+
+def discover_external_tools() -> dict[str, str | None]:
+    """Discover optional acquisition/media executables across PATH and standard user/system bin dirs."""
+    return {name: _find_executable(name) for name in _TOOL_NAMES}
+
+
+def _yt_dlp_base(executable: str, deno_executable: str | None) -> list[str]:
+    resolved = _resolve_executable(executable)
+    args = [resolved, *_COMMON]
+    if deno_executable:
+        args.extend(["--js-runtimes", f"deno:{deno_executable}"])
+    return args
+
+
+def _format_section_seconds(value: float) -> str:
+    value = 0.0 if value == 0 else value
+    text = f"{value:.6f}".rstrip("0").rstrip(".")
+    return text or "0"
 
 
 def _url(value: str) -> str:
@@ -65,7 +116,8 @@ def discover_sources(query: str, *, limit: int = 5, executable: str = "yt-dlp") 
     _integer(limit, "limit", 1)
     if limit > 10:
         raise PocketError("Discovery limit must be at most 10")
-    info = _json_command([executable, *_COMMON, "--flat-playlist", "--skip-download",
+    deno_bin = _find_executable("deno")
+    info = _json_command([*_yt_dlp_base(executable, deno_bin), "--flat-playlist", "--skip-download",
                           "--dump-single-json", "--", f"ytsearch{limit}:{query}"])
     entries = info.get("entries")
     if not isinstance(entries, list):
@@ -98,7 +150,8 @@ def inspect_source_formats(source_url: str, *, executable: str = "yt-dlp", limit
     _integer(limit, "limit", 1)
     if limit > 64:
         raise PocketError("Format inspection limit must be at most 64")
-    info = _json_command([executable, *_COMMON, "--no-playlist", "--skip-download",
+    deno_bin = _find_executable("deno")
+    info = _json_command([*_yt_dlp_base(executable, deno_bin), "--no-playlist", "--skip-download",
                           "--dump-single-json", "--", source_url])
     if info.get("entries") is not None or info.get("is_live"):
         raise PocketError("Inspect one finite recording source")
@@ -129,6 +182,9 @@ def plan_acquisition(
     source_url: str, output_dir: str, *, version_note: str, authorization_note: str,
     expected_source_id: str | None = None, sample_rate: int | None = None,
     channels: int | None = None, format_id: str | None = None,
+    section_start_seconds: float | None = None,
+    section_end_seconds: float | None = None,
+    maximum_source_seconds: float | None = None,
 ) -> dict:
     """Seal an explicitly selected URL. None rate/channels preserves decoded source format."""
     source_url = _url(source_url)
@@ -140,6 +196,46 @@ def plan_acquisition(
             raise PocketError("sample_rate must be at most 192000")
     if channels is not None and (type(channels) is not int or channels not in (1, 2)):
         raise PocketError("Explicit channels must be 1 or 2")
+    if (section_start_seconds is None) != (section_end_seconds is None):
+        raise PocketError("Both section_start_seconds and section_end_seconds are required for bounded-section acquisition")
+    bounded_section = section_start_seconds is not None
+    section_start: float | None = None
+    section_end: float | None = None
+    if bounded_section:
+        section_start = _number(section_start_seconds, "section_start_seconds")
+        section_end = _number(section_end_seconds, "section_end_seconds")
+        section_start = 0.0 if section_start == 0 else section_start
+        section_end = 0.0 if section_end == 0 else section_end
+        if section_start < 0:
+            raise PocketError("section_start_seconds must be >= 0")
+        if section_end <= section_start:
+            raise PocketError("section_end_seconds must be greater than section_start_seconds")
+        if (
+            section_end - section_start < 1e-6
+            or _format_section_seconds(section_start) == _format_section_seconds(section_end)
+        ):
+            raise PocketError(
+                "Bounded section must span at least 1 microsecond with distinct formatted endpoints"
+            )
+        if section_end - section_start > 1800:
+            raise PocketError("Bounded section exceeds 1800-second (30-minute) acquisition bound")
+        if maximum_source_seconds is not None:
+            max_source = _number(maximum_source_seconds, "maximum_source_seconds")
+            if max_source <= 0 or max_source > _MAX_SOURCE_SECONDS_WITH_SECTION:
+                raise PocketError(f"maximum_source_seconds must be > 0 and <= {_MAX_SOURCE_SECONDS_WITH_SECTION:g}")
+            if section_end > max_source:
+                raise PocketError("section_end_seconds exceeds maximum_source_seconds")
+        else:
+            max_source = _MAX_SOURCE_SECONDS_WITH_SECTION
+    else:
+        if maximum_source_seconds is not None:
+            max_source = _number(maximum_source_seconds, "maximum_source_seconds")
+            if max_source <= 0 or max_source > 1800:
+                raise PocketError(
+                    "Full-source acquisition cannot exceed 1800 seconds; specify section_start_seconds and section_end_seconds for bounded archival excerpts"
+                )
+        else:
+            max_source = 1800.0
     plan = {"schema": _SCHEMA, "created_at": _now(), "source_url": source_url,
             "version_note": _text(version_note, "version_note", 2000),
             "authorization_note": _text(authorization_note, "authorization_note", 2000),
@@ -149,6 +245,10 @@ def plan_acquisition(
             "format_id": format_id,
             "format_policy": ("explicit inspected format; verify exact ID before download" if format_id else
                               "bestaudio/best; pin selected accessible format before download"),
+            "acquisition_mode": "bounded_section" if bounded_section else "full_source",
+            "section_start_seconds": section_start,
+            "section_end_seconds": section_end,
+            "maximum_source_seconds": max_source,
             "maximum_seconds": 1800, "maximum_original_bytes": 512 * 1024 * 1024,
             "gain_db": 0, "fades": False, "normalization": False,
             "version_identity": "unverified"}
@@ -156,7 +256,11 @@ def plan_acquisition(
     digest = _seal(folder, "plan.json", plan)
     return {"schema": "pocket.acquisition-plan-handle/v1", "plan_dir": str(folder),
             "path": str(folder / "plan.json"), "sha256": digest,
-            "status": "planned", "version_identity": "unverified"}
+            "status": "planned", "version_identity": "unverified",
+            "acquisition_mode": plan["acquisition_mode"],
+            "section_start_seconds": section_start,
+            "section_end_seconds": section_end,
+            "maximum_source_seconds": max_source}
 
 
 def _metadata(info: dict) -> dict:
@@ -226,25 +330,68 @@ def acquire_source(
     plan_folder = Path(plan_dir).expanduser().resolve()
     plan = _checked_plan(plan_folder, expected_plan_sha256, _SCHEMA)
     _url(plan["source_url"])
+    _text(plan.get("authorization_note"), "authorization_note", 2000)
+    section_start_raw = plan.get("section_start_seconds")
+    section_end_raw = plan.get("section_end_seconds")
+    bounded_section = section_start_raw is not None or section_end_raw is not None
+    section_start: float | None = None
+    section_end: float | None = None
+    if bounded_section:
+        if section_start_raw is None or section_end_raw is None:
+            raise PocketError("Bounded-section plan requires both section_start_seconds and section_end_seconds")
+        section_start = _number(section_start_raw, "section_start_seconds")
+        section_end = _number(section_end_raw, "section_end_seconds")
+        section_start = 0.0 if section_start == 0 else section_start
+        section_end = 0.0 if section_end == 0 else section_end
+        if section_start < 0 or section_end <= section_start or section_end - section_start > 1800:
+            raise PocketError("Bounded section in plan violates [0, 1800]s bounds")
+        if (
+            section_end - section_start < 1e-6
+            or _format_section_seconds(section_start) == _format_section_seconds(section_end)
+        ):
+            raise PocketError(
+                "Bounded section in plan must span at least 1 microsecond with distinct formatted endpoints"
+            )
+    raw_max = plan.get("maximum_source_seconds")
+    if raw_max is not None:
+        max_source = _number(raw_max, "maximum_source_seconds")
+        cap = _MAX_SOURCE_SECONDS_WITH_SECTION if bounded_section else 1800.0
+        if max_source <= 0 or max_source > cap:
+            raise PocketError("maximum_source_seconds in plan exceeds supported bound")
+        if bounded_section and section_end is not None and section_end > max_source:
+            raise PocketError("section_end_seconds exceeds maximum_source_seconds in plan")
+    else:
+        max_source = _MAX_SOURCE_SECONDS_WITH_SECTION if bounded_section else 1800.0
+
+    yt_dlp_bin = _resolve_executable(yt_dlp_executable)
+    ffmpeg_bin = _resolve_executable(ffmpeg_executable)
+    ffprobe_bin = _resolve_executable(ffprobe_executable)
+    deno_bin = _find_executable("deno")
+    ffmpeg_location = _find_executable(ffmpeg_executable)
+
     folder = _new_dir(output_dir)
     stage = folder / ".staging"
     stage.mkdir()
     result = {"schema": "pocket.acquisition-receipt/v1", "at": _now(),
               "plan_sha256": expected_plan_sha256, "source_url": plan["source_url"],
               "version_note": plan["version_note"], "version_identity": "unverified",
-              "authorization_note": plan["authorization_note"], "ready_for_analysis": False,
+              "authorization_note": plan["authorization_note"],
+              "acquisition_mode": "bounded_section" if bounded_section else "full_source",
+              "section": {"start_seconds": section_start, "end_seconds": section_end} if bounded_section else None,
+              "js_runtime": f"deno:{deno_bin}" if deno_bin else None,
+              "ready_for_analysis": False,
               "ready_as_requested_recording": False, "auditioned": False}
     try:
-        version = _run([yt_dlp_executable, "--ignore-config", "--version"])
+        version = _run([yt_dlp_bin, "--ignore-config", "--version"])
         if version.returncode or not version.stdout.strip():
             raise PocketError("Cannot establish yt-dlp runtime version")
         result["yt_dlp_version"] = version.stdout.strip()[:200]
-        for key, executable in (("ffmpeg_version", ffmpeg_executable), ("ffprobe_version", ffprobe_executable)):
+        for key, executable in (("ffmpeg_version", ffmpeg_bin), ("ffprobe_version", ffprobe_bin)):
             runtime = _run([executable, "-version"])
             if runtime.returncode or not runtime.stdout.strip():
                 raise PocketError("Cannot establish decoder/probe runtime version")
             result[key] = runtime.stdout.splitlines()[0][:300]
-        info = _json_command([yt_dlp_executable, *_COMMON, "--no-playlist", "--skip-download",
+        info = _json_command([*_yt_dlp_base(yt_dlp_executable, deno_bin), "--no-playlist", "--skip-download",
                               "--dump-single-json", "-f", plan.get("format_id") or "bestaudio/best",
                               "--", plan["source_url"]])
         if info.get("_type") in ("playlist", "multi_video") or info.get("entries") is not None:
@@ -256,19 +403,33 @@ def acquire_source(
         if not isinstance(info.get("id"), str) or not info["id"]:
             raise PocketError("Extractor did not establish a stable source ID")
         duration = info.get("duration")
-        if isinstance(duration, (int, float)) and (not math.isfinite(duration) or duration > 1800):
-            raise PocketError("Source exceeds 30-minute acquisition bound")
+        if not isinstance(duration, bool) and isinstance(duration, (int, float)):
+            if not math.isfinite(duration) or duration <= 0:
+                raise PocketError("Source duration is invalid")
+            if not bounded_section and duration > max_source:
+                raise PocketError("Source exceeds 30-minute acquisition bound")
+            if bounded_section and section_start is not None and section_end is not None:
+                if duration > max_source:
+                    raise PocketError("Source exceeds maximum_source_seconds acquisition bound")
+                if section_start >= duration:
+                    raise PocketError("section_start_seconds is at or beyond source duration")
+                if section_end > duration:
+                    raise PocketError("section_end_seconds exceeds source duration")
         format_id = info.get("format_id")
         if not isinstance(format_id, str) or not format_id or len(format_id) > 100:
             raise PocketError("Extractor did not establish a concrete format")
         if plan.get("format_id") is not None and format_id != plan["format_id"]:
             raise PocketError("Inspected format differs from the explicitly selected plan format")
         result["source_metadata"] = _metadata(info)
-        args = [yt_dlp_executable, *_COMMON, "--no-playlist", "--no-overwrites",
+        args = [*_yt_dlp_base(yt_dlp_executable, deno_bin), "--no-playlist", "--no-overwrites",
                 "--abort-on-unavailable-fragments", "--retries", "2", "--fragment-retries", "2",
                 "--max-filesize", "512M", "--socket-timeout", "25", "--write-info-json",
-                "--no-progress", "-f", format_id, "-o", str(stage / "original.%(ext)s"),
-                "--", plan["source_url"]]
+                "--no-progress", "-f", format_id]
+        if ffmpeg_location:
+            args.extend(["--ffmpeg-location", ffmpeg_location])
+        if bounded_section and section_start is not None and section_end is not None:
+            args.extend(["--download-sections", f"*{_format_section_seconds(section_start)}-{_format_section_seconds(section_end)}"])
+        args.extend(["-o", str(stage / "original.%(ext)s"), "--", plan["source_url"]])
         downloaded = _run(args, timeout=600)
         # Store only diagnostic status, never potentially signed URL/error text from subprocesses.
         result["download_exit_code"] = downloaded.returncode
@@ -290,7 +451,7 @@ def acquire_source(
         if (not isinstance(downloaded_info, dict) or downloaded_info.get("id") != info.get("id")
                 or downloaded_info.get("format_id") != format_id):
             raise PocketError("Downloaded source/format differs from inspected candidate")
-        probe = _probe(original, ffprobe_executable)
+        probe = _probe(original, ffprobe_bin)
         original_hash = sha256_file(original)
         decoded = stage / "decoded.wav"
         conversion = ["-ar", str(plan["sample_rate"])] if plan["sample_rate"] is not None else []
@@ -301,7 +462,7 @@ def acquire_source(
         packet_framed_opus = (probe["codec"] == "opus"
                              and probe["container"] in ("matroska,webm", "matroska", "webm"))
         input_options = ["-fflags", "+noparse+nofillin"] if packet_framed_opus else []
-        args = [ffmpeg_executable, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+        args = [ffmpeg_bin, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
                 "-err_detect", "explode", *input_options, "-n", "-i", str(original), "-map", "0:a:0", "-vn",
                 *conversion, "-c:a", "pcm_f32le", str(decoded)]
         result["decode_configuration"] = ("packet_framed_matroska_opus_v1" if packet_framed_opus

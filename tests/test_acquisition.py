@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import functools
+import hashlib
 import http.server
 import json
+import math
 import shutil
 import subprocess
 import threading
@@ -235,3 +237,252 @@ def test_real_ytdlp_generated_http_audio(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
+
+
+def test_tool_discovery_minimal_path_resolves_fallback_dirs(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(acq.shutil, "which", lambda _name: None)
+    local_bin = tmp_path / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    for name in ("yt-dlp", "ffmpeg", "ffprobe", "deno"):
+        exe = local_bin / name
+        exe.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        exe.chmod(0o755)
+    monkeypatch.setattr(acq, "_tool_search_dirs", lambda: (local_bin,))
+
+    tools = acq.discover_external_tools()
+    assert tools == {name: str(local_bin / name) for name in ("yt-dlp", "ffmpeg", "ffprobe", "deno")}
+
+    runner = FixtureRunner(tmp_path)
+    monkeypatch.setattr(acq, "_run", runner)
+    runner.info["entries"] = [{"id": "fixture", "title": "Generated test", "webpage_url": "https://example.org/fixture", "duration": 10}]
+    disc = acq.discover_sources("synth", limit=1)
+    assert len(disc["candidates"]) == 1
+    assert runner.calls[0][0] == str(local_bin / "yt-dlp")
+    assert "--js-runtimes" in runner.calls[0]
+    assert f"deno:{local_bin / 'deno'}" in runner.calls[0]
+
+    runner.info.pop("entries")
+    runner.calls.clear()
+    fmts = acq.inspect_source_formats("https://example.org/audio")
+    assert fmts["source"]["id"] == "fixture"
+    assert runner.calls[0][0] == str(local_bin / "yt-dlp")
+    assert f"deno:{local_bin / 'deno'}" in runner.calls[0]
+
+    runner.calls.clear()
+    res = execute(tmp_path, planned(tmp_path))
+    assert res["status"] == "completed"
+    dl_cmd = next(c for c in runner.calls if "--write-info-json" in c)
+    assert dl_cmd[0] == str(local_bin / "yt-dlp")
+    assert "--ffmpeg-location" in dl_cmd
+    assert dl_cmd[dl_cmd.index("--ffmpeg-location") + 1] == str(local_bin / "ffmpeg")
+    assert f"deno:{local_bin / 'deno'}" in dl_cmd
+    probe_cmd = next(c for c in runner.calls if "-show_streams" in c)
+    assert probe_cmd[0] == str(local_bin / "ffprobe")
+    dec_cmd = next(c for c in runner.calls if "-c:a" in c)
+    assert dec_cmd[0] == str(local_bin / "ffmpeg")
+
+
+def test_tool_discovery_omits_deno_when_absent_and_preserves_explicit_path(tmp_path, monkeypatch):
+    custom = tmp_path / "custom-yt-dlp"
+    custom.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    custom.chmod(0o755)
+    calls = []
+
+    def _run(args, *, timeout=180):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, json.dumps({"entries": []}), "")
+
+    monkeypatch.setattr(acq, "_run", _run)
+
+    def _find_no_deno(name):
+        if name == "deno":
+            return None
+        if "/" in name:
+            p = Path(name)
+            return str(p) if p.is_file() else None
+        return None
+
+    monkeypatch.setattr(acq, "_find_executable", _find_no_deno)
+    acq.discover_sources("synth", limit=1, executable=str(custom))
+    assert calls[0][0] == str(custom)
+    assert "--js-runtimes" not in calls[0]
+
+
+def test_bounded_section_plan_and_acquire_long_archival_source(tmp_path, monkeypatch):
+    runner = FixtureRunner(tmp_path)
+    runner.info["duration"] = 5220  # 87-minute archival recording
+    monkeypatch.setattr(acq, "_run", runner)
+
+    handle = planned(tmp_path, section_start_seconds=600.0, section_end_seconds=720.0)
+    assert handle["acquisition_mode"] == "bounded_section"
+    assert handle["section_start_seconds"] == 600.0
+    assert handle["section_end_seconds"] == 720.0
+
+    result = execute(tmp_path, handle)
+    assert result["status"] == "completed"
+    assert result["acquisition_mode"] == "bounded_section"
+    assert result["section"] == {"start_seconds": 600.0, "end_seconds": 720.0}
+    assert result["original"]["sha256"] == sha256_file(runner.source)
+
+    dl_cmd = next(c for c in runner.calls if "--write-info-json" in c)
+    assert "--download-sections" in dl_cmd
+    assert dl_cmd[dl_cmd.index("--download-sections") + 1] == "*600-720"
+    assert "--force-keyframes-at-cuts" not in dl_cmd
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"section_start_seconds": 60.0},
+    {"section_end_seconds": 120.0},
+    {"section_start_seconds": -1.0, "section_end_seconds": 60.0},
+    {"section_start_seconds": 100.0, "section_end_seconds": 100.0},
+    {"section_start_seconds": 200.0, "section_end_seconds": 100.0},
+    {"section_start_seconds": 100.0, "section_end_seconds": 1901.0},
+    {"section_start_seconds": float("nan"), "section_end_seconds": 60.0},
+    {"section_start_seconds": True, "section_end_seconds": 60.0},
+    {"section_start_seconds": 60.0, "section_end_seconds": 120.0, "maximum_source_seconds": 100.0},
+    {"maximum_source_seconds": 2400.0},
+])
+def test_bounded_section_plan_refusals(tmp_path, kwargs):
+    out = tmp_path / "bad_plan"
+    with pytest.raises(PocketError):
+        planned(tmp_path, **kwargs)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("duration,s0,s1,reason_substr", [
+    (50000, 60.0, 120.0, "maximum_source_seconds"),
+    (100, 100.0, 150.0, "at or beyond"),
+    (100, 60.0, 120.0, "exceeds source duration"),
+])
+def test_bounded_section_acquire_refusals(tmp_path, monkeypatch, duration, s0, s1, reason_substr):
+    runner = FixtureRunner(tmp_path)
+    runner.info["duration"] = duration
+    monkeypatch.setattr(acq, "_run", runner)
+    handle = planned(tmp_path, section_start_seconds=s0, section_end_seconds=s1)
+    result = execute(tmp_path, handle)
+    assert result["status"] == "failed"
+    assert reason_substr in result["reason"]
+    assert not any("--write-info-json" in c for c in runner.calls)
+
+
+def test_bounded_section_formats_negative_zero_and_sub_ms_spans(tmp_path, monkeypatch):
+    assert acq._format_section_seconds(-0.0) == "0"
+    assert acq._format_section_seconds(10.0001) == "10.0001"
+    assert acq._format_section_seconds(10.0002) == "10.0002"
+
+    runner = FixtureRunner(tmp_path)
+    runner.info["duration"] = 300
+    monkeypatch.setattr(acq, "_run", runner)
+
+    h_neg_zero = acq.plan_acquisition(
+        "https://example.org/fixture.wav",
+        str(tmp_path / "plan_neg_zero"),
+        version_note="Generated fixture; no recording edition inferred",
+        authorization_note="Generated test audio",
+        expected_source_id="fixture",
+        section_start_seconds=-0.0,
+        section_end_seconds=10.0,
+    )
+    assert h_neg_zero["section_start_seconds"] == 0.0
+    assert math.copysign(1.0, h_neg_zero["section_start_seconds"]) == 1.0
+    plan_text = Path(h_neg_zero["path"]).read_text(encoding="utf-8")
+    assert '"section_start_seconds": -0.0' not in plan_text
+    plan_data = json.loads(plan_text)
+    assert math.copysign(1.0, plan_data["section_start_seconds"]) == 1.0
+    res_neg_zero = acq.acquire_source(
+        h_neg_zero["plan_dir"],
+        expected_plan_sha256=h_neg_zero["sha256"],
+        output_dir=str(tmp_path / "out_neg_zero"),
+    )
+    assert res_neg_zero["status"] == "completed"
+    assert math.copysign(1.0, res_neg_zero["section"]["start_seconds"]) == 1.0
+    dl_neg_zero = next(c for c in runner.calls if "--write-info-json" in c)
+    assert dl_neg_zero[dl_neg_zero.index("--download-sections") + 1] == "*0-10"
+
+    runner.calls.clear()
+    h_sub_ms = acq.plan_acquisition(
+        "https://example.org/fixture.wav",
+        str(tmp_path / "plan_sub_ms"),
+        version_note="Generated fixture; no recording edition inferred",
+        authorization_note="Generated test audio",
+        expected_source_id="fixture",
+        section_start_seconds=10.0001,
+        section_end_seconds=10.0002,
+    )
+    res_sub_ms = acq.acquire_source(
+        h_sub_ms["plan_dir"],
+        expected_plan_sha256=h_sub_ms["sha256"],
+        output_dir=str(tmp_path / "out_sub_ms"),
+    )
+    assert res_sub_ms["status"] == "completed"
+    dl_sub_ms = next(c for c in runner.calls if "--write-info-json" in c)
+    assert dl_sub_ms[dl_sub_ms.index("--download-sections") + 1] == "*10.0001-10.0002"
+
+
+@pytest.mark.parametrize("s0,s1", [
+    (0.0, 1e-7),
+    (-0.0, 4e-7),
+    (10.0, 10.0000004),
+])
+def test_bounded_section_rejects_collapsed_or_sub_microsecond_spans(tmp_path, monkeypatch, s0, s1):
+    bad_plan_dir = tmp_path / "bad_plan"
+    with pytest.raises(PocketError, match="distinct formatted endpoints"):
+        acq.plan_acquisition(
+            "https://example.org/fixture.wav",
+            str(bad_plan_dir),
+            version_note="Generated fixture; no recording edition inferred",
+            authorization_note="Generated test audio",
+            expected_source_id="fixture",
+            section_start_seconds=s0,
+            section_end_seconds=s1,
+        )
+    assert not bad_plan_dir.exists()
+
+    # Forged sealed plan with valid SHA-256 must also be refused before creating output_dir or running subprocesses.
+    base_handle = planned(tmp_path, section_start_seconds=0.0, section_end_seconds=10.0)
+    plan_path = Path(base_handle["path"])
+    forged = json.loads(plan_path.read_text(encoding="utf-8"))
+    forged["section_start_seconds"] = s0
+    forged["section_end_seconds"] = s1
+    encoded = (json.dumps(forged, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    plan_path.write_bytes(encoded)
+    forged_sha = hashlib.sha256(encoded).hexdigest()
+    plan_path.with_suffix(".json.sha256").write_text(f"{forged_sha}\n", encoding="utf-8")
+
+    monkeypatch.setattr(acq, "_run", lambda *a, **k: pytest.fail("Must not run subprocess for collapsed section"))
+    forged_out = tmp_path / "forged_out"
+    with pytest.raises(PocketError, match="distinct formatted endpoints"):
+        acq.acquire_source(
+            base_handle["plan_dir"],
+            expected_plan_sha256=forged_sha,
+            output_dir=str(forged_out),
+        )
+    assert not forged_out.exists()
+
+
+def test_forged_plan_normalizes_negative_zero_in_acquire_source(tmp_path, monkeypatch):
+    runner = FixtureRunner(tmp_path)
+    runner.info["duration"] = 300
+    monkeypatch.setattr(acq, "_run", runner)
+
+    base_handle = planned(tmp_path, section_start_seconds=0.0, section_end_seconds=10.0)
+    plan_path = Path(base_handle["path"])
+    forged = json.loads(plan_path.read_text(encoding="utf-8"))
+    forged["section_start_seconds"] = -0.0
+    encoded = (json.dumps(forged, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    plan_path.write_bytes(encoded)
+    forged_sha = hashlib.sha256(encoded).hexdigest()
+    plan_path.with_suffix(".json.sha256").write_text(f"{forged_sha}\n", encoding="utf-8")
+
+    result = acq.acquire_source(
+        base_handle["plan_dir"],
+        expected_plan_sha256=forged_sha,
+        output_dir=str(tmp_path / "out_forged_neg_zero"),
+    )
+    assert result["status"] == "completed"
+    assert math.copysign(1.0, result["section"]["start_seconds"]) == 1.0
+    receipt_text = Path(result["path"]).read_text(encoding="utf-8")
+    assert '"start_seconds": -0.0' not in receipt_text
+

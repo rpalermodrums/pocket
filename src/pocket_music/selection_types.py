@@ -25,6 +25,15 @@ class MusicalProfile(TypedDict, total=False):
     vocal_density: float | None
     notes: str | None
     provenance: Literal["user", "agent_hypothesis", "measured"]
+    sub_bass_weight: float | None
+    spectral_centroid: float | None
+    syncopation: float | None
+    intro_chroma: list[float] | None
+    outro_chroma: list[float] | None
+    integrated_lufs: float | None
+    crest_factor_db: float | None
+    tonal_confidence: float | None
+    modulation_detected: bool | None
 
 
 class SourceRegion(TypedDict):
@@ -53,6 +62,25 @@ class BagTrackInput(TypedDict):
     regions: NotRequired[list[SourceRegion] | None]
 
 
+class AuralBagTrackInput(TypedDict):
+    __pydantic_config__ = {"extra": "forbid"}  # noqa: RUF012 - Reject misspelled constraints at transport boundary
+    track_id: str
+    title: str
+    artists: list[str]
+    spotify_uri: NotRequired[str | None]
+    album: NotRequired[str | None]
+    duration_seconds: NotRequired[float | None]
+    explicit: NotRequired[bool]
+    available: NotRequired[bool]
+    catalog_source: NotRequired[Literal["spotify_ui", "spotify_api", "user_list", "local_manifest"]]
+    local_path: NotRequired[str | None]
+    expected_audio_sha256: NotRequired[str | None]
+    version_note: NotRequired[str | None]
+    profile: NotRequired[MusicalProfile | None]
+    regions: NotRequired[list[SourceRegion] | None]
+    aural_path: NotRequired[str | None]
+
+
 class SelectionIntent(TypedDict, total=False):
     __pydantic_config__ = {"extra": "forbid"}  # noqa: RUF012 - Reject misspelled constraints at transport boundary
     setting: Literal["warm_up", "peak_time", "after_hours", "open"]
@@ -64,6 +92,16 @@ class SelectionIntent(TypedDict, total=False):
     require_local_audio: bool
     avoid_track_ids: list[str]
     avoid_pairs: list[list[str]]
+    harmonic_character: Literal["consonant", "modal_jazz", "monk_tension"] | None
+    target_bpm: float | None
+
+
+class ChapterWaypoint(TypedDict):
+    __pydantic_config__ = {"extra": "forbid"}  # noqa: RUF012 - Reject misspelled constraints at transport boundary
+    track_id: str
+    position: NotRequired[int | None]
+    route_progress: NotRequired[float | None]
+    label: NotRequired[str | None]
 
 
 class SetBrief(TypedDict, total=False):
@@ -78,6 +116,11 @@ class SetBrief(TypedDict, total=False):
     intent: SelectionIntent
     performance_fraction: float
     overlap_seconds: float
+    opener_track_id: str | None
+    closer_track_id: str | None
+    chapter_waypoints: list[ChapterWaypoint | str] | None
+    tempo_arc: Literal["climb", "arch", "monotonic_descent"] | None
+    harmonic_character: Literal["consonant", "modal_jazz", "monk_tension"] | None
 
 
 class PlanHandle(TypedDict):
