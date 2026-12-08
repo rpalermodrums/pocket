@@ -1,0 +1,1626 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Fast transition-window audition loop bridging set_build_als, aural_handoff_batch, and branch diffs."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+from scipy.signal import butter, fftconvolve, sosfilt, sosfiltfilt
+
+from .assets import identify_audio, sha256_file
+from .aural_handoff import aural_handoff_batch
+from .errors import PocketError
+
+PLAN_SCHEMA = "pocket.set-audition-plan/v1"
+REVIEW_SCHEMA = "pocket.set-audition-review/v1"
+HANDOFF_MANIFEST_SCHEMA = "pocket.aural-handoff-manifest/v1"
+_VALID_BAND_PROFILES = ("v1", "four_band")
+_VALID_STAGING_MODES = ("default", "open_master")
+_VALID_DSP_PROFILES = (
+    "catmull_rom_cubic/v1",
+    "libsoxr_28bit/v1",
+    "librubberband_mixed_formant/v1",
+    "pedalboard_dsp/v1",
+)
+_FOUR_BAND_MODES = (
+    "harmonic_weave",
+    "stem_handoff",
+    "chapter_breath",
+    "subdivision_pivot",
+    "tight_hat_breakbeat",
+    "rotary_groove_blend",
+    "breakbeat_quick_blend",
+)
+_DEFAULT_HPF_HZ = 32.0
+_HANDOFF_HPF_HZ = 240.0
+
+
+def _text(value, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise PocketError(f"set_audition {name} must be a nonempty string")
+    return value
+
+
+def _seg_seconds(b0: float, bpm0: float, b1: float, bpm1: float, b_end: float) -> float:
+    """Exact analytic integral of 60 / bpm(b) over [b0, b_end] for linear BPM between (b0, bpm0) and (b1, bpm1)."""
+    if b_end <= b0:
+        return 0.0
+    span = b1 - b0
+    if span <= 1e-9 or abs(bpm1 - bpm0) < 1e-6:
+        return (b_end - b0) * (60.0 / max(bpm0, 1.0))
+    frac = (b_end - b0) / span
+    bpm_end = bpm0 + (bpm1 - bpm0) * frac
+    slope = (bpm1 - bpm0) / span
+    return 60.0 * math.log(max(bpm_end, 1.0) / max(bpm0, 1.0)) / slope
+
+
+def _beat_to_sec(beat: float, base_bpm: float, tempo_curve: list | None) -> float:
+    """Integrate piecewise-linear tempo_curve (or constant base_bpm) to seconds."""
+    if beat <= 0.0:
+        return 0.0
+    if not tempo_curve:
+        return beat * (60.0 / base_bpm)
+    pts = sorted((float(b), float(bpm)) for b, bpm in tempo_curve)
+    if pts[0][0] > 0.0:
+        pts.insert(0, (0.0, base_bpm))
+    total_sec = 0.0
+    prev_b, prev_bpm = pts[0]
+    for cur_b, cur_bpm in pts[1:]:
+        if cur_b >= beat:
+            total_sec += _seg_seconds(prev_b, prev_bpm, cur_b, cur_bpm, beat)
+            return total_sec
+        total_sec += _seg_seconds(prev_b, prev_bpm, cur_b, cur_bpm, cur_b)
+        prev_b, prev_bpm = cur_b, cur_bpm
+    if beat > prev_b:
+        total_sec += (beat - prev_b) * (60.0 / max(prev_bpm, 1.0))
+    return total_sec
+
+
+def _window_beat_vector(
+    win_start_b: float,
+    win_end_b: float,
+    win_frames: int,
+    base_bpm: float,
+    tempo_curve: list | None,
+) -> np.ndarray:
+    """Build exact per-sample Arrangement beat coordinates across [win_start_b, win_end_b]."""
+    if win_frames <= 1:
+        return np.array([win_start_b], dtype=np.float64)
+    if not tempo_curve:
+        return np.linspace(win_start_b, win_end_b, win_frames, endpoint=False, dtype=np.float64)
+    n_grid = max(64, math.ceil((win_end_b - win_start_b) * 4.0) + 1)
+    b_grid = np.linspace(win_start_b, win_end_b, n_grid, dtype=np.float64)
+    s_grid = np.array([_beat_to_sec(float(b), base_bpm, tempo_curve) for b in b_grid], dtype=np.float64)
+    t_samples = np.linspace(s_grid[0], s_grid[-1], win_frames, endpoint=False, dtype=np.float64)
+    return np.interp(t_samples, s_grid, b_grid)
+
+
+def _beat_to_sec_on_warps_vec(b_clip: np.ndarray, warp_markers: list) -> np.ndarray:
+    secs = np.array([float(m[0]) for m in warp_markers], dtype=np.float64)
+    beats = np.array([float(m[1]) for m in warp_markers], dtype=np.float64)
+    out = np.interp(b_clip, beats, secs)
+    lo_mask = b_clip < beats[0]
+    if np.any(lo_mask):
+        slope0 = (secs[1] - secs[0]) / max(beats[1] - beats[0], 1e-9)
+        out[lo_mask] = secs[0] + (b_clip[lo_mask] - beats[0]) * slope0
+    hi_mask = b_clip > beats[-1]
+    if np.any(hi_mask):
+        slope1 = (secs[-1] - secs[-2]) / max(beats[-1] - beats[-2], 1e-9)
+        out[hi_mask] = secs[-1] + (b_clip[hi_mask] - beats[-1]) * slope1
+    return np.maximum(0.0, out)
+
+
+def _cubic_resample_2ch(pcm: np.ndarray, idx: np.ndarray) -> np.ndarray:
+    """4-point Catmull-Rom cubic interpolation for lossless-feel offline sample lookup."""
+    n = len(pcm)
+    if n < 4:
+        return np.zeros((len(idx), 2), dtype=np.float64)
+    i1 = np.floor(idx).astype(np.int64)
+    t = (idx - i1)[:, None]
+    p0 = pcm[np.clip(i1 - 1, 0, n - 1)]
+    p1 = pcm[np.clip(i1, 0, n - 1)]
+    p2 = pcm[np.clip(i1 + 1, 0, n - 1)]
+    p3 = pcm[np.clip(i1 + 2, 0, n - 1)]
+    t2 = t * t
+    t3 = t2 * t
+    return 0.5 * (
+        (2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+    )
+
+
+def _apply_dsp_resample(pcm: np.ndarray, sr_in: int, sr_out: int, dsp_profile: str | None) -> np.ndarray:
+    if sr_in == sr_out:
+        return pcm
+    if dsp_profile in ("libsoxr_28bit/v1", "librubberband_mixed_formant/v1", "catmull_rom_cubic/v1"):
+        try:
+            from .dsp_adapters import resample_pcm_profile
+
+            prof = "libsoxr_28bit/v1" if dsp_profile == "libsoxr_28bit/v1" else "catmull_rom_cubic/v1"
+            out, _ = resample_pcm_profile(pcm, sr_in, sr_out, profile=prof)
+            return out
+        except ImportError:
+            pass
+    n_out = max(1, round(len(pcm) * (sr_out / float(sr_in))))
+    idx = np.linspace(0.0, max(0.0, float(len(pcm) - 1)), n_out)
+    return _cubic_resample_2ch(pcm, idx)
+
+
+def _time_stretch_pitch_locked(pcm: np.ndarray, sr: int, ratio: float) -> tuple[np.ndarray, str]:
+    """Pitch-preserving time stretch via dsp_adapters / ffmpeg librubberband."""
+    if abs(ratio - 1.0) <= 1e-4:
+        return pcm, "bypass"
+    try:
+        from .dsp_adapters import time_stretch_pcm_profile
+
+        out = time_stretch_pcm_profile(pcm, sr, tempo_ratio=ratio, profile="librubberband_mixed_formant/v1")
+        return out, "librubberband_mixed_formant/v1"
+    except (ImportError, PocketError, OSError, RuntimeError, ValueError):
+        ffmpeg_bin = shutil.which("ffmpeg") or (
+            "/opt/homebrew/bin/ffmpeg" if Path("/opt/homebrew/bin/ffmpeg").is_file() else None
+        )
+        if ffmpeg_bin is not None:
+            flt = (
+                f"rubberband=tempo={ratio:.6f}:pitch=1.000000:transients=mixed:"
+                f"pitchq=consistency:formant=preserved:channels=together"
+            )
+            with tempfile.TemporaryDirectory() as td:
+                tmp_in = Path(td) / "in.wav"
+                tmp_out = Path(td) / "out.wav"
+                sf.write(str(tmp_in), np.clip(pcm, -0.99, 0.99), sr, subtype="PCM_24")
+                res = subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        str(tmp_in),
+                        "-af",
+                        flt,
+                        "-ar",
+                        str(sr),
+                        "-c:a",
+                        "pcm_s24le",
+                        str(tmp_out),
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                if res.returncode == 0 and tmp_out.is_file():
+                    out, _ = sf.read(str(tmp_out), always_2d=True, dtype="float64")
+                    if out.shape[1] == 1:
+                        out = np.repeat(out, 2, axis=1)
+                    return out[:, :2], "librubberband_mixed_formant/v1"
+    # Fallback linear/cubic index warp if ffmpeg unavailable
+    n_out = max(4, round(len(pcm) / ratio))
+    idx = np.linspace(0.0, max(0.0, float(len(pcm) - 1)), n_out)
+    return _cubic_resample_2ch(pcm, idx), "catmull_rom_cubic/v1"
+
+
+def _decode_warped_clip_span(
+    manifest_dir: Path,
+    clip_obj: dict,
+    b_sub: np.ndarray,
+    default_bpm: float,
+    *,
+    dsp_profile: str | None = None,
+    gain_override: float | None = None,
+    prewarped_pcm_cache: dict[int, tuple[np.ndarray, int, float]] | None = None,
+    slot_cache_key: int | None = None,
+) -> np.ndarray:
+    """Decode and warp exact source audio at Arrangement beats b_sub (Catmull-Rom / libsoxr / librubberband)."""
+    n_out = len(b_sub)
+    if n_out == 0:
+        return np.zeros((0, 2), dtype=np.float64)
+    rel = clip_obj.get("collected_file")
+    src = (manifest_dir / rel) if rel else None
+    if src is None or not src.is_file():
+        return np.zeros((n_out, 2), dtype=np.float64)
+
+    c_start = float(clip_obj["arr_start_beat"])
+    native_bpm = float(clip_obj.get("native_bpm", default_bpm))
+    src_start_sec = float(clip_obj.get("source_start_sec", 0.0))
+    sec_per_beat = 60.0 / max(native_bpm, 1.0)
+    loop_start = float(clip_obj.get("loop_start_beat", src_start_sec / sec_per_beat))
+    loop_end = float(clip_obj.get("loop_end_beat", loop_start + (float(clip_obj["arr_end_beat"]) - c_start)))
+    loop_on = bool(clip_obj.get("loop_on", False))
+
+    rel_b = b_sub - c_start
+    if loop_on and loop_end > loop_start + 1e-6:
+        b_clip = loop_start + np.mod(rel_b, loop_end - loop_start)
+    else:
+        b_clip = loop_start + rel_b
+
+    gain = float(gain_override) if gain_override is not None else float(clip_obj.get("gain_linear", 0.85))
+    use_cubic = dsp_profile is not None
+
+    if prewarped_pcm_cache is not None and slot_cache_key in prewarped_pcm_cache:
+        pcm_pw, sr_pw, ratio_pw = prewarped_pcm_cache[slot_cache_key]
+        total_frames = len(pcm_pw)
+        max_sec = total_frames / float(sr_pw)
+        wms = clip_obj.get("warp_markers")
+        if not wms or len(wms) < 2:
+            wms = [[0.0, 0.0], [max_sec * ratio_pw, (max_sec * ratio_pw) / sec_per_beat]]
+        s_src = _beat_to_sec_on_warps_vec(b_clip, wms) / max(ratio_pw, 1e-6)
+        f_pos = np.clip(s_src * sr_pw, 0.0, max(0.0, float(total_frames - 1)))
+        warped = _cubic_resample_2ch(pcm_pw, f_pos)
+        return warped * gain
+
+    info = sf.info(str(src))
+    sr = int(info.samplerate)
+    total_frames = int(info.frames)
+    if total_frames < 4:
+        return np.zeros((n_out, 2), dtype=np.float64)
+    max_sec = total_frames / float(sr)
+
+    wms = clip_obj.get("warp_markers")
+    if not wms or len(wms) < 2:
+        wms = [[0.0, 0.0], [max_sec, max_sec / sec_per_beat]]
+
+    s_src = _beat_to_sec_on_warps_vec(b_clip, wms)
+    f_pos = np.clip(s_src * sr, 0.0, max(0.0, float(total_frames - 1)))
+    f_min = max(0, math.floor(float(np.min(f_pos))) - 4)
+    f_max = min(total_frames, math.ceil(float(np.max(f_pos))) + 5)
+    if f_max <= f_min:
+        return np.zeros((n_out, 2), dtype=np.float64)
+
+    pcm, _ = sf.read(str(src), start=f_min, frames=f_max - f_min, dtype="float64", always_2d=True)
+    if pcm.shape[1] == 1:
+        pcm = np.repeat(pcm, 2, axis=1)
+    elif pcm.shape[1] > 2:
+        pcm = pcm[:, :2]
+
+    q_idx = np.clip(f_pos - f_min, 0.0, max(0.0, float(len(pcm) - 1)))
+    if use_cubic:
+        warped = _cubic_resample_2ch(pcm, q_idx)
+    else:
+        x_idx = np.arange(len(pcm), dtype=np.float64)
+        warped = np.column_stack([np.interp(q_idx, x_idx, pcm[:, 0]), np.interp(q_idx, x_idx, pcm[:, 1])])
+    return warped * gain
+
+
+def _apply_mid_carve(buf: np.ndarray, b_sub: np.ndarray, c_start: float, c_end: float, mid_spec, sr: int) -> np.ndarray:
+    if mid_spec is None or len(buf) < 16 or sr <= 7500:
+        return buf
+    if isinstance(mid_spec, (int, float)):
+        items = [{"rel_start_beat": 0.0, "rel_end_beat": c_end - c_start, "gain_db": float(mid_spec)}]
+    elif isinstance(mid_spec, dict):
+        items = [mid_spec]
+    else:
+        items = list(mid_spec)
+    if not items:
+        return buf
+    sos_mid = butter(2, [500.0, min(3500.0, sr * 0.45)], btype="bandpass", fs=sr, output="sos")
+    mid_band = sosfilt(sos_mid, buf, axis=0)
+    scale = np.zeros(len(buf), dtype=np.float64)
+    for item in items:
+        b0 = c_start + float(item["rel_start_beat"])
+        b1 = c_start + float(item["rel_end_beat"])
+        g_lin = (10.0 ** (float(item["gain_db"]) / 20.0)) - 1.0
+        mask = (b_sub >= b0) & (b_sub <= b1)
+        scale[mask] = g_lin
+    return buf + mid_band * scale[:, None]
+
+
+def _apply_piecewise_hpf(buf: np.ndarray, hpf_hz_vec: np.ndarray, sr: int) -> np.ndarray:
+    """Apply 4-pole EQ8-like highpass filters across piecewise-constant cutoff regions with short crossfades."""
+    if len(buf) < 16:
+        return buf
+    unique_freqs = sorted({round(float(f), 1) for f in hpf_hz_vec if float(f) > 36.0})
+    if not unique_freqs:
+        return buf
+    out = buf.copy()
+    xfade = min(64, max(1, round(0.004 * sr)))
+    for f_hz in unique_freqs:
+        if f_hz >= sr * 0.45:
+            continue
+        sos = butter(4, f_hz, btype="highpass", fs=sr, output="sos")
+        filt = sosfilt(sos, buf, axis=0)
+        mask = np.abs(hpf_hz_vec - f_hz) < 0.2
+        if not np.any(mask):
+            continue
+        w = mask.astype(np.float64)
+        if xfade > 1 and len(w) > xfade * 2:
+            kernel = np.ones(xfade, dtype=np.float64) / float(xfade)
+            w = np.convolve(w, kernel, mode="same")
+        out = out * (1.0 - w[:, None]) + filt * w[:, None]
+    return out
+
+
+def _apply_piecewise_lpf(buf: np.ndarray, lpf_hz_vec: np.ndarray, sr: int) -> np.ndarray:
+    if len(buf) < 16:
+        return buf
+    unique_freqs = sorted({round(float(f), 1) for f in lpf_hz_vec if float(f) < min(18000.0, sr * 0.45)})
+    if not unique_freqs:
+        return buf
+    out = buf.copy()
+    xfade = min(64, max(1, round(0.004 * sr)))
+    for f_hz in unique_freqs:
+        if f_hz <= 40.0 or f_hz >= sr * 0.45:
+            continue
+        sos = butter(4, f_hz, btype="lowpass", fs=sr, output="sos")
+        filt = sosfilt(sos, buf, axis=0)
+        mask = np.abs(lpf_hz_vec - f_hz) < 0.2
+        if not np.any(mask):
+            continue
+        w = mask.astype(np.float64)
+        if xfade > 1 and len(w) > xfade * 2:
+            kernel = np.ones(xfade, dtype=np.float64) / float(xfade)
+            w = np.convolve(w, kernel, mode="same")
+        out = out * (1.0 - w[:, None]) + filt * w[:, None]
+    return out
+
+
+def _split_4bands(pcm: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Zero-phase complementary 4-band split (<135 Hz Sub, 135-360 Hz Body, 360-2600 Hz Mid, >2600 Hz Tops)."""
+    nyq = 0.5 * sr
+    flt = sosfiltfilt if len(pcm) > 32 else sosfilt
+    sub = flt(butter(2, min(135.0, nyq * 0.8), btype="lowpass", fs=sr, output="sos"), pcm, axis=0)
+    rem1 = pcm - sub
+    low_mid = flt(butter(2, min(360.0, nyq * 0.85), btype="lowpass", fs=sr, output="sos"), rem1, axis=0)
+    rem2 = rem1 - low_mid
+    harm = flt(butter(2, min(2800.0, nyq * 0.9), btype="lowpass", fs=sr, output="sos"), rem2, axis=0)
+    tops = rem2 - harm
+    return sub, low_mid, harm, tops
+
+
+def _cos_fade_in(p: np.ndarray, lo: float, hi: float) -> np.ndarray:
+    u = np.clip((p - lo) / max(1e-6, hi - lo), 0.0, 1.0)
+    return np.sin(0.5 * math.pi * u)
+
+
+def _cos_fade_out(p: np.ndarray, lo: float, hi: float) -> np.ndarray:
+    u = np.clip((p - lo) / max(1e-6, hi - lo), 0.0, 1.0)
+    return np.cos(0.5 * math.pi * u)
+
+
+def _apply_4band_slot_envelopes(
+    pcm: np.ndarray,
+    b_sub: np.ndarray,
+    s_start: float,
+    s_end: float,
+    in_style: str | None,
+    in_ov: float,
+    in_sw_rel: float,
+    out_style: str | None,
+    out_ov: float,
+    out_sw_rel: float,
+    fout_beats: float,
+    sr: int,
+    *,
+    stage_headroom: float = 0.85,
+    in_has_explicit_mid: bool = False,
+    out_has_explicit_mid: bool = False,
+) -> np.ndarray:
+    """DJ-deck strict register-ownership 4-band choreography (IMP-23, IMP-28, IMP-32, IMP-34).
+
+    Enforces strict single-owner Low (<150 Hz) and Mid/Lead (250-3200 Hz) at every instant:
+    non-owning deck holds Low cut and Mid attenuated (-14 dB ~ 0.20x), executing a clean
+    phrase-locked Bar-1 swap at the midpoint / swap beat.
+    """
+    n = len(b_sub)
+    if n == 0:
+        return pcm
+    g_sub = np.ones(n, dtype=np.float64)
+    g_body = np.ones(n, dtype=np.float64)
+    g_harm = np.ones(n, dtype=np.float64)
+    g_tops = np.ones(n, dtype=np.float64)
+
+    # Non-owner mid gain (-14 dB = 0.20, or 0.56 if explicit -9 dB mid_gain_db already applied)
+    in_tuck = 0.56 if in_has_explicit_mid else 0.20
+    out_tuck = 0.56 if out_has_explicit_mid else 0.20
+
+    if in_style and in_ov >= 4.0:
+        m = b_sub < (s_start + in_ov)
+        if np.any(m):
+            p = np.clip((b_sub[m] - s_start) / max(in_ov, 1e-6), 0.0, 1.0)
+            p_sw = float(np.clip(in_sw_rel / max(in_ov, 1e-6), 0.15, 0.90))
+            if in_style in ("harmonic_weave", "rotary_groove_blend"):
+                # Incoming enters with Low cut & Mid tucked (-14 dB), Bar-1 swap at p_sw
+                g_tops[m] = _cos_fade_in(p, 0.0, min(0.28, p_sw * 0.6))
+                g_body[m] = _cos_fade_in(p, max(0.0, p_sw - 0.16), min(1.0, p_sw + 0.08))
+                g_sub[m] = _cos_fade_in(p, max(0.0, p_sw - 0.06), min(1.0, p_sw + 0.06))
+                g_harm[m] = in_tuck * _cos_fade_in(p, 0.0, 0.15) + (1.0 - in_tuck) * _cos_fade_in(
+                    p, max(0.0, p_sw - 0.06), min(1.0, p_sw + 0.06)
+                )
+            elif in_style == "stem_handoff":
+                g_tops[m] = _cos_fade_in(p, 0.0, min(0.25, p_sw * 0.5))
+                g_body[m] = _cos_fade_in(p, max(0.0, p_sw - 0.14), min(1.0, p_sw + 0.06))
+                g_sub[m] = _cos_fade_in(p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05))
+                g_harm[m] = in_tuck * _cos_fade_in(p, 0.0, 0.12) + (1.0 - in_tuck) * _cos_fade_in(
+                    p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05)
+                )
+            elif in_style == "subdivision_pivot":
+                # Bars 1-2 silent; Bars 3-4 Mid/Triplet only (Low=0); Bar 5 Beat 1 bass swap & full open
+                p_b3 = min(0.45, 8.0 / max(in_ov, 1.0)) if in_ov >= 16.0 else 0.40
+                p_exit = max(p_b3 + 0.15, p_sw)
+                w_b3 = _cos_fade_in(p, p_b3 - 0.03, p_b3 + 0.05)
+                w_sw = _cos_fade_in(p, p_exit - 0.04, min(1.0, p_exit + 0.03))
+                g_tops[m] = w_b3
+                g_harm[m] = w_b3
+                g_body[m] = 0.55 * w_b3 + 0.45 * w_sw
+                g_sub[m] = w_sw
+            elif in_style == "tight_hat_breakbeat":
+                # Bars 1-2 highs muffled (<=0.02); Bars 3-4 gentle preview (<=0.28); after swap opens to 1.0
+                p_b3 = min(0.45, 8.0 / max(in_ov, 1.0)) if in_ov >= 16.0 else 0.40
+                w_sw = _cos_fade_in(p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05))
+                g_tops[m] = 0.02 + 0.26 * _cos_fade_in(p, p_b3 - 0.04, p_b3 + 0.08) + 0.72 * w_sw
+                g_body[m] = _cos_fade_in(p, max(0.0, p_sw - 0.15), min(1.0, p_sw + 0.06))
+                g_sub[m] = w_sw
+                g_harm[m] = in_tuck * _cos_fade_in(p, 0.0, 0.15) + (1.0 - in_tuck) * w_sw
+            else:  # chapter_breath / breakbeat_quick_blend
+                w = _cos_fade_in(p, 0.0, 0.30)
+                g_sub[m], g_body[m], g_harm[m], g_tops[m] = w, w, w, w
+    elif in_style == "chapter_breath":
+        m = b_sub < (s_start + 0.5)
+        if np.any(m):
+            w = _cos_fade_in(b_sub[m] - s_start, 0.0, 0.5)
+            g_sub[m], g_body[m], g_harm[m], g_tops[m] = w, w, w, w
+
+    if out_style and out_ov >= 4.0:
+        b_out0 = s_end - out_ov
+        m = b_sub >= b_out0
+        if np.any(m):
+            p = np.clip((b_sub[m] - b_out0) / max(out_ov, 1e-6), 0.0, 1.0)
+            p_sw = float(np.clip(out_sw_rel / max(out_ov, 1e-6), 0.15, 0.90))
+            if out_style in ("harmonic_weave", "rotary_groove_blend"):
+                g_sub[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.06), min(1.0, p_sw + 0.06))
+                g_body[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.10), min(1.0, p_sw + 0.18))
+                # Pull Mid down cleanly at swap so incoming deck owns Mid, then fade out
+                g_harm[m] *= (
+                    out_tuck + (1.0 - out_tuck) * _cos_fade_out(p, max(0.0, p_sw - 0.06), min(1.0, p_sw + 0.06))
+                ) * _cos_fade_out(p, min(0.95, p_sw + 0.12), 1.0)
+                g_tops[m] *= _cos_fade_out(p, min(0.95, p_sw + 0.08), 1.0)
+            elif out_style == "stem_handoff":
+                g_sub[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05))
+                g_body[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.14))
+                g_harm[m] *= (
+                    out_tuck + (1.0 - out_tuck) * _cos_fade_out(p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05))
+                ) * _cos_fade_out(p, min(0.95, p_sw + 0.10), 1.0)
+                g_tops[m] *= _cos_fade_out(p, min(0.95, p_sw + 0.08), 1.0)
+            elif out_style == "subdivision_pivot":
+                # Bars 1-2: immediately darken highs (>2.8 kHz -> 0); Bar 5 Beat 1: complete exit across all bands
+                p_exit = max(0.55, p_sw)
+                g_tops[m] *= 0.0
+                g_harm[m] *= 0.25 * _cos_fade_out(p, max(0.0, p_exit - 0.05), min(1.0, p_exit + 0.02))
+                w_exit = _cos_fade_out(p, max(0.0, p_exit - 0.04), min(1.0, p_exit + 0.02))
+                g_body[m] *= w_exit
+                g_sub[m] *= w_exit
+            elif out_style == "tight_hat_breakbeat":
+                w_sw = _cos_fade_out(p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05))
+                g_sub[m] *= w_sw
+                g_body[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.15))
+                g_harm[m] *= (out_tuck + (1.0 - out_tuck) * w_sw) * _cos_fade_out(p, min(0.95, p_sw + 0.10), 1.0)
+                g_tops[m] *= _cos_fade_out(p, min(0.95, p_sw + 0.05), 1.0)
+            else:
+                w = _cos_fade_out(p, 0.20, 1.0)
+                g_sub[m] *= w
+                g_body[m] *= w
+                g_harm[m] *= w
+                g_tops[m] *= w
+    elif fout_beats > 0.0:
+        m = b_sub > (s_end - fout_beats)
+        if np.any(m):
+            w = _cos_fade_out(b_sub[m] - (s_end - fout_beats), 0.0, fout_beats)
+            g_sub[m] *= w
+            g_body[m] *= w
+            g_harm[m] *= w
+            g_tops[m] *= w
+
+    in_end_b = s_start + (in_ov if (in_style and in_ov >= 4.0) else 1.0)
+    out_start_b = s_end - max(out_ov if (out_style and out_ov >= 4.0) else 0.0, fout_beats) - 1.0
+
+    if in_end_b >= out_start_b:
+        sub, body, harm, tops = _split_4bands(pcm, sr)
+        return (sub * g_sub[:, None] + body * g_body[:, None] + harm * g_harm[:, None] + tops * g_tops[:, None]) * stage_headroom
+
+    out = pcm * stage_headroom
+    m_in = b_sub <= (in_end_b + 2.0)
+    if np.any(m_in):
+        sub, body, harm, tops = _split_4bands(pcm[m_in], sr)
+        out[m_in] = (
+            sub * g_sub[m_in, None] + body * g_body[m_in, None] + harm * g_harm[m_in, None] + tops * g_tops[m_in, None]
+        ) * stage_headroom
+    m_out = b_sub >= (out_start_b - 2.0)
+    if np.any(m_out):
+        sub, body, harm, tops = _split_4bands(pcm[m_out], sr)
+        out[m_out] = (
+            sub * g_sub[m_out, None] + body * g_body[m_out, None] + harm * g_harm[m_out, None] + tops * g_tops[m_out, None]
+        ) * stage_headroom
+    return out
+
+
+def _render_local_dub_accent(
+    pcm_tail: np.ndarray,
+    local_bpm: float,
+    sr: int,
+    rev_lvl: float = 0.18,
+    dly_lvl: float = 0.16,
+    feedback: float = 0.32,
+) -> np.ndarray:
+    """IMP-24: Local-BPM-synced dotted-eighth delay (0.75 * 60/local_bpm) + short room tail."""
+    tail_frames = round(4.0 * sr)
+    ext = np.vstack([pcm_tail, np.zeros((tail_frames, 2), dtype=np.float64)])
+    dly_out = np.zeros_like(ext)
+    if dly_lvl > 0.0 and sr > 9500:
+        d_s = 0.75 * (60.0 / max(40.0, min(240.0, local_bpm)))
+        dl, dr = round(d_s * sr), round(d_s * 1.015 * sr)
+        sos_bp = butter(2, [340.0, min(4600.0, sr * 0.45)], btype="bandpass", fs=sr, output="sos")
+        sos_dk = butter(1, min(3000.0, sr * 0.45), btype="lowpass", fs=sr, output="sos")
+        cl, cr = sosfilt(sos_bp, ext[:, 0]), sosfilt(sos_bp, ext[:, 1])
+        g = dly_lvl
+        for k in range(1, 6):
+            ol, or_ = k * dl, k * dr
+            if 0 < ol < len(ext):
+                dly_out[ol:, 0] += g * cr[: len(ext) - ol]
+            if 0 < or_ < len(ext):
+                dly_out[or_:, 1] += g * cl[: len(ext) - or_]
+            g *= feedback
+            cl, cr = sosfilt(sos_dk, cr), sosfilt(sos_dk, cl)
+
+    rev_out = np.zeros_like(ext)
+    if rev_lvl > 0.0 and sr > 9800:
+        ir_len = round(1.5 * sr)
+        rng = np.random.default_rng(1208)
+        t = np.arange(ir_len, dtype=np.float64) / sr
+        ir = np.column_stack(
+            [rng.standard_normal(ir_len) * np.exp(-t / 0.40), rng.standard_normal(ir_len) * np.exp(-t / 0.42)]
+        )
+        ir = sosfilt(butter(2, [280.0, min(4800.0, sr * 0.45)], btype="bandpass", fs=sr, output="sos"), ir, axis=0)
+        ir /= np.sqrt(np.sum(ir**2, axis=0) + 1e-12) * 1.6
+        rev_out = (
+            np.column_stack(
+                [
+                    fftconvolve(ext[:, 0], ir[:, 0], mode="full")[: len(ext)],
+                    fftconvolve(ext[:, 1], ir[:, 1], mode="full")[: len(ext)],
+                ]
+            )
+            * rev_lvl
+        )
+    return dly_out + rev_out
+
+
+def _synth_metric_mod_shaker_cue(
+    cue_dur_s: float,
+    new_bpm: float,
+    sr: int,
+    *,
+    style: str = "dotted_cadence_16th",
+    hpf_hz: float = 2400.0,
+    level: float = 0.16,
+) -> np.ndarray:
+    """IMP-33: Subtle, high-passed, velocity-sculpted new-tempo 16th-note shaker/hat cue with dotted cadence."""
+    n = max(1, round(cue_dur_s * sr))
+    buf = np.zeros((n, 2), dtype=np.float64)
+    step_s = (60.0 / max(new_bpm, 20.0)) / 4.0  # Exact new-tempo 16th note (3/16 of old beat for 4:3)
+    rng = np.random.default_rng(3304)
+    hit_n = max(8, round(0.032 * sr))
+    t_h = np.arange(hit_n, dtype=np.float64) / sr
+    noise = rng.standard_normal(hit_n)
+    if sr > hpf_hz * 2.2:
+        noise = sosfilt(butter(3, hpf_hz, btype="highpass", fs=sr, output="sos"), noise)
+    noise /= max(float(np.sqrt(np.mean(noise**2))), 1e-6)
+    hit_env = np.exp(-t_h / 0.008) * np.minimum(1.0, t_h / 0.001)
+    hit = noise * hit_env
+
+    # Place 16th-note hits working backwards from cue end (Beat 1) so cadence lands cleanly on Beat 1!
+    n_steps = max(1, math.floor(cue_dur_s / step_s))
+    for k in range(n_steps):
+        # k=0 is earliest, k=n_steps-1 is 16th right before Beat 1
+        t_pos = cue_dur_s - (n_steps - k) * step_s
+        if t_pos < 0.0:
+            continue
+        p0 = round(t_pos * sr)
+        ramp = 0.25 + 0.75 * ((k + 1) / float(n_steps))
+        if style == "dotted_cadence_16th":
+            # Dotted-eighth / 3-sixteenth cadence accent pattern leading into Beat 1
+            accent = 1.0 if ((n_steps - k) % 3 == 0) else 0.35
+        else:
+            accent = 1.0 if (k % 4 == 0) else 0.45
+        gain = level * ramp * accent
+        end_p = min(n, p0 + hit_n)
+        if end_p > p0:
+            seg = gain * hit[: end_p - p0]
+            buf[p0:end_p, 0] += seg
+            buf[p0:end_p, 1] += seg * 0.96
+    return buf
+
+
+def _clamp_outlier_spikes(pcm: np.ndarray) -> np.ndarray:
+    """IMP-25: Catch > p99.95 single-sample outlier spikes cleanly at -3.0 dBFS without attenuating body."""
+    if len(pcm) < 64:
+        return pcm
+    abs_p = np.abs(pcm)
+    stride = 4 if len(pcm) >= 16384 else 1
+    p9995 = float(np.percentile(abs_p[::stride], 99.95))
+    peak = float(np.max(abs_p))
+    ceil_m3 = 10.0 ** (-3.0 / 20.0)  # 0.70794578
+    if peak > max(p9995 * 3.0, ceil_m3):
+        lim = max(p9995 * 1.35, ceil_m3)
+        return np.clip(pcm, -lim, lim)
+    return pcm
+
+
+def _audiophile_open_master(
+    master: np.ndarray,
+    sr: int,
+    *,
+    target_rms_db: float = -18.0,
+) -> dict:
+    """IMP-26: Open -18.0 dBFS RMS / -1.50 dBFS ceiling crest-preserving mastering chain."""
+    n = len(master)
+    if n == 0:
+        return {"out_rms_dbfs": -120.0, "peak_dbfs": -120.0, "crest_factor_db": 0.0, "avg_vca_gr_db": 0.0}
+    work = master.astype(np.float64, copy=True)
+    if sr > 260.0:
+        work = sosfilt(butter(2, 24.0, btype="highpass", fs=sr, output="sos"), work, axis=0)
+        mid = 0.5 * (work[:, 0] + work[:, 1])
+        side = sosfilt(butter(4, 115.0, btype="highpass", fs=sr, output="sos"), 0.5 * (work[:, 0] - work[:, 1]))
+        work = np.column_stack([mid + side * 1.015, mid - side * 1.015])
+
+    raw_rms_db = 20.0 * math.log10(math.sqrt(float(np.mean(work * work)) + 1e-24))
+    makeup = 10.0 ** ((target_rms_db - raw_rms_db) / 20.0)
+    ceil = 10.0 ** (-1.50 / 20.0)  # -1.50 dBFS = 0.841395
+
+    stride = 4 if n >= 16384 else 1
+    p9995_pk = float(np.percentile(np.abs(work[::stride]), 99.95)) * makeup
+    if p9995_pk > ceil * 1.12:
+        makeup *= (ceil * 1.12) / p9995_pk
+    work *= makeup
+
+    # Gentle 1.12:1 safety glue above -11.0 dBFS
+    hop = max(1, sr // 100)
+    n_blk = max(1, n // hop)
+    trimmed = work[: n_blk * hop].reshape(n_blk, hop, 2)
+    env_rms = np.sqrt(np.mean(trimmed * trimmed, axis=(1, 2)) + 1e-12)
+    sm = np.empty_like(env_rms)
+    cur = float(env_rms[0])
+    for i, val in enumerate(env_rms):
+        a = 0.08 if val > cur else 0.015
+        cur += a * (val - cur)
+        sm[i] = cur
+    sm_db = 20.0 * np.log10(sm + 1e-12)
+    over_db = np.maximum(0.0, sm_db - (-11.0))
+    gr_db = over_db * (1.0 - 1.0 / 1.12)
+    gr_lin = 10.0 ** (-gr_db / 20.0)
+    g = np.interp(np.arange(n, dtype=np.float64), np.arange(n_blk, dtype=np.float64) * hop, gr_lin)
+    work *= g[:, None]
+
+    # Soft safety knee [0.78 .. 0.8414] (-2.15 .. -1.50 dBFS)
+    thresh = 0.78
+    head = ceil - thresh
+    mag = np.abs(work)
+    ov = mag > thresh
+    if np.any(ov):
+        work[ov] = np.sign(work[ov]) * (thresh + head * np.tanh((mag[ov] - thresh) / head))
+    work = np.clip(work, -ceil, ceil)
+
+    out_rms_db = 20.0 * math.log10(math.sqrt(float(np.mean(work * work)) + 1e-24))
+    pk_db = 20.0 * math.log10(max(float(np.max(np.abs(work))), 1e-12))
+    master[:] = work
+    return {
+        "raw_rms_dbfs": round(raw_rms_db, 3),
+        "out_rms_dbfs": round(out_rms_db, 3),
+        "peak_dbfs": round(pk_db, 3),
+        "crest_factor_db": round(pk_db - out_rms_db, 3),
+        "avg_vca_gr_db": round(float(np.mean(gr_db)), 4),
+        "max_vca_gr_db": round(float(np.max(gr_db)), 4),
+    }
+
+
+def _render_rough_preview_prints(
+    manifest: dict,
+    manifest_dir: Path,
+    transitions: list[dict],
+    preview_dir: Path,
+    sample_rate: int,
+    *,
+    dsp_profile: str | None = None,
+) -> tuple[Path, dict[str, Path], list[dict]]:
+    """Render warp-, cue-, and EQ-automation-accurate transition preview prints."""
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    pad_sec = 1.0
+    pad_frames = round(pad_sec * sample_rate)
+    base_bpm = float(manifest.get("tempo_bpm", 124.0))
+    tempo_curve = manifest.get("tempo_curve")
+    slots = manifest.get("slots") or []
+    aux_clips = manifest.get("aux_clips") or []
+
+    deck_ids = ["A", "B"]
+    for lane in ("aux", "vocals"):
+        if any(a.get("lane") == lane for a in aux_clips):
+            deck_ids.append(lane)
+
+    segments_by_deck: dict[str, list[np.ndarray]] = {d: [] for d in deck_ids}
+    cue_entries: list[dict] = []
+    cursor_frame = 0
+
+    for tr in transitions:
+        win_start_b, win_end_b = float(tr["window_beats"][0]), float(tr["window_beats"][1])
+        win_sec = max(2.0, tr["window_end_sec"] - tr["window_start_sec"])
+        win_frames = round(win_sec * sample_rate)
+        seg_frames = win_frames + 2 * pad_frames
+        b_vec = _window_beat_vector(win_start_b, win_end_b, win_frames, base_bpm, tempo_curve)
+
+        seg_map = {d: np.zeros((seg_frames, 2), dtype=np.float64) for d in deck_ids}
+
+        # 1. Render all overlapping main slots with exact warp markers, DJ register-ownership 4-band / HPF / mid carves.
+        for s_idx, s_obj in enumerate(slots):
+            s_start = float(s_obj["arr_start_beat"])
+            s_end = float(s_obj["arr_end_beat"])
+            if s_end <= win_start_b or s_start >= win_end_b:
+                continue
+            deck = s_obj["deck"]
+            mask = (b_vec >= s_start) & (b_vec < s_end)
+            if not np.any(mask):
+                continue
+            b_sub = b_vec[mask]
+            pcm_sub = _decode_warped_clip_span(
+                manifest_dir, s_obj, b_sub, base_bpm, dsp_profile=dsp_profile
+            )
+
+            mode = s_obj.get("transition_mode", "sculpt")
+            next_slot = slots[s_idx + 1] if (s_idx + 1) < len(slots) else None
+            next_mode = next_slot.get("transition_mode", "sculpt") if next_slot is not None else None
+            in_ov = float(s_obj.get("overlap_from_prev", 0.0)) if s_idx > 0 else 0.0
+            in_sw_rel = float(s_obj.get("swap_beats", 0.5 * in_ov)) if in_ov > 0 else 0.0
+            out_ov = float(next_slot.get("overlap_from_prev", 0.0)) if next_slot is not None else 0.0
+            out_sw_rel = float(next_slot.get("swap_beats", 0.5 * out_ov)) if out_ov > 0 else 0.0
+            fout_b = float(s_obj.get("fade_out_beats", 0.0))
+
+            if (mode in _FOUR_BAND_MODES and in_ov >= 4.0) or (next_mode in _FOUR_BAND_MODES and out_ov >= 4.0):
+                in_style = mode if (s_idx > 0 and mode in _FOUR_BAND_MODES) else None
+                out_style = next_mode if (next_slot is not None and next_mode in _FOUR_BAND_MODES) else None
+                pcm_sub = _apply_mid_carve(pcm_sub, b_sub, s_start, s_end, s_obj.get("mid_gain_db"), sample_rate)
+                pcm_sub = _apply_4band_slot_envelopes(
+                    pcm_sub,
+                    b_sub,
+                    s_start,
+                    s_end,
+                    in_style,
+                    in_ov,
+                    in_sw_rel,
+                    out_style,
+                    out_ov,
+                    out_sw_rel,
+                    fout_b,
+                    sample_rate,
+                    stage_headroom=0.85,
+                    in_has_explicit_mid=(s_obj.get("mid_gain_db") is not None),
+                    out_has_explicit_mid=(s_obj.get("mid_gain_db") is not None),
+                )
+            else:
+                vol = np.full(len(b_sub), 0.85, dtype=np.float64)
+                if mode == "sculpt":
+                    fin_b = float(
+                        s_obj.get(
+                            "fade_in_beats",
+                            min(in_ov, 16.0) if in_ov > 0.0 else 0.0,
+                        )
+                    )
+                    if fin_b > 0.0:
+                        in_m = b_sub < (s_start + fin_b)
+                        if np.any(in_m):
+                            vol[in_m] = 0.20 + 0.65 * np.clip((b_sub[in_m] - s_start) / fin_b, 0.0, 1.0)
+                if fout_b > 0.0:
+                    out_m = b_sub > (s_end - fout_b)
+                    if np.any(out_m):
+                        vol[out_m] = 0.85 * np.clip((s_end - b_sub[out_m]) / fout_b, 0.0, 1.0)
+                if next_slot is not None and next_mode in ("hardcut", "stark", "chapter_breath"):
+                    cut_b = float(next_slot["arr_start_beat"])
+                    vol[b_sub >= cut_b] = 0.0
+
+                hpf_vec = np.full(len(b_sub), _DEFAULT_HPF_HZ, dtype=np.float64)
+                swap_b = float(s_obj.get("swap_beats", 0.0))
+                if mode == "sculpt" and swap_b > 0.0:
+                    sw_in = float(s_obj.get("swap_arr_beat", s_start + swap_b))
+                    hpf_vec[b_sub < sw_in] = _HANDOFF_HPF_HZ
+                if next_slot is not None and next_mode == "sculpt" and out_ov > 0.0 and out_sw_rel > 0.0:
+                    sw_out = float(next_slot.get("swap_arr_beat", float(next_slot["arr_start_beat"]) + out_sw_rel))
+                    hpf_vec[b_sub >= sw_out] = _HANDOFF_HPF_HZ
+                for cut in s_obj.get("hpf_cuts") or []:
+                    c0 = s_start + float(cut["rel_start_beat"])
+                    c1 = s_start + float(cut["rel_end_beat"])
+                    f_hz = float(cut["freq_hz"])
+                    cm = (b_sub >= c0) & (b_sub <= c1)
+                    hpf_vec[cm] = np.maximum(hpf_vec[cm], f_hz)
+
+                pcm_sub = _apply_piecewise_hpf(pcm_sub, hpf_vec, sample_rate)
+                lpf_vec = np.full(len(b_sub), 19000.0, dtype=np.float64)
+                for cut in s_obj.get("lpf_cuts") or []:
+                    c0 = s_start + float(cut["rel_start_beat"])
+                    c1 = s_start + float(cut["rel_end_beat"])
+                    f_hz = float(cut["freq_hz"])
+                    cm = (b_sub >= c0) & (b_sub <= c1)
+                    lpf_vec[cm] = np.minimum(lpf_vec[cm], f_hz)
+                pcm_sub = _apply_piecewise_lpf(pcm_sub, lpf_vec, sample_rate)
+                pcm_sub = _apply_mid_carve(pcm_sub, b_sub, s_start, s_end, s_obj.get("mid_gain_db"), sample_rate)
+                pcm_sub *= vol[:, None]
+
+            win_view = seg_map[deck][pad_frames : pad_frames + win_frames]
+            win_view[mask] += pcm_sub
+
+            # IMP-33: Render metric_mod_cue shaker/hat lead-in in rough preview as well as full-set render.
+            mm_cue = s_obj.get("metric_mod_cue")
+            if s_idx > 0 and isinstance(mm_cue, dict) and mm_cue.get("enabled", True):
+                cue_beats = float(mm_cue.get("cue_beats", 4.0))
+                cue_b0 = max(win_start_b, s_start - cue_beats)
+                cue_mask = (b_vec >= cue_b0) & (b_vec < s_start)
+                if np.any(cue_mask):
+                    ci0 = int(np.argmax(cue_mask))
+                    ci1 = int(len(cue_mask) - np.argmax(cue_mask[::-1]))
+                    if ci1 > ci0 + 32:
+                        cue_bpm = float(mm_cue.get("target_bpm", base_bpm))
+                        cue_buf = _synth_metric_mod_shaker_cue(
+                            (ci1 - ci0) / float(sample_rate),
+                            cue_bpm,
+                            sample_rate,
+                            style=str(mm_cue.get("mode", mm_cue.get("style", "dotted_cadence_16th"))),
+                            hpf_hz=float(mm_cue.get("hpf_hz", 2400.0)),
+                            level=float(mm_cue.get("level", 0.16)),
+                        )
+                        win_view[ci0:ci1] += cue_buf[: ci1 - ci0]
+
+        # 2. Render overlapping aux & vocals clips onto their respective physical lanes.
+        has_active_vocal = False
+        for a_obj in aux_clips:
+            lane = a_obj.get("lane", "aux")
+            if lane not in seg_map:
+                continue
+            a_start = float(a_obj["arr_start_beat"])
+            a_end = float(a_obj["arr_end_beat"])
+            if a_end <= win_start_b or a_start >= win_end_b:
+                continue
+            mask = (b_vec >= a_start) & (b_vec < a_end)
+            if not np.any(mask):
+                continue
+            if lane == "vocals":
+                has_active_vocal = True
+            b_sub = b_vec[mask]
+            pcm_sub = _decode_warped_clip_span(
+                manifest_dir, a_obj, b_sub, base_bpm, dsp_profile=dsp_profile
+            )
+
+            vol_lvl = float(a_obj.get("volume_linear", 0.85))
+            vol = np.full(len(b_sub), vol_lvl, dtype=np.float64)
+            fin_b = float(a_obj.get("fade_in_beats", 0.0))
+            if fin_b > 0.0:
+                in_m = b_sub < (a_start + fin_b)
+                if np.any(in_m):
+                    vol[in_m] = vol_lvl * np.clip((b_sub[in_m] - a_start) / fin_b, 0.0, 1.0)
+            fout_b = float(a_obj.get("fade_out_beats", 0.0))
+            if fout_b > 0.0:
+                out_m = b_sub > (a_end - fout_b)
+                if np.any(out_m):
+                    vol[out_m] = vol_lvl * np.clip((a_end - b_sub[out_m]) / fout_b, 0.0, 1.0)
+
+            hpf_hz = float(a_obj["hpf_hz"]) if a_obj.get("hpf_hz") is not None else _DEFAULT_HPF_HZ
+            if hpf_hz > 36.0:
+                pcm_sub = _apply_piecewise_hpf(pcm_sub, np.full(len(b_sub), hpf_hz), sample_rate)
+            pcm_sub = _apply_mid_carve(pcm_sub, b_sub, a_start, a_end, a_obj.get("mid_gain_db"), sample_rate)
+            pcm_sub *= vol[:, None]
+
+            win_view = seg_map[lane][pad_frames : pad_frames + win_frames]
+            win_view[mask] += pcm_sub
+
+        for d in deck_ids:
+            segments_by_deck[d].append(seg_map[d])
+
+        swap_rel_s = tr["swap_sec"] - tr["window_start_sec"]
+        swap_off = max(1, min(win_frames - 2, round(swap_rel_s * sample_rate)))
+        swap_frame = cursor_frame + pad_frames + swap_off
+
+        ov_start_b, ov_end_b = float(tr["overlap_beats"][0]), float(tr["overlap_beats"][1])
+        if tr.get("transition_mode") in ("sculpt", *_FOUR_BAND_MODES) and ov_end_b > ov_start_b + 0.5:
+            ov_s0 = _beat_to_sec(ov_start_b, base_bpm, tempo_curve) - tr["window_start_sec"]
+            ov_s1 = _beat_to_sec(ov_end_b, base_bpm, tempo_curve) - tr["window_start_sec"]
+            ob_lo = cursor_frame + pad_frames + max(0, min(win_frames - 2, round(ov_s0 * sample_rate)))
+            ob_hi = cursor_frame + pad_frames + max(
+                ob_lo - (cursor_frame + pad_frames) + 2, min(win_frames, round(ov_s1 * sample_rate))
+            )
+        else:
+            ob_lo = cursor_frame + pad_frames
+            ob_hi = cursor_frame + pad_frames + win_frames
+
+        cue_entries.append(
+            {
+                "id": tr["transition_id"],
+                "frame": swap_frame,
+                "producer": "pocket.set-audition/v1",
+                "label": f"{tr['transition_id']}: {tr['outgoing_label']} -> {tr['incoming_label']}",
+                "expected_low_before": tr["outgoing_deck"],
+                "expected_low_after": tr["incoming_deck"],
+                "overlap_bounds": [int(ob_lo), int(ob_hi)],
+                **({"lead_deck_id": "vocals"} if has_active_vocal and "vocals" in deck_ids else {}),
+            }
+        )
+        cursor_frame += seg_frames
+
+    deck_paths: dict[str, Path] = {}
+    deck_arrays: list[np.ndarray] = []
+    for d in deck_ids:
+        arr = np.concatenate(segments_by_deck[d], axis=0) if segments_by_deck[d] else np.zeros((sample_rate, 2))
+        p = preview_dir / f"preview_deck_{d}.wav"
+        sf.write(str(p), np.clip(arr, -0.99, 0.99), sample_rate, subtype="PCM_24")
+        deck_paths[d] = p
+        deck_arrays.append(arr)
+
+    master_arr = np.sum(deck_arrays, axis=0)
+    peak = float(np.max(np.abs(master_arr))) if master_arr.size else 0.0
+    if peak > 0.98:
+        master_arr = master_arr * (0.98 / peak)
+    master_path = preview_dir / "preview_master.wav"
+    sf.write(str(master_path), master_arr, sample_rate, subtype="PCM_24")
+    return master_path, deck_paths, cue_entries
+
+
+def _render_full_set_print(
+    manifest: dict,
+    manifest_dir: Path,
+    out_dir: Path,
+    sample_rate: int,
+    *,
+    staging_mode: str = "default",
+    dsp_profile: str | None = None,
+) -> dict:
+    """IMP-24 & IMP-26: Render continuous full-set offline audition WAV with local-BPM send FX & open staging."""
+    base_bpm = float(manifest.get("tempo_bpm", 124.0))
+    tempo_curve = manifest.get("tempo_curve")
+    total_beats = float(manifest["total_beats"])
+    total_sec = _beat_to_sec(total_beats, base_bpm, tempo_curve)
+    total_frames = max(1, round(total_sec * sample_rate))
+    b_vec = _window_beat_vector(0.0, total_beats, total_frames, base_bpm, tempo_curve)
+
+    master = np.zeros((total_frames, 2), dtype=np.float64)
+    slots = manifest.get("slots") or []
+    aux_clips = manifest.get("aux_clips") or []
+    slot_gains: list[float] = []
+    dub_fx_events: list[dict] = []
+    pitch_preserved = False
+    warping_backend: str | None = None
+    prewarped_cache: dict[int, tuple[np.ndarray, int, float]] = {}
+
+    for idx, s_obj in enumerate(slots):
+        s_start = float(s_obj["arr_start_beat"])
+        s_end = float(s_obj["arr_end_beat"])
+        i0 = int(np.searchsorted(b_vec, s_start, side="left"))
+        i1 = int(np.searchsorted(b_vec, s_end, side="left"))
+        if i1 <= i0:
+            raw_g = float(s_obj.get("gain_linear", 0.85))
+            slot_gains.append(min(1.28, raw_g) if staging_mode == "open_master" else raw_g)
+            continue
+
+        raw_g = float(s_obj.get("gain_linear", 0.85))
+        eff_g = round(min(1.28, max(0.30, raw_g)), 4) if staging_mode == "open_master" else raw_g
+        slot_gains.append(eff_g)
+
+        native_bpm = float(s_obj.get("native_bpm", base_bpm))
+        dur_s_play = max(0.1, (i1 - i0) / float(sample_rate))
+        play_bpm = ((s_end - s_start) / dur_s_play) * 60.0
+        if abs(play_bpm - native_bpm) > 0.65 or dsp_profile == "librubberband_mixed_formant/v1":
+            rel = s_obj.get("collected_file")
+            src = (manifest_dir / rel) if rel else None
+            if src is not None and src.is_file():
+                raw_pcm, sr_raw = sf.read(str(src), always_2d=True, dtype="float64")
+                if raw_pcm.shape[1] == 1:
+                    raw_pcm = np.repeat(raw_pcm, 2, axis=1)
+                ratio = play_bpm / max(native_bpm, 1.0)
+                warped_buf, backend_used = _time_stretch_pitch_locked(raw_pcm[:, :2], int(sr_raw), ratio)
+                prewarped_cache[idx] = (warped_buf, int(sr_raw), ratio)
+                pitch_preserved = True
+                warping_backend = backend_used
+
+        b_sub = b_vec[i0:i1]
+        pcm = _decode_warped_clip_span(
+            manifest_dir,
+            s_obj,
+            b_sub,
+            base_bpm,
+            dsp_profile=dsp_profile or "catmull_rom_cubic/v1",
+            gain_override=eff_g,
+            prewarped_pcm_cache=prewarped_cache,
+            slot_cache_key=idx,
+        )
+        pcm = _clamp_outlier_spikes(pcm)
+
+        mode = s_obj.get("transition_mode", "sculpt")
+        next_slot = slots[idx + 1] if (idx + 1) < len(slots) else None
+        next_mode = next_slot.get("transition_mode", "sculpt") if next_slot is not None else None
+        in_ov = float(s_obj.get("overlap_from_prev", 0.0)) if idx > 0 else 0.0
+        in_sw_rel = float(s_obj.get("swap_beats", 0.5 * in_ov)) if in_ov > 0 else 0.0
+        out_ov = float(next_slot.get("overlap_from_prev", 0.0)) if next_slot is not None else 0.0
+        out_sw_rel = float(next_slot.get("swap_beats", 0.5 * out_ov)) if out_ov > 0 else 0.0
+        fout_b = float(s_obj.get("fade_out_beats", 0.0))
+
+        pcm = _apply_mid_carve(pcm, b_sub, s_start, s_end, s_obj.get("mid_gain_db"), sample_rate)
+        if (mode in _FOUR_BAND_MODES and in_ov >= 4.0) or (next_mode in _FOUR_BAND_MODES and out_ov >= 4.0):
+            in_style = mode if (idx > 0 and mode in _FOUR_BAND_MODES) else None
+            out_style = next_mode if (next_slot is not None and next_mode in _FOUR_BAND_MODES) else None
+            shaped = _apply_4band_slot_envelopes(
+                pcm,
+                b_sub,
+                s_start,
+                s_end,
+                in_style,
+                in_ov,
+                in_sw_rel,
+                out_style,
+                out_ov,
+                out_sw_rel,
+                fout_b,
+                sample_rate,
+                stage_headroom=0.72 if staging_mode == "open_master" else 0.85,
+                in_has_explicit_mid=(s_obj.get("mid_gain_db") is not None),
+                out_has_explicit_mid=(s_obj.get("mid_gain_db") is not None),
+            )
+        else:
+            vol = np.full(len(b_sub), 0.72 if staging_mode == "open_master" else 0.85, dtype=np.float64)
+            if mode == "sculpt" and in_ov > 0.0:
+                fin_b = float(s_obj.get("fade_in_beats", min(in_ov, 16.0)))
+                if fin_b > 0.0:
+                    in_m = b_sub < (s_start + fin_b)
+                    if np.any(in_m):
+                        vol[in_m] *= 0.20 + 0.80 * np.clip((b_sub[in_m] - s_start) / fin_b, 0.0, 1.0)
+            if fout_b > 0.0:
+                out_m = b_sub > (s_end - fout_b)
+                if np.any(out_m):
+                    vol[out_m] *= np.clip((s_end - b_sub[out_m]) / fout_b, 0.0, 1.0)
+            if next_slot is not None and next_mode in ("hardcut", "stark", "chapter_breath"):
+                vol[b_sub >= float(next_slot["arr_start_beat"])] = 0.0
+            hpf_vec = np.full(len(b_sub), _DEFAULT_HPF_HZ, dtype=np.float64)
+            if mode == "sculpt" and in_sw_rel > 0.0:
+                sw_in = float(s_obj.get("swap_arr_beat", s_start + in_sw_rel))
+                hpf_vec[b_sub < sw_in] = _HANDOFF_HPF_HZ
+            if next_slot is not None and next_mode == "sculpt" and out_ov > 0.0 and out_sw_rel > 0.0:
+                sw_out = float(next_slot.get("swap_arr_beat", float(next_slot["arr_start_beat"]) + out_sw_rel))
+                hpf_vec[b_sub >= sw_out] = _HANDOFF_HPF_HZ
+            shaped = _apply_piecewise_hpf(pcm, hpf_vec, sample_rate) * vol[:, None]
+
+        master[i0:i1] += shaped
+
+        # IMP-33: Optional metric modulation 16th-note dotted-rhythm shaker/hat lead-in cue
+        mm_cue = s_obj.get("metric_mod_cue")
+        if idx > 0 and isinstance(mm_cue, dict):
+            cue_beats = float(mm_cue.get("cue_beats", 4.0))
+            cue_b0 = max(0.0, s_start - cue_beats)
+            ci0 = int(np.searchsorted(b_vec, cue_b0, side="left"))
+            ci1 = i0
+            if ci1 > ci0 + 32:
+                cue_buf = _synth_metric_mod_shaker_cue(
+                    (ci1 - ci0) / float(sample_rate),
+                    play_bpm,
+                    sample_rate,
+                    style=str(mm_cue.get("style", "dotted_cadence_16th")),
+                    hpf_hz=float(mm_cue.get("hpf_hz", 2400.0)),
+                    level=float(mm_cue.get("level", 0.16)),
+                )
+                master[ci0:ci1] += cue_buf
+
+        # IMP-24: Render local-BPM-synced send FX (reverb_throw / delay_throw)
+        rev_spec = s_obj.get("reverb_throw")
+        del_spec = s_obj.get("delay_throw")
+        if rev_spec or del_spec:
+            rev_items = ([rev_spec] if isinstance(rev_spec, dict) else list(rev_spec)) if rev_spec else []
+            del_items = ([del_spec] if isinstance(del_spec, dict) else list(del_spec)) if del_spec else []
+            max_throws = max(len(rev_items), len(del_items))
+            for tk in range(max_throws):
+                r_it = rev_items[tk] if tk < len(rev_items) else None
+                d_it = del_items[tk] if tk < len(del_items) else None
+                ref_it = d_it or r_it
+                ab0 = s_start + float(ref_it["rel_start_beat"])
+                ab1 = s_start + float(ref_it["rel_end_beat"])
+                ai0 = int(np.searchsorted(b_vec, ab0, side="left"))
+                ai1 = int(np.searchsorted(b_vec, ab1, side="left"))
+                if ai1 > ai0 + 64:
+                    t_span = max(0.1, (ai1 - ai0) / float(sample_rate))
+                    local_bpm = ((ab1 - ab0) / t_span) * 60.0
+                    rev_lvl = float(r_it.get("level", 0.18)) if r_it else 0.0
+                    dly_lvl = float(d_it.get("level", 0.16)) if d_it else 0.0
+                    seg_in = shaped[max(0, ai0 - i0) : max(0, ai1 - i0)].copy()
+                    if len(seg_in) > 16:
+                        w_env = np.linspace(0.0, 1.0, len(seg_in))[:, None]
+                        fx_tail = _render_local_dub_accent(seg_in * w_env, local_bpm, sample_rate, rev_lvl, dly_lvl)
+                        take = min(len(fx_tail), total_frames - ai0)
+                        master[ai0 : ai0 + take] += fx_tail[:take]
+                        dub_fx_events.append(
+                            {
+                                "slot_index": idx + 1,
+                                "arr_start_beat": round(ab0, 4),
+                                "arr_end_beat": round(ab1, 4),
+                                "local_bpm": round(local_bpm, 3),
+                                "delay_ms": round(0.75 * 60000.0 / max(local_bpm, 1.0), 3),
+                                "rev_level": rev_lvl,
+                                "dly_level": dly_lvl,
+                            }
+                        )
+
+    # Render aux & vocals onto full-set master
+    for a_obj in aux_clips:
+        a_start = float(a_obj["arr_start_beat"])
+        a_end = float(a_obj["arr_end_beat"])
+        ai0 = int(np.searchsorted(b_vec, a_start, side="left"))
+        ai1 = int(np.searchsorted(b_vec, a_end, side="left"))
+        if ai1 <= ai0:
+            continue
+        b_sub = b_vec[ai0:ai1]
+        pcm_a = _decode_warped_clip_span(
+            manifest_dir, a_obj, b_sub, base_bpm, dsp_profile=dsp_profile or "catmull_rom_cubic/v1"
+        )
+        vol_lvl = float(a_obj.get("volume_linear", 0.85))
+        vol = np.full(len(b_sub), vol_lvl, dtype=np.float64)
+        fin_b = float(a_obj.get("fade_in_beats", 0.0))
+        if fin_b > 0.0:
+            in_m = b_sub < (a_start + fin_b)
+            if np.any(in_m):
+                vol[in_m] = vol_lvl * np.clip((b_sub[in_m] - a_start) / fin_b, 0.0, 1.0)
+        fout_b = float(a_obj.get("fade_out_beats", 0.0))
+        if fout_b > 0.0:
+            out_m = b_sub > (a_end - fout_b)
+            if np.any(out_m):
+                vol[out_m] = vol_lvl * np.clip((a_end - b_sub[out_m]) / fout_b, 0.0, 1.0)
+        hpf_hz = float(a_obj["hpf_hz"]) if a_obj.get("hpf_hz") is not None else _DEFAULT_HPF_HZ
+        if hpf_hz > 36.0:
+            pcm_a = _apply_piecewise_hpf(pcm_a, np.full(len(b_sub), hpf_hz), sample_rate)
+        pcm_a = _apply_mid_carve(pcm_a, b_sub, a_start, a_end, a_obj.get("mid_gain_db"), sample_rate)
+        master[ai0:ai1] += pcm_a * vol[:, None]
+
+    if staging_mode == "open_master":
+        master_stats = _audiophile_open_master(master, sample_rate, target_rms_db=-18.0)
+    else:
+        ceil = 10.0 ** (-1.50 / 20.0)
+        pk = float(np.max(np.abs(master))) if len(master) else 0.0
+        if pk > ceil:
+            master *= ceil / pk
+        rms_db = 20.0 * math.log10(math.sqrt(float(np.mean(master * master)) + 1e-24))
+        pk_db = 20.0 * math.log10(max(float(np.max(np.abs(master))), 1e-12))
+        master_stats = {
+            "out_rms_dbfs": round(rms_db, 3),
+            "peak_dbfs": round(pk_db, 3),
+            "crest_factor_db": round(pk_db - rms_db, 3),
+        }
+
+    full_path = out_dir / "full_set_render.wav"
+    sf.write(str(full_path), np.clip(master, -0.999, 0.999), sample_rate, subtype="PCM_24")
+    return {
+        "full_set_render_path": str(full_path),
+        "full_set_render_sha256": sha256_file(full_path),
+        "slot_gains": slot_gains,
+        "master_stats": master_stats,
+        "dub_fx_events": dub_fx_events,
+        "pitch_preserved": pitch_preserved,
+        "warping_backend": warping_backend,
+    }
+
+
+def _verify_manifest_integrity(m_path: Path, manifest: dict) -> None:
+    """Verify build_manifest.json.sha256 sidecar and staged media/ALS digests against tampering."""
+    sha_sidecar = m_path.parent / "build_manifest.json.sha256"
+    if sha_sidecar.is_file():
+        expected_digest = sha_sidecar.read_text(encoding="utf-8").strip().split()[0]
+        actual_digest = hashlib.sha256(m_path.read_bytes()).hexdigest()
+        if actual_digest != expected_digest:
+            raise PocketError(
+                f"Manifest integrity mismatch on {m_path}: build_manifest.json sha256 tampering detected"
+            )
+    collected = manifest.get("collected_media") or {}
+    for name, entry in collected.items():
+        if not isinstance(entry, dict):
+            continue
+        rel = entry.get("relative_path") or f"Samples/Imported/{name}"
+        staged_p = m_path.parent / rel
+        if staged_p.is_file():
+            exp = entry.get("staged_sha256") or entry.get("sha256")
+            if exp and sha256_file(staged_p) != exp:
+                raise PocketError(f"Collected media integrity mismatch on {rel}")
+    als_sha = manifest.get("als_sha256")
+    als_p = Path(manifest["als_path"]) if manifest.get("als_path") else None
+    if als_sha and als_p is not None and als_p.is_file() and sha256_file(als_p) != als_sha:
+        raise PocketError("ALS file sha256 digest mismatch against build_manifest.json")
+
+
+def set_audition_plan(
+    *,
+    build_manifest_path: str,
+    output_dir: str,
+    pre_roll_beats: float = 8.0,
+    post_roll_beats: float = 8.0,
+    master_render_path: str | None = None,
+    deck_render_paths: dict[str, str] | None = None,
+    render_rough_preview: bool = False,
+    render_full_set: bool = False,
+    staging_mode: str = "default",
+    dsp_profile: str | None = None,
+) -> dict:
+    """Extract transition audition windows from a set_build_als manifest and emit a handoff batch plan."""
+    m_path = Path(_text(build_manifest_path, "build_manifest_path")).expanduser().resolve()
+    if not m_path.is_file():
+        raise PocketError("build_manifest_path does not exist")
+    out_dir = Path(_text(output_dir, "output_dir")).expanduser().resolve()
+    if out_dir.exists():
+        raise PocketError("set_audition_plan output_dir already exists; choose a fresh directory")
+    if type(render_rough_preview) is not bool:
+        raise PocketError("render_rough_preview must be a boolean")
+    if type(render_full_set) is not bool:
+        raise PocketError("render_full_set must be a boolean")
+    if staging_mode not in _VALID_STAGING_MODES:
+        raise PocketError(f"Unsupported staging_mode {staging_mode!r}; expected one of {_VALID_STAGING_MODES}")
+    if dsp_profile is not None and dsp_profile not in _VALID_DSP_PROFILES:
+        raise PocketError(f"Unsupported dsp_profile {dsp_profile!r}; expected one of {_VALID_DSP_PROFILES}")
+    if type(pre_roll_beats) not in (int, float) or pre_roll_beats < 0.0:
+        raise PocketError("pre_roll_beats must be >= 0")
+    if type(post_roll_beats) not in (int, float) or post_roll_beats < 0.0:
+        raise PocketError("post_roll_beats must be >= 0")
+
+    manifest = json.loads(m_path.read_text(encoding="utf-8"))
+    if manifest.get("schema") != "pocket.set-build/v1":
+        raise PocketError("build_manifest_path must be a pocket.set-build/v1 manifest")
+    _verify_manifest_integrity(m_path, manifest)
+    slots = manifest.get("slots") or []
+    if len(slots) < 2:
+        raise PocketError("set_audition_plan requires at least 2 slots in build_manifest.json")
+
+    base_bpm = float(manifest.get("tempo_bpm", 124.0))
+    tempo_curve = manifest.get("tempo_curve")
+    aux_clips = manifest.get("aux_clips") or []
+    harmonic_transitions = {
+        h.get("transition_id"): h for h in (manifest.get("harmonic_transitions") or []) if isinstance(h, dict)
+    }
+
+    collected = manifest.get("collected_media") or {}
+    sample_rate = 48000
+    for entry in collected.values():
+        if isinstance(entry, dict) and isinstance(entry.get("sample_rate"), int):
+            sample_rate = entry["sample_rate"]
+            break
+
+    transitions: list[dict] = []
+    for idx in range(len(slots) - 1):
+        out_s = slots[idx]
+        in_s = slots[idx + 1]
+        tid = f"T{idx + 1:02d}"
+        mode = in_s.get("transition_mode", "sculpt")
+        ov_start = float(in_s["arr_start_beat"])
+        ov_end = float(out_s["arr_end_beat"])
+        ov_end = max(ov_end, ov_start)
+        if mode in ("hardcut", "stark", "chapter_breath"):
+            swap_beat = ov_start
+        elif "swap_arr_beat" in in_s and float(in_s["swap_arr_beat"]) > ov_start:
+            swap_beat = float(in_s["swap_arr_beat"])
+        else:
+            swap_beat = 0.5 * (ov_start + ov_end)
+
+        win_start_b = max(0.0, ov_start - float(pre_roll_beats))
+        win_end_b = ov_end + float(post_roll_beats)
+
+        win_start_s = _beat_to_sec(win_start_b, base_bpm, tempo_curve)
+        win_end_s = _beat_to_sec(win_end_b, base_bpm, tempo_curve)
+        swap_sec = _beat_to_sec(swap_beat, base_bpm, tempo_curve)
+
+        overlapping_aux = [
+            a["label"]
+            for a in aux_clips
+            if float(a["arr_start_beat"]) < win_end_b and float(a["arr_end_beat"]) > win_start_b
+        ]
+        transitions.append(
+            {
+                "transition_id": tid,
+                "outgoing_slot_index": out_s["index"],
+                "outgoing_deck": out_s["deck"],
+                "outgoing_label": out_s["label"],
+                "outgoing_groove_profile": out_s.get("groove_profile"),
+                "incoming_slot_index": in_s["index"],
+                "incoming_deck": in_s["deck"],
+                "incoming_label": in_s["label"],
+                "incoming_groove_profile": in_s.get("groove_profile"),
+                "transition_mode": mode,
+                "overlap_beats": [ov_start, ov_end],
+                "window_beats": [win_start_b, win_end_b],
+                "swap_beat": swap_beat,
+                "window_start_sec": round(win_start_s, 4),
+                "window_end_sec": round(win_end_s, 4),
+                "swap_sec": round(swap_sec, 4),
+                "swap_frame": round(swap_sec * sample_rate),
+                "overlap_frames": [round(win_start_s * sample_rate), round(win_end_s * sample_rate)],
+                "overlapping_aux": overlapping_aux,
+                "metric_mod_cue": in_s.get("metric_mod_cue"),
+                "metric_mod_cue_rendered": bool(
+                    isinstance(in_s.get("metric_mod_cue"), dict)
+                    and (render_rough_preview or render_full_set)
+                ),
+                **({"harmonic_relation": harmonic_transitions[tid]} if tid in harmonic_transitions else {}),
+            }
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=False)
+    handoff_manifest_path: Path | None = None
+    dsp_fidelity = "unbound_plan_only"
+
+    if master_render_path is not None or deck_render_paths is not None:
+        if not master_render_path or not isinstance(deck_render_paths, dict) or len(deck_render_paths) < 2:
+            raise PocketError("Binding Live renders requires master_render_path and at least 2 deck_render_paths")
+        m_file = Path(master_render_path).expanduser().resolve()
+        m_asset = identify_audio(m_file)
+        sample_rate = m_asset["sample_rate"]
+        decks_desc = []
+        for d_id, d_path_str in sorted(deck_render_paths.items()):
+            d_file = Path(d_path_str).expanduser().resolve()
+            d_asset = identify_audio(d_file)
+            decks_desc.append(
+                {
+                    "id": str(d_id),
+                    "clock_id": manifest["als_sha256"][:16],
+                    "rendition": manifest.get("branch_name", "main"),
+                    "origin_frame": 0,
+                    "path": str(d_file),
+                    "sha256": d_asset["sha256"],
+                }
+            )
+        cues = [
+            {
+                "id": tr["transition_id"],
+                "frame": round(tr["swap_sec"] * sample_rate),
+                "producer": "pocket.set-audition/v1",
+                "label": f"{tr['transition_id']}: {tr['outgoing_label']} -> {tr['incoming_label']}",
+                "expected_low_before": tr["outgoing_deck"],
+                "expected_low_after": tr["incoming_deck"],
+                "overlap_bounds": [
+                    round(tr["window_start_sec"] * sample_rate),
+                    round(tr["window_end_sec"] * sample_rate),
+                ],
+            }
+            for tr in transitions
+        ]
+        handoff_doc = {
+            "schema": HANDOFF_MANIFEST_SCHEMA,
+            "clock_id": manifest["als_sha256"][:16],
+            "rendition": manifest.get("branch_name", "main"),
+            "alignment_producer": "pocket.set-audition/v1",
+            "sample_rate": sample_rate,
+            "deck_gain_basis": "common_print_gain",
+            "master": {
+                "id": "master",
+                "clock_id": manifest["als_sha256"][:16],
+                "rendition": manifest.get("branch_name", "main"),
+                "origin_frame": 0,
+                "path": str(m_file),
+                "sha256": m_asset["sha256"],
+            },
+            "decks": decks_desc,
+            "cues": cues,
+        }
+        handoff_manifest_path = out_dir / "handoff_batch_manifest.json"
+        handoff_manifest_path.write_text(json.dumps(handoff_doc, indent=2, sort_keys=True), encoding="utf-8")
+        dsp_fidelity = "live_exported_prints"
+    elif render_rough_preview:
+        m_file, d_files, cues = _render_rough_preview_prints(
+            manifest, m_path.parent, transitions, out_dir / "rough_preview", sample_rate, dsp_profile=dsp_profile
+        )
+        handoff_doc = {
+            "schema": HANDOFF_MANIFEST_SCHEMA,
+            "clock_id": manifest["als_sha256"][:16],
+            "rendition": f"{manifest.get('branch_name', 'main')}_rough_preview",
+            "alignment_producer": "pocket.set-audition/v1",
+            "sample_rate": sample_rate,
+            "deck_gain_basis": "common_print_gain",
+            "master": {
+                "id": "master",
+                "clock_id": manifest["als_sha256"][:16],
+                "rendition": f"{manifest.get('branch_name', 'main')}_rough_preview",
+                "origin_frame": 0,
+                "path": str(m_file),
+                "sha256": sha256_file(m_file),
+            },
+            "decks": [
+                {
+                    "id": d_id,
+                    "clock_id": manifest["als_sha256"][:16],
+                    "rendition": f"{manifest.get('branch_name', 'main')}_rough_preview",
+                    "origin_frame": 0,
+                    "path": str(d_p),
+                    "sha256": sha256_file(d_p),
+                }
+                for d_id, d_p in sorted(d_files.items())
+            ],
+            "cues": cues,
+        }
+        handoff_manifest_path = out_dir / "handoff_batch_manifest.json"
+        handoff_manifest_path.write_text(json.dumps(handoff_doc, indent=2, sort_keys=True), encoding="utf-8")
+        dsp_fidelity = f"offline_dsp_{dsp_profile}" if dsp_profile is not None else "preview_only_not_live_dsp"
+
+    full_set_info: dict = {}
+    if render_full_set:
+        full_set_info = _render_full_set_print(
+            manifest,
+            m_path.parent,
+            out_dir,
+            sample_rate,
+            staging_mode=staging_mode,
+            dsp_profile=dsp_profile,
+        )
+        if full_set_info.get("pitch_preserved"):
+            dsp_fidelity = "offline_dsp_librubberband_v1"
+        elif dsp_profile is not None:
+            dsp_fidelity = f"offline_dsp_{dsp_profile}"
+
+    plan = {
+        "schema": PLAN_SCHEMA,
+        "build_manifest_path": str(m_path),
+        "project_name": manifest.get("project_name"),
+        "branch_name": manifest.get("branch_name"),
+        "als_sha256": manifest.get("als_sha256"),
+        "sample_rate": sample_rate,
+        "dsp_fidelity": dsp_fidelity,
+        "dsp_profile": dsp_profile,
+        "staging_mode": staging_mode,
+        "pre_roll_beats": float(pre_roll_beats),
+        "post_roll_beats": float(post_roll_beats),
+        "transition_count": len(transitions),
+        "handoff_batch_manifest_path": str(handoff_manifest_path) if handoff_manifest_path else None,
+        "sequencing_warnings": manifest.get("sequencing_warnings") or [],
+        "tempo_fold_warnings": manifest.get("tempo_fold_warnings") or [],
+        "transitions": transitions,
+        **full_set_info,
+    }
+    plan_path = out_dir / "audition_plan.json"
+    plan_bytes = json.dumps(plan, indent=2, sort_keys=True).encode("utf-8")
+    plan_path.write_bytes(plan_bytes)
+    plan["audition_plan_path"] = str(plan_path)
+    plan["audition_plan_sha256"] = hashlib.sha256(plan_bytes).hexdigest()
+    return plan
+
+
+def _summarize_review_cues(batch_report: dict, plan: dict) -> list[dict]:
+    plan_by_id = {t["transition_id"]: t for t in plan.get("transitions", [])}
+    out = []
+    for cue_rep in batch_report.get("cues", []):
+        cid = cue_rep["cue"]["id"]
+        so = cue_rep.get("sustained_overlap") or {}
+        pairs = so.get("kick_flam_pairs") or []
+        flam_count = sum(int(p.get("flam_kicks", 0)) for p in pairs)
+        med_lags = [p["median_lag_ms"] for p in pairs if p.get("median_lag_ms") is not None]
+        vm = so.get("vocal_lead_masking") or {}
+        tr_meta = plan_by_id.get(cid, {})
+        out.append(
+            {
+                "transition_id": cid,
+                "outgoing_label": tr_meta.get("outgoing_label"),
+                "incoming_label": tr_meta.get("incoming_label"),
+                "transition_mode": tr_meta.get("transition_mode"),
+                "outgoing_groove_profile": tr_meta.get("outgoing_groove_profile"),
+                "incoming_groove_profile": tr_meta.get("incoming_groove_profile"),
+                "flam_detected": bool(so.get("flam_detected", False)),
+                "flam_kick_count": flam_count,
+                "kick_median_lag_ms": round(float(max(med_lags)), 3) if med_lags else None,
+                "sub_kick_collision_fraction": so.get("sub_kick_collision_fraction"),
+                "low_mid_buildup_fraction": so.get("low_mid_buildup_fraction"),
+                "hi_hat_clash_fraction": so.get("hi_hat_clash_fraction"),
+                "vocal_masking_fraction": vm.get("masking_fraction"),
+                "low_ownership_before": cue_rep["low_ownership"]["before"]["comparison"],
+                "low_ownership_after": cue_rep["low_ownership"]["after"]["comparison"],
+                "harmonic_relation": tr_meta.get("harmonic_relation"),
+                # D3 human listening verdict is strictly separated from physical metrics.
+                "human_verdict": None,
+            }
+        )
+    return out
+
+
+def set_audition_review(
+    *,
+    audition_plan_path: str,
+    output_dir: str,
+    compare_audition_plan_path: str | None = None,
+    bands_profile: str = "four_band",
+    flam_threshold_ms: float = 12.0,
+) -> dict:
+    """Run single-hash multi-cue physical auditioning on an audition_plan.json (plus optional branch diff)."""
+    if bands_profile not in _VALID_BAND_PROFILES:
+        raise PocketError(f"bands_profile must be one of {_VALID_BAND_PROFILES}")
+    if type(flam_threshold_ms) not in (int, float) or not math.isfinite(flam_threshold_ms) or flam_threshold_ms <= 0:
+        raise PocketError("flam_threshold_ms must be a positive finite number")
+    plan_p = Path(_text(audition_plan_path, "audition_plan_path")).expanduser().resolve()
+    if not plan_p.is_file():
+        raise PocketError("audition_plan_path does not exist")
+    out_dir = Path(_text(output_dir, "output_dir")).expanduser().resolve()
+    if out_dir.exists():
+        raise PocketError("set_audition_review output_dir already exists; choose a fresh directory")
+
+    plan = json.loads(plan_p.read_text(encoding="utf-8"))
+    if plan.get("schema") != PLAN_SCHEMA:
+        raise PocketError("audition_plan_path must be a pocket.set-audition-plan/v1 document")
+    hm_path = plan.get("handoff_batch_manifest_path")
+    if not hm_path or not Path(hm_path).is_file():
+        raise PocketError("audition_plan has no bound renders or rough preview; pass renders or render_rough_preview=True")
+
+    batch = aural_handoff_batch(
+        manifest_path=hm_path,
+        bands_profile=bands_profile,
+        flam_threshold_ms=flam_threshold_ms,
+    )
+    cue_cards = _summarize_review_cues(batch, plan)
+
+    out_dir.mkdir(parents=True, exist_ok=False)
+    branch_diff = None
+    if compare_audition_plan_path is not None:
+        cmp_p = Path(_text(compare_audition_plan_path, "compare_audition_plan_path")).expanduser().resolve()
+        if not cmp_p.is_file():
+            raise PocketError("compare_audition_plan_path does not exist")
+        cmp_plan = json.loads(cmp_p.read_text(encoding="utf-8"))
+        cmp_hm = cmp_plan.get("handoff_batch_manifest_path")
+        if not cmp_hm or not Path(cmp_hm).is_file():
+            raise PocketError("compare_audition_plan_path has no bound handoff_batch_manifest_path")
+        cmp_batch = aural_handoff_batch(
+            manifest_path=cmp_hm,
+            bands_profile=bands_profile,
+            flam_threshold_ms=flam_threshold_ms,
+        )
+        cmp_cards = {c["transition_id"]: c for c in _summarize_review_cues(cmp_batch, cmp_plan)}
+        diffs = []
+        resolved_flams = []
+        new_flams = []
+        for card in cue_cards:
+            tid = card["transition_id"]
+            other = cmp_cards.get(tid)
+            if other is None:
+                continue
+            delta_flams = card["flam_kick_count"] - other["flam_kick_count"]
+            if other["flam_detected"] and not card["flam_detected"]:
+                resolved_flams.append(tid)
+            elif not other["flam_detected"] and card["flam_detected"]:
+                new_flams.append(tid)
+            diffs.append(
+                {
+                    "transition_id": tid,
+                    "candidate_flam_detected": card["flam_detected"],
+                    "baseline_flam_detected": other["flam_detected"],
+                    "delta_flam_kick_count": delta_flams,
+                    "candidate_kick_median_lag_ms": card["kick_median_lag_ms"],
+                    "baseline_kick_median_lag_ms": other["kick_median_lag_ms"],
+                }
+            )
+        branch_diff = {
+            "candidate_branch": plan.get("branch_name"),
+            "baseline_branch": cmp_plan.get("branch_name"),
+            "resolved_flams": resolved_flams,
+            "new_flams": new_flams,
+            "transitions": diffs,
+        }
+        (out_dir / "branch_diff.json").write_text(json.dumps(branch_diff, indent=2, sort_keys=True), encoding="utf-8")
+
+    review = {
+        "schema": REVIEW_SCHEMA,
+        "audition_plan_path": str(plan_p),
+        "project_name": plan.get("project_name"),
+        "branch_name": plan.get("branch_name"),
+        "als_sha256": plan.get("als_sha256"),
+        "dsp_fidelity": plan.get("dsp_fidelity"),
+        "bands_profile": bands_profile,
+        "flam_threshold_ms": flam_threshold_ms,
+        "hashed_files_count": batch["hashed_files_count"],
+        "sequencing_warnings": plan.get("sequencing_warnings") or [],
+        "tempo_fold_warnings": plan.get("tempo_fold_warnings") or [],
+        "summary": {
+            **batch["summary"],
+            "human_verdicts_recorded": 0,
+        },
+        "transitions": cue_cards,
+        **({"branch_diff": branch_diff} if branch_diff is not None else {}),
+        "verdict_policy": (
+            "Physical handoff diagnostics never certify musical quality; record attributed D3 "
+            "human listening verdicts (keep/drop/tweak) separately after auditioning."
+        ),
+    }
+    (out_dir / "audition_review.json").write_text(json.dumps(review, indent=2, sort_keys=True), encoding="utf-8")
+    return review

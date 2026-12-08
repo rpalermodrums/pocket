@@ -1,0 +1,2484 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Route A offline Ableton Live (.als) set builder with sealed manifests and safety gates."""
+
+from __future__ import annotations
+
+import copy
+import gzip
+import hashlib
+import json
+import math
+import shutil
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+from scipy.signal import butter, sosfilt
+
+from .assets import identify_audio, sha256_file
+from .aural_drum_grid import (
+    analyze_groove_feel_and_brightness,
+    compute_beat_locked_warps,
+    compute_zero_phase_grid_lock,
+    detect_tempo_fold_autocorr,
+    score_bar1_beat1_parity,
+)
+from .aural_harmony import (
+    assess_chroma_dissonance,
+    classify_harmonic_relation,
+    compute_audio_span_chroma,
+    read_chroma_profile,
+)
+from .aural_signal import DROPOUT_LAYER, measure_span_loudness
+from .aural_store import aural_query
+from .errors import PocketError
+from .thread import inspect_set
+
+SCHEMA = "pocket.set-build/v1"
+_DEFAULT_EQ8_HPF = 32.0
+_DEFAULT_EQ8_LPF = 19000.0
+_HANDOFF_HPF = 240.0
+_COLLISION_HPF_MIN_HZ = 150.0
+_VALID_TRANSITION_MODES = (
+    "sculpt",
+    "hardcut",
+    "stark",
+    "harmonic_weave",
+    "stem_handoff",
+    "chapter_breath",
+    "subdivision_pivot",
+    "tight_hat_breakbeat",
+    "rotary_groove_blend",
+    "breakbeat_quick_blend",
+    "auto",
+)
+_WARP_MODE_MAP = {
+    "beats": 0,
+    "tones": 1,
+    "texture": 2,
+    "repitch": 3,
+    "complex": 4,
+    "complex_pro": 6,
+}
+_VALID_LOUDNESS_MODES = ("manual", "headroom_contour")
+_DEFAULT_HEADROOM_TARGET_DB = -16.0
+
+
+def _compute_headroom_gain_linear(
+    source_path: str,
+    src_start_sec: float,
+    duration_beats: float,
+    native_bpm: float,
+    target_db: float,
+) -> tuple[float, dict]:
+    """Compute post-fader peak-protected clip gain matching active-body RMS to target_db."""
+    dur_s = duration_beats * (60.0 / native_bpm)
+    meas = measure_span_loudness(source_path, src_start_sec, src_start_sec + dur_s, compute_true_peak=False)
+    raw_rms_db = float(meas["active_rms_dbfs"])
+    p9995_lin = max(float(meas["p9995_linear"]), 1e-6)
+    desired_scale = 10.0 ** ((target_db - raw_rms_db) / 20.0)
+    base_gain = 0.85 * desired_scale
+    post_fader_safe_max = 0.96 / (p9995_lin * 0.85)
+    peak_protected = bool(base_gain > post_fader_safe_max)
+    gain_lin = float(np.clip(min(base_gain, post_fader_safe_max), 0.30, 2.40))
+    staged_rms_db = raw_rms_db + 20.0 * math.log10(gain_lin / 0.85)
+    return round(gain_lin, 4), {
+        "raw_active_rms_dbfs": round(raw_rms_db, 3),
+        "integrated_lufs": meas["integrated_lufs"],
+        "p9995_dbfs": meas["p9995_dbfs"],
+        "crest_factor_db": meas["crest_factor_db"],
+        "target_rms_dbfs": round(float(target_db), 3),
+        "gain_linear": round(gain_lin, 4),
+        "staged_rms_dbfs": round(float(staged_rms_db), 3),
+        "peak_protected": peak_protected,
+    }
+
+
+def _text(value, name):
+    if not isinstance(value, str) or not value.strip():
+        raise PocketError(f"set_build_als {name} must be a nonempty string")
+    return value
+
+
+def _set_envelope_points(track, target_id, points):
+    envs = track.find("./AutomationEnvelopes/Envelopes")
+    if envs is None:
+        return
+    for env in list(envs.findall("./AutomationEnvelope")):
+        pid = env.find("./EnvelopeTarget/PointeeId")
+        if pid is not None and pid.attrib.get("Value") == str(target_id):
+            envs.remove(env)
+    next_id = max((int(e.attrib.get("Id", "0")) for e in envs.findall("./AutomationEnvelope")), default=-1) + 1
+    env_el = ET.SubElement(envs, "AutomationEnvelope", {"Id": str(next_id)})
+    et_el = ET.SubElement(env_el, "EnvelopeTarget")
+    ET.SubElement(et_el, "PointeeId", {"Value": str(target_id)})
+    auto_el = ET.SubElement(env_el, "Automation")
+    ev_el = ET.SubElement(auto_el, "Events")
+    dedup = {round(float(t), 4): float(v) for t, v in points}
+    sorted_pts = sorted(dedup.items(), key=lambda x: x[0])
+    init_val = sorted_pts[0][1] if sorted_pts else 0.0
+    ET.SubElement(ev_el, "FloatEvent", {"Id": "0", "Time": "-63072000", "Value": f"{init_val:.6f}"})
+    for eid, (t, v) in enumerate(sorted_pts, start=1):
+        ET.SubElement(ev_el, "FloatEvent", {"Id": str(eid), "Time": f"{t:.4f}", "Value": f"{v:.6f}"})
+    ET.SubElement(auto_el, "AutomationTransformViewState")
+
+
+def _load_dropouts_sec(slot: dict) -> list[tuple[float, float]]:
+    spans: list[tuple[float, float]] = []
+    if "low_end_dropouts_sec" in slot and slot["low_end_dropouts_sec"] is not None:
+        for pair in slot["low_end_dropouts_sec"]:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2 or pair[0] >= pair[1]:
+                raise PocketError("low_end_dropouts_sec entries must be [start_s, end_s] pairs")
+            spans.append((float(pair[0]), float(pair[1])))
+    if slot.get("aural_path"):
+        aural_p = str(Path(slot["aural_path"]).expanduser().resolve())
+        from .aural_store import aural_inspect
+
+        info = aural_inspect(path=aural_p)
+        rate = info["source"]["sample_rate"]
+        total_frames = info["source"]["frames"]
+        layer_names = {item["name"] for item in info["layers"]}
+        if DROPOUT_LAYER in layer_names:
+            cursor = None
+            while True:
+                page = aural_query(
+                    path=aural_p,
+                    layer=DROPOUT_LAYER,
+                    start_frame=0,
+                    end_frame=total_frames,
+                    limit=128,
+                    cursor=cursor,
+                )
+                for row in page["rows"]:
+                    spans.append((row["start_frame"] / rate, row["end_frame"] / rate))
+                cursor = page["next_cursor"]
+                if cursor is None:
+                    break
+    return spans
+
+
+def _check_breakdown_collisions(
+    slot_label: str,
+    src_start_sec: float,
+    native_bpm: float,
+    hpf_cuts: list[dict],
+    dropouts_sec: list[tuple[float, float]],
+    allow_breakdown_collision: bool,
+) -> list[dict]:
+    if not hpf_cuts or not dropouts_sec:
+        return []
+    sec_per_beat = 60.0 / native_bpm
+    collisions = []
+    for cut in hpf_cuts:
+        freq = float(cut.get("freq_hz", 0.0))
+        if freq < _COLLISION_HPF_MIN_HZ:
+            continue
+        rel_start = float(cut["rel_start_beat"])
+        rel_end = float(cut["rel_end_beat"])
+        cut_lo = src_start_sec + rel_start * sec_per_beat
+        cut_hi = src_start_sec + rel_end * sec_per_beat
+        for d_lo, d_hi in dropouts_sec:
+            if cut_lo < d_hi and d_lo < cut_hi:
+                collisions.append(
+                    {
+                        "slot": slot_label,
+                        "cut_source_sec": [round(cut_lo, 3), round(cut_hi, 3)],
+                        "dropout_source_sec": [round(d_lo, 3), round(d_hi, 3)],
+                        "freq_hz": freq,
+                    }
+                )
+    if collisions and not allow_breakdown_collision:
+        first = collisions[0]
+        raise PocketError(
+            f"Automated HPF cut ({first['freq_hz']} Hz at {first['cut_source_sec']}s) on {slot_label} "
+            f"collides with detected low-end dropout {first['dropout_source_sec']}s; "
+            f"adjust the cut or pass allow_breakdown_collision=True explicitly"
+        )
+    return collisions
+
+
+def _validate_warp_markers(markers: list) -> list[tuple[float, float]]:
+    if not isinstance(markers, list) or len(markers) < 2:
+        raise PocketError("warp_markers must be a list of at least two [sec_time, beat_time] pairs")
+    out: list[tuple[float, float]] = []
+    for pair in markers:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise PocketError("Each warp_marker must be a [sec_time, beat_time] pair")
+        s_val = float(pair[0])
+        b_val = float(pair[1])
+        if not (math.isfinite(s_val) and math.isfinite(b_val)):
+            raise PocketError("warp_markers values must be finite numbers")
+        if out and (s_val <= out[-1][0] or b_val <= out[-1][1]):
+            raise PocketError("warp_markers must be strictly increasing in both SecTime and BeatTime")
+        out.append((s_val, b_val))
+    return out
+
+
+def _sec_to_beat_on_markers(sec: float, markers: list[tuple[float, float]]) -> float:
+    secs = np.array([m[0] for m in markers], dtype=np.float64)
+    beats = np.array([m[1] for m in markers], dtype=np.float64)
+    if sec <= secs[0]:
+        slope = (beats[1] - beats[0]) / max(secs[1] - secs[0], 1e-9)
+        return float(beats[0] + (sec - secs[0]) * slope)
+    if sec >= secs[-1]:
+        slope = (beats[-1] - beats[-2]) / max(secs[-1] - secs[-2], 1e-9)
+        return float(beats[-1] + (sec - secs[-1]) * slope)
+    return float(np.interp(sec, secs, beats))
+
+
+def _beat_to_sec_on_markers(beat: float, markers: list[list[float]] | list[tuple[float, float]]) -> float:
+    secs = np.array([m[0] for m in markers], dtype=np.float64)
+    beats = np.array([m[1] for m in markers], dtype=np.float64)
+    if beat <= beats[0]:
+        slope = (secs[1] - secs[0]) / max(beats[1] - beats[0], 1e-9)
+        return max(0.0, float(secs[0] + (beat - beats[0]) * slope))
+    if beat >= beats[-1]:
+        slope = (secs[-1] - secs[-2]) / max(beats[-1] - beats[-2], 1e-9)
+        return max(0.0, float(secs[-1] + (beat - beats[-1]) * slope))
+    return max(0.0, float(np.interp(beat, beats, secs)))
+
+
+def _arr_span_to_source_sec(clip_meta: dict, arr_lo: float, arr_hi: float) -> tuple[float, float]:
+    c_start = float(clip_meta["arr_start_beat"])
+    l_start = float(clip_meta["loop_start_beat"])
+    l_end = float(clip_meta["loop_end_beat"])
+    wms = clip_meta["warp_markers"]
+    b_lo = l_start + max(0.0, arr_lo - c_start)
+    b_hi = l_start + max(0.0, arr_hi - c_start)
+    if clip_meta.get("loop_on") and l_end > l_start:
+        span = l_end - l_start
+        b_lo = l_start + ((b_lo - l_start) % span)
+        b_hi = min(l_end, b_lo + max(1.0, arr_hi - arr_lo))
+    return _beat_to_sec_on_markers(b_lo, wms), _beat_to_sec_on_markers(b_hi, wms)
+
+
+def _densify_warp_markers(
+    markers: list[tuple[float, float]] | list[list[float]],
+    step_beats: float = 8.0,
+) -> list[tuple[float, float]]:
+    """Ensure dense multi-point warp markers (step_beats=4..8) preserving all original knots."""
+    pts = [(float(m[0]), float(m[1])) for m in markers]
+    if len(pts) >= 4:
+        return pts
+    out: list[tuple[float, float]] = [pts[0]]
+    sb = max(2.0, float(step_beats))
+    for i in range(len(pts) - 1):
+        s0, b0 = pts[i]
+        s1, b1 = pts[i + 1]
+        db = b1 - b0
+        ds = s1 - s0
+        if db > sb + 1e-3 and ds > 1e-6:
+            b = b0 + sb
+            while b < b1 - 1e-3:
+                frac = (b - b0) / db
+                out.append((s0 + frac * ds, b))
+                b += sb
+        out.append((s1, b1))
+    return out
+
+
+def _build_clip(
+    template_clip,
+    *,
+    clip_id: int,
+    sample_path: Path,
+    name: str,
+    arr_start: float,
+    arr_end: float,
+    src_start_sec: float,
+    native_bpm: float,
+    sample_frames: int,
+    sample_rate: int,
+    gain_linear: float,
+    allow_loop: bool,
+    warp_markers: list[tuple[float, float]] | None = None,
+    bar_align_beats: int = 1,
+    bar_offset_beats: int = 0,
+    warp_mode: str | None = None,
+    is_aux: bool = False,
+):
+    clip = copy.deepcopy(template_clip)
+    clip.attrib["Id"] = str(clip_id)
+    clip.attrib["Time"] = f"{arr_start:.6f}"
+    dur_beats = arr_end - arr_start
+    sec_per_beat = 60.0 / native_bpm
+    max_sec = sample_frames / sample_rate
+
+    if warp_mode is not None:
+        if not isinstance(warp_mode, str) or warp_mode not in _WARP_MODE_MAP:
+            raise PocketError(
+                f"Unsupported warp_mode {warp_mode!r}; expected one of {tuple(_WARP_MODE_MAP)}"
+            )
+        wm_el = clip.find("./WarpMode")
+        if wm_el is None:
+            wm_el = ET.SubElement(clip, "WarpMode", {"Value": str(_WARP_MODE_MAP[warp_mode])})
+        else:
+            wm_el.attrib["Value"] = str(_WARP_MODE_MAP[warp_mode])
+
+    if warp_markers is not None:
+        raw_start_beat = _sec_to_beat_on_markers(src_start_sec, warp_markers)
+        # IMP-14: Sub-beat phase markers near 0.0s (first_marker_beat in [0, 1)) must NOT skip
+        # forward a full 4-beat bar via ceil(first_marker_beat).
+        first_marker_beat = warp_markers[0][1]
+        min_beat = 0 if (0.0 <= first_marker_beat < 1.0) else math.ceil(first_marker_beat - 1e-6)
+        step = max(1, int(bar_align_beats))
+        off = int(bar_offset_beats) % step
+        snapped = round((raw_start_beat - off) / step) * step + off
+        while snapped < min_beat:
+            snapped += step
+        if is_aux and allow_loop:
+            snapped = max(0, round(max(0.0, raw_start_beat)))
+        max_beat = _sec_to_beat_on_markers(max_sec, warp_markers)
+        # IMP-26b: When source_start_sec has < 1 bar of tail margin and allow_loop=False,
+        # guard bar-snapped src_end_beat within max_beat instead of falsely refusing.
+        if not allow_loop and (snapped + dur_beats) > max_beat + 0.05:
+            while snapped - step >= min_beat and (snapped + dur_beats) > max_beat + 0.05:
+                snapped -= step
+            if (snapped + dur_beats) > max_beat + 0.05 and (raw_start_beat + dur_beats) <= max_beat + 0.05:
+                snapped = max(float(min_beat), float(raw_start_beat))
+        src_start_beat = float(snapped)
+        src_end_beat = src_start_beat + dur_beats
+        needs_loop = src_end_beat > max_beat + 0.05
+        raw_avail = max(4.0, max_beat - src_start_beat)
+    else:
+        src_start_beat = src_start_sec / sec_per_beat
+        src_end_beat = src_start_beat + dur_beats
+        src_end_sec = src_start_sec + dur_beats * sec_per_beat
+        needs_loop = src_end_sec > max_sec + 0.02
+        raw_avail = max(4.0, max_sec / sec_per_beat - src_start_beat)
+
+    # IMP-20: Enforce exact integer-bar loop spans on allow_loop=True aux_clips (and close beat spans)
+    # so looped primitives stay locked to the arrangement grid across every repeat.
+    if allow_loop and (is_aux or needs_loop):
+        nearest_bar4 = max(4.0, round(raw_avail / 4.0) * 4.0)
+        if raw_avail >= 2.0 and abs(raw_avail - nearest_bar4) <= 1.25:
+            avail_beats = float(nearest_bar4)
+        elif abs(raw_avail - round(raw_avail)) <= 0.35:
+            avail_beats = float(round(raw_avail))
+        else:
+            avail_beats = raw_avail
+    else:
+        avail_beats = float(round(raw_avail)) if abs(raw_avail - round(raw_avail)) <= 0.25 else raw_avail
+
+    if needs_loop and not allow_loop:
+        raise PocketError(
+            f"Unintended clip loop refused on {name!r}: requested clip duration exceeds source {max_sec:.2f}s"
+        )
+
+    clip.find("./CurrentStart").attrib["Value"] = f"{arr_start:.6f}"
+    clip.find("./CurrentEnd").attrib["Value"] = f"{arr_end:.6f}"
+    loop = clip.find("./Loop")
+    loop.find("./LoopStart").attrib["Value"] = f"{src_start_beat:.6f}"
+    if needs_loop:
+        loop.find("./LoopEnd").attrib["Value"] = f"{src_start_beat + avail_beats:.6f}"
+        loop.find("./LoopOn").attrib["Value"] = "true"
+    else:
+        loop.find("./LoopEnd").attrib["Value"] = f"{src_end_beat:.6f}"
+        loop.find("./LoopOn").attrib["Value"] = "false"
+    if loop.find("./StartRelative") is not None:
+        loop.find("./StartRelative").attrib["Value"] = "0"
+    if loop.find("./OutMarker") is not None:
+        loop.find("./OutMarker").attrib["Value"] = f"{src_end_beat:.6f}"
+    if loop.find("./HiddenLoopStart") is not None:
+        loop.find("./HiddenLoopStart").attrib["Value"] = f"{src_start_beat:.6f}"
+    if loop.find("./HiddenLoopEnd") is not None:
+        loop.find("./HiddenLoopEnd").attrib["Value"] = f"{src_end_beat:.6f}"
+
+    clip.find("./Name").attrib["Value"] = name
+    if clip.find("./IsWarped") is not None:
+        clip.find("./IsWarped").attrib["Value"] = "true"
+    if clip.find("./SampleVolume") is not None:
+        clip.find("./SampleVolume").attrib["Value"] = f"{gain_linear:.6f}"
+
+    fref = clip.find("./SampleRef/FileRef")
+    if fref.find("./RelativePathType") is not None:
+        fref.find("./RelativePathType").attrib["Value"] = "1"
+    if fref.find("./RelativePath") is not None:
+        fref.find("./RelativePath").attrib["Value"] = f"Samples/Imported/{sample_path.name}"
+    if fref.find("./Path") is not None:
+        fref.find("./Path").attrib["Value"] = str(sample_path)
+    if fref.find("./OriginalFileSize") is not None:
+        fref.find("./OriginalFileSize").attrib["Value"] = str(sample_path.stat().st_size)
+    sref = clip.find("./SampleRef")
+    if sref.find("./DefaultDuration") is not None:
+        sref.find("./DefaultDuration").attrib["Value"] = str(sample_frames)
+    if sref.find("./DefaultSampleRate") is not None:
+        sref.find("./DefaultSampleRate").attrib["Value"] = str(sample_rate)
+
+    if warp_markers is not None:
+        base_warps = list(warp_markers)
+    elif is_aux and allow_loop and needs_loop and src_start_beat == 0.0:
+        base_warps = [(0.0, 0.0), (float(max_sec), float(avail_beats))]
+    else:
+        base_warps = [(0.0, 0.0), (float(max_sec), float(max_sec / sec_per_beat))]
+    effective_warps = _densify_warp_markers(base_warps, step_beats=8.0)
+
+    wm = clip.find("./WarpMarkers")
+    if wm is not None:
+        for child in list(wm):
+            wm.remove(child)
+        for idx, (s_val, b_val) in enumerate(effective_warps):
+            ET.SubElement(wm, "WarpMarker", {"Id": str(idx), "SecTime": f"{s_val:.8f}", "BeatTime": f"{b_val:.8f}"})
+
+    loop_end_val = src_start_beat + avail_beats if needs_loop else src_end_beat
+    playback_meta = {
+        "loop_start_beat": round(float(src_start_beat), 6),
+        "loop_end_beat": round(float(loop_end_val), 6),
+        "loop_on": bool(needs_loop),
+        "warp_markers": [[round(float(s), 8), round(float(b), 8)] for s, b in effective_warps],
+        **({"warp_mode": warp_mode} if warp_mode is not None else {}),
+    }
+    return clip, playback_meta
+
+
+def _sanitize_template_filerefs(root, allowed_prefix: str) -> int:
+    cleared = 0
+    for fref in root.findall(".//FileRef"):
+        p_el = fref.find("./Path")
+        if p_el is not None:
+            val = p_el.attrib.get("Value", "")
+            if val and not val.startswith(allowed_prefix):
+                p_el.attrib["Value"] = ""
+                rp_el = fref.find("./RelativePath")
+                if rp_el is not None:
+                    rp_el.attrib["Value"] = ""
+                cleared += 1
+    return cleared
+
+
+def _stage_media_file(src_path: Path, samples_dir: Path, asset: dict, fmt: str) -> tuple[Path, dict]:
+    if fmt not in ("preserve", "wav24"):
+        raise PocketError("staging_audio_format must be 'preserve' or 'wav24'")
+    digest_prefix = asset["sha256"][:12]
+    if fmt == "preserve":
+        collected_name = f"{digest_prefix}_{src_path.name}"
+        dst_sample = samples_dir / collected_name
+        if not dst_sample.exists():
+            shutil.copy2(src_path, dst_sample)
+        staged_sha = asset["sha256"]
+        staged_subtype = asset.get("subtype")
+    else:
+        collected_name = f"{digest_prefix}_{src_path.stem}.wav"
+        dst_sample = samples_dir / collected_name
+        if not dst_sample.exists():
+            pcm, sr = sf.read(str(src_path), dtype="float64", always_2d=True)
+            if sr != asset["sample_rate"]:
+                raise PocketError("Decoded sample rate mismatch during wav24 staging")
+            sf.write(str(dst_sample), pcm, sr, subtype="PCM_24")
+        staged_sha = sha256_file(dst_sample)
+        staged_subtype = "PCM_24"
+    return dst_sample, {
+        "source_sha256": asset["sha256"],
+        "staged_sha256": staged_sha,
+        "staging_audio_format": fmt,
+        "staged_subtype": staged_subtype,
+        "relative_path": f"Samples/Imported/{collected_name}",
+        "frames": asset["frames"],
+        "sample_rate": asset["sample_rate"],
+    }
+
+
+def _resolve_track_targets(tr) -> dict:
+    vol_el = tr.find("./DeviceChain/Mixer/Volume/AutomationTarget")
+    eq8 = tr.find("./DeviceChain/DeviceChain/Devices/Eq8")
+    sends = tr.findall("./DeviceChain/Mixer/Sends/TrackSendHolder")
+    send_reverb = sends[0].find("./Send/AutomationTarget") if len(sends) > 0 else None
+    send_delay = sends[1].find("./Send/AutomationTarget") if len(sends) > 1 else None
+    return {
+        "vol": vol_el.attrib["Id"] if vol_el is not None else None,
+        "hp_freq": eq8.find("./Bands.0/ParameterA/Freq/AutomationTarget").attrib["Id"]
+        if eq8 is not None and eq8.find("./Bands.0/ParameterA/Freq/AutomationTarget") is not None
+        else None,
+        "mid_gain": eq8.find("./Bands.2/ParameterA/Gain/AutomationTarget").attrib["Id"]
+        if eq8 is not None and eq8.find("./Bands.2/ParameterA/Gain/AutomationTarget") is not None
+        else None,
+        "hi_gain": eq8.find("./Bands.3/ParameterA/Gain/AutomationTarget").attrib["Id"]
+        if eq8 is not None and eq8.find("./Bands.3/ParameterA/Gain/AutomationTarget") is not None
+        else None,
+        "lp_freq": eq8.find("./Bands.7/ParameterA/Freq/AutomationTarget").attrib["Id"]
+        if eq8 is not None and eq8.find("./Bands.7/ParameterA/Freq/AutomationTarget") is not None
+        else None,
+        "send_reverb": send_reverb.attrib["Id"] if send_reverb is not None else None,
+        "send_delay": send_delay.attrib["Id"] if send_delay is not None else None,
+    }
+
+
+def _validate_send_throw_spec(throws, name: str) -> list[dict] | dict | None:
+    if throws is None:
+        return None
+    if not isinstance(throws, (dict, list)):
+        raise PocketError(f"{name} must be a dict or list of throw specs")
+    items = [throws] if isinstance(throws, dict) else list(throws)
+    for item in items:
+        if not isinstance(item, dict):
+            raise PocketError(f"{name} entries must be dicts")
+        if "rel_start_beat" not in item or "rel_end_beat" not in item:
+            raise PocketError(f"{name} requires rel_start_beat and rel_end_beat")
+        rs = item["rel_start_beat"]
+        re_b = item["rel_end_beat"]
+        if type(rs) not in (int, float) or type(re_b) not in (int, float):
+            raise PocketError(f"{name} beat bounds must be numeric")
+        if not (math.isfinite(rs) and math.isfinite(re_b)) or float(rs) < 0.0 or float(re_b) <= float(rs):
+            raise PocketError(f"{name} invalid beat range: require 0 <= rel_start_beat < rel_end_beat")
+        lvl = item.get("level", 0.45)
+        if type(lvl) not in (int, float) or not math.isfinite(lvl) or not 0.0 <= float(lvl) <= 1.0:
+            raise PocketError(f"{name} level must be in [0.0, 1.0], got {lvl!r}")
+    return throws
+
+
+def _validate_freq_cuts(cuts, name: str) -> list[dict]:
+    if cuts is None:
+        return []
+    if not isinstance(cuts, list):
+        raise PocketError(f"{name} must be a list of cut descriptors")
+    for cut in cuts:
+        if not isinstance(cut, dict):
+            raise PocketError(f"{name} entries must be dicts")
+        if "rel_start_beat" not in cut or "rel_end_beat" not in cut or "freq_hz" not in cut:
+            raise PocketError(f"{name} requires rel_start_beat, rel_end_beat, and freq_hz")
+        rs, re_b, freq = cut["rel_start_beat"], cut["rel_end_beat"], cut["freq_hz"]
+        if type(rs) not in (int, float) or type(re_b) not in (int, float):
+            raise PocketError(f"{name} beat bounds must be numeric")
+        if not (math.isfinite(rs) and math.isfinite(re_b)) or float(rs) < 0.0 or float(re_b) <= float(rs):
+            raise PocketError(f"{name} invalid beat range")
+        if type(freq) not in (int, float) or not math.isfinite(freq) or not 0.0 < float(freq) <= 22000.0:
+            raise PocketError(f"{name} freq_hz must be positive and <= 22000 Hz (below Nyquist), got {freq!r}")
+    return list(cuts)
+
+
+def _validate_mid_gain_spec(mid_spec, name: str):
+    if mid_spec is None:
+        return None
+    if isinstance(mid_spec, (int, float)) and not isinstance(mid_spec, bool):
+        if not math.isfinite(mid_spec) or not -48.0 <= float(mid_spec) <= 24.0:
+            raise PocketError(f"{name} gain_db out of range [-48, 24]")
+        return mid_spec
+    if not isinstance(mid_spec, (dict, list)):
+        raise PocketError(f"{name} must be a number, dict, or list")
+    items = [mid_spec] if isinstance(mid_spec, dict) else list(mid_spec)
+    for item in items:
+        if not isinstance(item, dict):
+            raise PocketError(f"{name} entries must be dicts")
+        rs, re_b, gdb = item.get("rel_start_beat"), item.get("rel_end_beat"), item.get("gain_db")
+        if type(rs) not in (int, float) or type(re_b) not in (int, float) or type(gdb) not in (int, float):
+            raise PocketError(f"{name} fields must be numeric")
+        if not (math.isfinite(rs) and math.isfinite(re_b) and math.isfinite(gdb)):
+            raise PocketError(f"{name} fields must be finite")
+        if float(rs) < 0.0 or float(re_b) <= float(rs):
+            raise PocketError(f"{name} invalid beat range")
+        if not -48.0 <= float(gdb) <= 24.0:
+            raise PocketError(f"{name} gain_db out of range [-48, 24]")
+    return mid_spec
+
+
+def _validate_duck_main_mids_db(val) -> float | None:
+    if val is None:
+        return None
+    if type(val) not in (int, float) or not math.isfinite(val) or not -36.0 <= float(val) <= 0.0:
+        raise PocketError(f"duck_main_mids_db must be a finite gain in [-36.0, 0.0] dB, got {val!r}")
+    return float(val)
+
+
+def _validate_bass_mono_hz(val) -> float | None:
+    if val is None:
+        return None
+    if type(val) not in (int, float) or not math.isfinite(val) or not 0.0 < float(val) <= 22000.0:
+        raise PocketError(f"bass_mono_hz must be a positive frequency in (0, 22000] Hz, got {val!r}")
+    return float(val)
+
+
+def _append_send_throws(pts: list[tuple[float, float]], base_beat: float, throws) -> None:
+    if not throws:
+        return
+    items = [throws] if isinstance(throws, dict) else list(throws)
+    for item in items:
+        t0 = base_beat + float(item["rel_start_beat"])
+        t1 = base_beat + float(item["rel_end_beat"])
+        lvl = float(item.get("level", 0.45))
+        pts.extend([(max(0.0, t0 - 0.125), 0.0), (t0, lvl), (t1, lvl), (t1 + 0.5, 0.0)])
+
+
+def _append_mid_carves(pts: list[tuple[float, float]], base_beat: float, end_beat: float, mid_spec) -> None:
+    if mid_spec is None:
+        return
+    if isinstance(mid_spec, (int, float)):
+        g = float(mid_spec)
+        pts.extend([(max(0.0, base_beat - 0.125), 0.0), (base_beat, g), (end_beat, g), (end_beat + 0.125, 0.0)])
+        return
+    items = [mid_spec] if isinstance(mid_spec, dict) else list(mid_spec)
+    for item in items:
+        c0 = base_beat + float(item["rel_start_beat"])
+        c1 = base_beat + float(item["rel_end_beat"])
+        g = float(item["gain_db"])
+        pts.extend([(max(0.0, c0 - 0.125), 0.0), (c0, g), (c1, g), (c1 + 0.125, 0.0)])
+
+
+def _set_manual_xml(parent, tag_name: str, value: str) -> bool:
+    el = parent.find(f"./{tag_name}/Manual")
+    if el is None:
+        el = parent.find(f"./{tag_name}")
+    if el is not None and "Value" in el.attrib:
+        el.attrib["Value"] = value
+        return True
+    return False
+
+
+def _configure_bass_mono_and_returns(
+    root,
+    lane_map: dict,
+    bass_mono_hz: float | None,
+    return_fx: dict | None,
+) -> None:
+    if bass_mono_hz is not None:
+        for tr in lane_map.values():
+            sg = tr.find("./DeviceChain/DeviceChain/Devices/StereoGain")
+            if sg is not None:
+                _set_manual_xml(sg, "BassMono", "true")
+                _set_manual_xml(sg, "BassMonoFrequency", f"{float(bass_mono_hz):.4g}")
+    if return_fx is not None:
+        if not isinstance(return_fx, dict):
+            raise PocketError("return_fx must be a dict")
+        returns = root.findall(".//Tracks/ReturnTrack")
+        if not returns:
+            raise PocketError("return_fx requested but template ALS is missing ReturnTrack elements")
+        if "reverb" in return_fx and return_fx["reverb"] is not None:
+            rev_cfg = return_fx["reverb"]
+            if not isinstance(rev_cfg, dict):
+                raise PocketError("return_fx['reverb'] must be a dict")
+            rev_el = None
+            for rt in returns:
+                cand = rt.find("./DeviceChain/DeviceChain/Devices/Reverb")
+                if cand is not None:
+                    rev_el = cand
+                    break
+            if rev_el is None:
+                raise PocketError("return_fx['reverb'] requested but template ALS is missing Reverb device")
+            rev_map = {
+                "decay_ms": "DecayTime",
+                "pre_delay_ms": "PreDelay",
+                "mix_direct": "MixDirect",
+                "mix_diffuse": "MixDiffuse",
+            }
+            for k, v in rev_cfg.items():
+                tag = rev_map.get(k)
+                if tag is None:
+                    raise PocketError(f"Unsupported return_fx reverb parameter {k!r}")
+                if type(v) not in (int, float) or not math.isfinite(v):
+                    raise PocketError(f"return_fx reverb {k} must be finite")
+                _set_manual_xml(rev_el, tag, f"{float(v):.6g}")
+        if "delay" in return_fx and return_fx["delay"] is not None:
+            dly_cfg = return_fx["delay"]
+            if not isinstance(dly_cfg, dict):
+                raise PocketError("return_fx['delay'] must be a dict")
+            dly_el = None
+            for rt in returns:
+                cand = rt.find("./DeviceChain/DeviceChain/Devices/Delay")
+                if cand is not None:
+                    dly_el = cand
+                    break
+            if dly_el is None:
+                raise PocketError("return_fx['delay'] requested but template ALS is missing Delay device")
+            for k, v in dly_cfg.items():
+                if k == "ping_pong":
+                    _set_manual_xml(dly_el, "DelayLine_PingPong", "true" if bool(v) else "false")
+                elif k in ("feedback", "dry_wet"):
+                    if type(v) not in (int, float) or not math.isfinite(v) or not 0.0 <= float(v) <= 1.0:
+                        raise PocketError(f"return_fx delay {k} must be in [0.0, 1.0]")
+                    tag = "Feedback" if k == "feedback" else "DryWet"
+                    _set_manual_xml(dly_el, tag, f"{float(v):.6g}")
+                else:
+                    raise PocketError(f"Unsupported return_fx delay parameter {k!r}")
+
+
+def _tempo_at_beat(beat: float, default_bpm: float, curve: list | None) -> float:
+    if not curve:
+        return float(default_bpm)
+    pts = sorted(((float(p[0]), float(p[1])) for p in curve), key=lambda x: x[0])
+    if beat <= pts[0][0]:
+        return pts[0][1]
+    for i in range(len(pts) - 1):
+        b0, t0 = pts[i]
+        b1, t1 = pts[i + 1]
+        if b0 <= beat <= b1:
+            if abs(b1 - b0) < 1e-9:
+                return t1
+            frac = (beat - b0) / (b1 - b0)
+            return t0 + frac * (t1 - t0)
+    return pts[-1][1]
+
+
+def _seg_seconds_local(b0: float, bpm0: float, b1: float, bpm1: float, b_end: float) -> float:
+    if b_end <= b0:
+        return 0.0
+    span = b1 - b0
+    if span <= 1e-9 or abs(bpm1 - bpm0) < 1e-6:
+        return (b_end - b0) * (60.0 / max(bpm0, 1.0))
+    frac = (b_end - b0) / span
+    bpm_end = bpm0 + (bpm1 - bpm0) * frac
+    slope = (bpm1 - bpm0) / span
+    return 60.0 * math.log(max(bpm_end, 1.0) / max(bpm0, 1.0)) / slope
+
+
+def _beat_to_sec_local(beat: float, base_bpm: float, tempo_curve: list | None) -> float:
+    if beat <= 0.0:
+        return 0.0
+    if not tempo_curve:
+        return beat * (60.0 / base_bpm)
+    pts = sorted((float(b), float(bpm)) for b, bpm in tempo_curve)
+    if pts[0][0] > 0.0:
+        pts.insert(0, (0.0, base_bpm))
+    total_sec = 0.0
+    prev_b, prev_bpm = pts[0]
+    for cur_b, cur_bpm in pts[1:]:
+        if cur_b >= beat:
+            return total_sec + _seg_seconds_local(prev_b, prev_bpm, cur_b, cur_bpm, beat)
+        total_sec += _seg_seconds_local(prev_b, prev_bpm, cur_b, cur_bpm, cur_b)
+        prev_b, prev_bpm = cur_b, cur_bpm
+    if beat > prev_b:
+        total_sec += (beat - prev_b) * (60.0 / max(prev_bpm, 1.0))
+    return total_sec
+
+
+def _validate_tempo_curve_rules(
+    slots: list[dict],
+    slot_starts: list[tuple[float, float]],
+    tempo_bpm: float,
+    tempo_curve: list[tuple[float, float]] | None,
+    metric_mod_indices: set[int],
+) -> None:
+    if not tempo_curve or len(tempo_curve) < 2:
+        return
+    # 1. Check no abrupt step tempo jump occurs outside declared metric_mod_indices.
+    for k in range(len(tempo_curve) - 1):
+        b0, t0 = tempo_curve[k]
+        b1, t1 = tempo_curve[k + 1]
+        if (b1 - b0) <= 0.25 and abs(t1 - t0) >= 2.0:
+            matches_mod = any(
+                i in metric_mod_indices
+                and (slot_starts[i][0] - 0.5 <= b1 <= max(slot_starts[i][0], slot_starts[i - 1][1]) + 0.5)
+                for i in range(1, len(slots))
+            )
+            if not matches_mod:
+                raise PocketError(
+                    f"Step tempo jump ({t0:.2f} -> {t1:.2f} BPM at beat {b1:.2f}) refused outside "
+                    f"declared metric_mod_indices"
+                )
+    # 2. IMP-11 / IMP-30: Enforce constant-tempo plateau (0.00 BPM drift) across active overlaps.
+    for i in range(1, len(slots)):
+        if i in metric_mod_indices:
+            continue
+        mode = slots[i].get("transition_mode", "sculpt")
+        ov = float(slots[i].get("overlap_from_prev", 0.0))
+        if mode in ("hardcut", "stark", "chapter_breath") or ov <= 0.0:
+            continue
+        ov_start = slot_starts[i][0]
+        ov_end = min(slot_starts[i - 1][1], ov_start + ov)
+        if ov_end <= ov_start + 0.5:
+            continue
+        sample_beats = [ov_start + (ov_end - ov_start) * (m / 8.0) for m in range(9)]
+        for kb, _ in tempo_curve:
+            if ov_start <= kb <= ov_end:
+                sample_beats.append(kb)
+        bpms = [_tempo_at_beat(b, tempo_bpm, tempo_curve) for b in sample_beats]
+        drift = max(bpms) - min(bpms)
+        if drift > 0.15:
+            raise PocketError(
+                f"IMP-11/IMP-30 overlap tempo plateau violation on slot {i + 1}: "
+                f"tempo_curve drifts by {drift:.3f} BPM inside overlap [{ov_start:.2f}, {ov_end:.2f}]"
+            )
+
+
+def build_continuous_tempo_curve(
+    slots: list[dict],
+    metric_mod_indices: list[int] | set[int] | None = None,
+    *,
+    tempo_terraces: list[dict] | None = None,
+    slot_starts: list[tuple[float, float]] | None = None,
+    total_beats: float | None = None,
+    play_bpms: list[float] | None = None,
+) -> list[list[float]]:
+    """Build a continuous, lurch-free tempo curve with constant-BPM overlap plateaus & tempo terraces (IMP-11, IMP-30).
+
+    - Finishes any smooth solo tempo glide BEFORE `st_next` so the ENTIRE overlap `[st_i, st_i + ov]`
+      plays at constant `play_bpms[i]` (`dBPM = 0.000`) and Track B never changes tempo mid-mix or post-mix.
+    - Supports multi-track tempo terraces / groove plateaus where consecutive tracks share a steady BPM.
+    - Step tempo changes are allowed ONLY at declared `metric_mod_indices`.
+    """
+    if not isinstance(slots, list) or not slots:
+        raise PocketError("build_continuous_tempo_curve requires a nonempty list of slots")
+    n = len(slots)
+    mod_set = {int(x) for x in (metric_mod_indices or ())}
+
+    resolved_starts: list[tuple[float, float]] = []
+    if slot_starts is not None:
+        resolved_starts = [(float(s[0]), float(s[1])) for s in slot_starts]
+    else:
+        cur = 0.0
+        for i, sl in enumerate(slots):
+            ov_in = 0.0 if i == 0 else float(sl.get("overlap_in", sl.get("overlap_from_prev", 0.0)))
+            if "arr_start" in sl or "arr_start_beat" in sl:
+                st = float(sl.get("arr_start", sl.get("arr_start_beat", 0.0)))
+            else:
+                st = 0.0 if i == 0 else max(0.0, cur - ov_in)
+            if "arr_end" in sl or "arr_end_beat" in sl:
+                en = float(sl.get("arr_end", sl.get("arr_end_beat", st)))
+            else:
+                en = st + float(sl.get("duration_beats", 32.0))
+            resolved_starts.append((st, en))
+            cur = max(cur, en)
+
+    resolved_total = float(total_beats) if total_beats is not None else max(e for _, e in resolved_starts)
+    resolved_bpms: list[float] = (
+        [float(b) for b in play_bpms]
+        if play_bpms is not None
+        else [float(sl.get("play_bpm", sl.get("native_bpm", 124.0))) for sl in slots]
+    )
+    if tempo_terraces:
+        for terr in tempo_terraces:
+            t_bpm = float(terr["bpm"])
+            s_lo = int(terr.get("start_slot", 0))
+            s_hi = int(terr.get("end_slot", s_lo))
+            for k in range(max(0, s_lo), min(n, s_hi + 1)):
+                resolved_bpms[k] = t_bpm
+
+    pts: list[list[float]] = []
+
+    def _add_pt(b: float, t: float) -> None:
+        b = round(max(0.0, min(resolved_total, b)), 4)
+        t = round(float(t), 4)
+        if not pts or b > pts[-1][0] + 1e-4:
+            pts.append([b, t])
+        elif abs(b - pts[-1][0]) <= 1e-4:
+            pts[-1][1] = t
+
+    _add_pt(0.0, resolved_bpms[0])
+    for i in range(n):
+        st_i, en_i = resolved_starts[i]
+        ov_in = 0.0 if i == 0 else float(slots[i].get("overlap_in", slots[i].get("overlap_from_prev", 0.0)))
+
+        # Incoming overlap plateau is rock-solid at resolved_bpms[i]
+        if i > 0:
+            _add_pt(st_i, resolved_bpms[i])
+            if ov_in > 0.0:
+                _add_pt(min(en_i, st_i + ov_in), resolved_bpms[i])
+
+        # Solo plateau anchor & smooth glide finishing BEFORE st_{i+1}
+        if i < n - 1:
+            st_next = resolved_starts[i + 1][0]
+            solo_start = min(st_next, st_i + ov_in)
+            if (i + 1) in mod_set:
+                _add_pt(max(solo_start, st_next - 0.02), resolved_bpms[i])
+            elif abs(resolved_bpms[i + 1] - resolved_bpms[i]) <= 1e-6:
+                # Tempo terrace / groove plateau: hold exact steady BPM
+                _add_pt(st_next, resolved_bpms[i])
+            else:
+                solo_span = max(0.0, st_next - solo_start)
+                if solo_span > 8.0:
+                    hold_until = solo_start + 0.35 * solo_span
+                    _add_pt(hold_until, resolved_bpms[i])
+                else:
+                    _add_pt(solo_start, resolved_bpms[i])
+                _add_pt(st_next, resolved_bpms[i + 1])
+
+    _add_pt(resolved_total, resolved_bpms[-1])
+    return pts
+
+
+def _onset_env_span(wav_path: str, start_s: float, dur_s: float, target_sr: int = 16000, hop: int = 160) -> np.ndarray:
+    info = sf.info(wav_path)
+    sr = info.samplerate
+    s0 = max(0, round(max(0.0, start_s) * sr))
+    n = max(1, round(max(0.1, dur_s) * sr))
+    s1 = min(info.frames, s0 + n)
+    if s1 <= s0 + 64 or sr < 4000:
+        return np.zeros(16, dtype=np.float64)
+    y, _ = sf.read(wav_path, start=s0, stop=s1, always_2d=True, dtype="float64")
+    mono = np.mean(y, axis=1)
+    mono = sosfilt(butter(2, [60.0, min(2800.0, sr * 0.45)], btype="bandpass", fs=sr, output="sos"), mono)
+    hop_sr = max(1, round(sr * (hop / target_sr)))
+    nb = len(mono) // hop_sr
+    if nb < 8:
+        return np.zeros(16, dtype=np.float64)
+    rms = np.sqrt(np.mean(mono[: nb * hop_sr].reshape(nb, hop_sr) ** 2, axis=1) + 1e-12)
+    odf = np.maximum(0.0, np.diff(rms, prepend=rms[0]))
+    norm = float(np.sqrt(np.sum(odf**2)) + 1e-12)
+    return odf / norm
+
+
+def _source_sec_at_clip_beat(slot: dict, rel_beat: float, default_bpm: float = 124.0) -> float:
+    wm = slot.get("warp_markers") or []
+    if len(wm) >= 2:
+        src_beat = float(slot.get("loop_start_beat", 0.0)) + rel_beat
+        return _beat_to_sec_on_markers(src_beat, wm)
+    src0 = float(slot.get("source_start_sec", 0.0))
+    bpm = float(slot.get("native_bpm", default_bpm))
+    return max(0.0, src0 + rel_beat * (60.0 / max(bpm, 1.0)))
+
+
+def _measure_overlap_lag(
+    pa: str,
+    pb: str,
+    prev_slot: dict,
+    cur_slot: dict,
+    arr_st: float,
+    prev_st: float,
+    seg_off: float,
+    win_b: float,
+    tempo_bpm: float,
+    tc: list | None,
+) -> tuple[float, float, float]:
+    """Return `(best_lag_ms, gain_over_zero, zero_corr)` for overlap sub-window `[seg_off, seg_off + win_b]`."""
+    dur_s = _beat_to_sec_local(arr_st + seg_off + win_b, tempo_bpm, tc) - _beat_to_sec_local(
+        arr_st + seg_off, tempo_bpm, tc
+    )
+    sa = _source_sec_at_clip_beat(prev_slot, (arr_st - prev_st) + seg_off, tempo_bpm)
+    da = _source_sec_at_clip_beat(prev_slot, (arr_st - prev_st) + seg_off + win_b, tempo_bpm) - sa
+    sb = _source_sec_at_clip_beat(cur_slot, seg_off, tempo_bpm)
+    db = _source_sec_at_clip_beat(cur_slot, seg_off + win_b, tempo_bpm) - sb
+    ea = _onset_env_span(pa, sa, max(0.5, da))
+    eb = _onset_env_span(pb, sb, max(0.5, db))
+    grid_n = max(32, round(max(0.5, dur_s) * 100.0))
+    ea = np.interp(np.linspace(0.0, 1.0, grid_n), np.linspace(0.0, 1.0, len(ea)), ea)
+    eb = np.interp(np.linspace(0.0, 1.0, grid_n), np.linspace(0.0, 1.0, len(eb)), eb)
+    ea /= float(np.sqrt(np.sum(ea**2)) + 1e-12)
+    eb /= float(np.sqrt(np.sum(eb**2)) + 1e-12)
+    z = float(np.dot(ea, eb))
+    max_sh = min(14, grid_n // 4)
+    bc, bl = z, 0.0
+    for sh in range(-max_sh, max_sh + 1):
+        c = z if sh == 0 else (float(np.dot(ea[sh:], eb[:-sh])) if sh > 0 else float(np.dot(ea[:sh], eb[-sh:])))
+        if c > bc:
+            bc, bl = c, sh * 10.0
+    return bl, bc - z, z
+
+
+def _max_beat_from_warps(wms: list[tuple[float, float]] | list[list[float]], max_s: float) -> float:
+    return _sec_to_beat_on_markers(max_s, [(float(w[0]), float(w[1])) for w in wms])
+
+
+def _apply_affine_overlap_shift(
+    wms: list[list[float]],
+    ls_b: float,
+    dur_b: float,
+    ov: float,
+    dt1: float,
+    dt2: float,
+    max_s: float,
+) -> list[list[float]] | None:
+    b_start = ls_b
+    b_end = ls_b + ov
+    slope = (dt2 - dt1) / max(1.0, 0.5 * ov)
+    dt_a = dt1 - slope * (0.25 * ov)
+    dt_b = dt2 + slope * (0.25 * ov)
+
+    cand = []
+    for s_val, b_val in wms:
+        if b_val <= b_start:
+            dt = dt_a
+        elif b_val >= b_end:
+            dt = dt_b
+        else:
+            dt = dt_a + (b_val - b_start) * slope
+        ns = round(float(s_val) + dt, 8)
+        if b_val == wms[0][1] and ns < 0.0 and b_val <= ls_b + 1e-6:
+            return None
+        if 0.0 <= ns < max_s:
+            cand.append([ns, float(b_val)])
+    if (
+        len(cand) < 2
+        or math.ceil(cand[0][1] - 1e-6) > ls_b
+        or _max_beat_from_warps(cand, max_s) < (ls_b + dur_b - 0.05)
+        or not all(cand[k][0] < cand[k + 1][0] and cand[k][1] < cand[k + 1][1] for k in range(len(cand) - 1))
+    ):
+        return None
+    return cand
+
+
+def solve_all_overlap_phases(
+    slots: list[dict],
+    *,
+    tempo_bpm: float = 124.0,
+    tempo_curve: list | None = None,
+    max_lag_ms: float = 15.0,
+    step_beats: float = 4.0,
+) -> list[dict]:
+    """IMP-13 & IMP-30 loop_start_beat-aware two-endpoint full-overlap phase & tempo-slope solver.
+
+    - Densifies warp_markers (`step_beats=4..8`) on every slot.
+    - Measures beat-onset cross-correlation lag in BOTH halves (`lag_1` in `[0, ov/2]` and
+      `lag_2` in `[ov/2, ov]`) plus quarter-overlap sub-windows.
+    - Solves affine `(dt_start, dt_end)` warp corrections (shifting Track B or Track A's trailing
+      overlap if Track B sits at 0.0s), verifying `|lag_1| <= 15 ms`, `|lag_2| <= 15 ms`, and
+      `|lag_2 - lag_1| <= 15 ms`.
+    """
+    if not isinstance(slots, list) or not slots:
+        raise PocketError("solve_all_overlap_phases requires a nonempty list of slots")
+    updated = json.loads(json.dumps(slots))
+
+    # Populate dense warp_markers and arr_start_beat/loop_start_beat defaults.
+    cur_end = 0.0
+    for idx, sl in enumerate(updated):
+        ov = 0.0 if idx == 0 else float(sl.get("overlap_from_prev", 0.0))
+        if "arr_start_beat" not in sl:
+            sl["arr_start_beat"] = 0.0 if idx == 0 else max(0.0, cur_end - ov)
+        st = float(sl["arr_start_beat"])
+        dur_b = float(sl.get("duration_beats", 32.0))
+        sl.setdefault("arr_end_beat", st + dur_b)
+        cur_end = max(cur_end, float(sl["arr_end_beat"]))
+        sl.setdefault("loop_start_beat", float(sl.get("source_start_sec", 0.0)) * (float(sl.get("native_bpm", tempo_bpm)) / 60.0))
+        raw_wms = sl.get("warp_markers")
+        if raw_wms and len(raw_wms) >= 2:
+            dense = _densify_warp_markers([(float(w[0]), float(w[1])) for w in raw_wms], step_beats=step_beats)
+        else:
+            inf = sf.info(str(sl["source_path"]))
+            nbpm = float(sl.get("native_bpm", tempo_bpm))
+            dense = _densify_warp_markers([(0.0, 0.0), (inf.duration, inf.duration * (nbpm / 60.0))], step_beats=step_beats)
+        sl["warp_markers"] = [[round(s, 8), round(b, 6)] for s, b in dense]
+
+    updated[0]["overlap_phase_verified"] = True
+    updated[0]["post_shift_lag_ms"] = 0.0
+
+    for i in range(1, len(updated)):
+        prev_s = updated[i - 1]
+        cur_s = updated[i]
+        ov = float(cur_s.get("overlap_from_prev", 0.0))
+        mode = cur_s.get("transition_mode", "sculpt")
+        if mode in ("hardcut", "stark") or ov < 4.0:
+            cur_s["overlap_phase_verified"] = True
+            cur_s["post_shift_lag_ms"] = 0.0
+            cur_s["lag_1_ms"] = 0.0
+            cur_s["lag_2_ms"] = 0.0
+            continue
+
+        arr_st = float(cur_s["arr_start_beat"])
+        prev_st = float(prev_s["arr_start_beat"])
+        pa = str(prev_s["source_path"])
+        pb = str(cur_s["source_path"])
+        inf_a, inf_b = sf.info(pa), sf.info(pb)
+        half = 0.5 * ov
+
+        l1, g1, z1 = _measure_overlap_lag(pa, pb, prev_s, cur_s, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve)
+        l2, g2, z2 = _measure_overlap_lag(pa, pb, prev_s, cur_s, arr_st, prev_st, half, half, tempo_bpm, tempo_curve)
+        base_score = z1 + z2
+        pre_worst = l1 if abs(l1) >= abs(l2) else l2
+        cur_s["pre_shift_lag_ms"] = round(float(pre_worst), 3)
+        shifted_deck = None
+
+        need_shift = (
+            (abs(l1) > max_lag_ms and g1 >= 0.02)
+            or (abs(l2) > max_lag_ms and g2 >= 0.02)
+            or abs(l2 - l1) > max_lag_ms
+        )
+        if need_shift:
+            ls_b = float(cur_s.get("loop_start_beat", 0.0))
+            cur_dur_b = float(cur_s.get("duration_beats", float(cur_s["arr_end_beat"]) - arr_st))
+            cur_wms = cur_s["warp_markers"]
+            best_score = base_score
+            best_choice: tuple[str, list[list[float]]] | None = None
+            d1_s, d2_s = l1 / 1000.0, l2 / 1000.0
+            for sgn in (-1.0, +1.0):
+                for dt1, dt2 in ((sgn * d1_s, sgn * d2_s), (sgn * 0.5 * (d1_s + d2_s), sgn * 0.5 * (d1_s + d2_s))):
+                    cand_b = _apply_affine_overlap_shift(cur_wms, ls_b, cur_dur_b, ov, dt1, dt2, inf_b.duration - 0.005)
+                    if cand_b is not None:
+                        tw = dict(cur_s)
+                        tw["warp_markers"] = cand_b
+                        nl1, _ng1, nz1 = _measure_overlap_lag(
+                            pa, pb, prev_s, tw, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve
+                        )
+                        nl2, _ng2, nz2 = _measure_overlap_lag(
+                            pa, pb, prev_s, tw, arr_st, prev_st, half, half, tempo_bpm, tempo_curve
+                        )
+                        if (nz1 + nz2) > best_score + 0.02 and (abs(nl1) + abs(nl2)) <= (abs(l1) + abs(l2)) + 1e-6:
+                            best_score = nz1 + nz2
+                            best_choice = ("B", cand_b)
+
+            if best_choice is None:
+                prev_ls = float(prev_s.get("loop_start_beat", 0.0))
+                prev_dur_b = float(prev_s.get("duration_beats", float(prev_s["arr_end_beat"]) - prev_st))
+                prev_ov_start_b = prev_ls + (arr_st - prev_st)
+                prev_wms = prev_s["warp_markers"]
+                for sgn in (-1.0, +1.0):
+                    for dt1, dt2 in ((sgn * d1_s, sgn * d2_s), (sgn * 0.5 * (d1_s + d2_s), sgn * 0.5 * (d1_s + d2_s))):
+                        slope = (dt2 - dt1) / max(1.0, 0.5 * ov)
+                        dt_a = dt1 - slope * (0.25 * ov)
+                        dt_b = dt2 + slope * (0.25 * ov)
+                        cand_a = []
+                        for s_val, b_val in prev_wms:
+                            if b_val < prev_ov_start_b - 4.0:
+                                dt = 0.0
+                            elif b_val < prev_ov_start_b:
+                                dt = dt_a * ((b_val - (prev_ov_start_b - 4.0)) / 4.0)
+                            elif b_val <= prev_ov_start_b + ov:
+                                dt = dt_a + (b_val - prev_ov_start_b) * slope
+                            else:
+                                dt = dt_b
+                            ns = round(float(s_val) + dt, 8)
+                            if 0.0 <= ns < inf_a.duration - 0.005:
+                                cand_a.append([ns, float(b_val)])
+                        if (
+                            len(cand_a) >= 2
+                            and math.ceil(cand_a[0][1] - 1e-6) <= prev_ls
+                            and _max_beat_from_warps(cand_a, inf_a.duration - 0.005) >= (prev_ls + prev_dur_b - 0.05)
+                            and all(
+                                cand_a[k][0] < cand_a[k + 1][0] and cand_a[k][1] < cand_a[k + 1][1]
+                                for k in range(len(cand_a) - 1)
+                            )
+                        ):
+                            twa = dict(prev_s)
+                            twa["warp_markers"] = cand_a
+                            nl1, _ng1, nz1 = _measure_overlap_lag(
+                                pa, pb, twa, cur_s, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve
+                            )
+                            nl2, _ng2, nz2 = _measure_overlap_lag(
+                                pa, pb, twa, cur_s, arr_st, prev_st, half, half, tempo_bpm, tempo_curve
+                            )
+                            if (nz1 + nz2) > best_score + 0.02 and (abs(nl1) + abs(nl2)) <= (abs(l1) + abs(l2)) + 1e-6:
+                                best_score = nz1 + nz2
+                                best_choice = ("A", cand_a)
+
+            if best_choice is not None:
+                who, new_wms = best_choice
+                shifted_deck = who
+                if who == "B":
+                    cur_s["warp_markers"] = new_wms
+                    cur_s["source_start_sec"] = round(_beat_to_sec_on_markers(ls_b, new_wms), 6)
+                else:
+                    prev_s["warp_markers"] = new_wms
+
+        # Final two-endpoint + sub-window verification (IMP-30)
+        fl1, _fg1, _fz1 = _measure_overlap_lag(
+            pa, pb, prev_s, cur_s, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve
+        )
+        fl2, _fg2, _fz2 = _measure_overlap_lag(
+            pa, pb, prev_s, cur_s, arr_st, prev_st, half, half, tempo_bpm, tempo_curve
+        )
+        q_lags = []
+        if ov >= 8.0:
+            q_win = ov * 0.25
+            for qk in range(4):
+                ql, _qg, _qz = _measure_overlap_lag(
+                    pa, pb, prev_s, cur_s, arr_st, prev_st, qk * q_win, q_win, tempo_bpm, tempo_curve
+                )
+                q_lags.append(ql)
+        post_worst = fl1 if abs(fl1) >= abs(fl2) else fl2
+        if q_lags:
+            q_worst = max(q_lags, key=abs)
+            if abs(q_worst) > abs(post_worst) + 5.0:
+                post_worst = q_worst
+        verified = bool(
+            abs(fl1) <= max_lag_ms
+            and abs(fl2) <= max_lag_ms
+            and abs(fl2 - fl1) <= max_lag_ms
+            and (not q_lags or max(abs(q) for q in q_lags) <= max_lag_ms + 5.0)
+        )
+        cur_s["lag_1_ms"] = round(float(fl1), 3)
+        cur_s["lag_2_ms"] = round(float(fl2), 3)
+        cur_s["lag_slope_delta_ms"] = round(float(abs(fl2 - fl1)), 3)
+        cur_s["post_shift_lag_ms"] = round(float(post_worst), 3)
+        cur_s["overlap_phase_verified"] = verified
+        cur_s["shifted_deck"] = shifted_deck
+
+    return updated
+
+
+def analyze_groove_feel(
+    audio_path: str,
+    bpm: float,
+    *,
+    start_sec: float = 0.0,
+    duration_sec: float | None = None,
+    origin_sec: float = 0.0,
+) -> dict:
+    """Measure four_on_floor_score, high-band triplet_ratio, and brightness_db (IMP-28, IMP-29, IMP-32)."""
+    del origin_sec  # phase-invariant measurement via aural_drum_grid
+    info = sf.info(audio_path)
+    sr = int(info.samplerate)
+    f0 = max(0, round(max(0.0, start_sec) * sr))
+    f1 = (
+        min(info.frames, f0 + round(max(1.0, duration_sec) * sr))
+        if duration_sec is not None
+        else min(info.frames, f0 + round(45.0 * sr))
+    )
+    if f1 <= f0 + max(64, sr // 4) or sr < 4000:
+        return {"four_on_floor_score": 0.0, "triplet_ratio": 0.5, "brightness_db": 0.0}
+    res = analyze_groove_feel_and_brightness(
+        audio_path=audio_path,
+        native_bpm=float(bpm),
+        start_sec=float(start_sec),
+        duration_sec=float(duration_sec) if duration_sec is not None else 45.0,
+    )
+    return {
+        "four_on_floor_score": float(res["four_on_floor_score"]),
+        "triplet_ratio": float(res["triplet_ratio"]),
+        "brightness_db": float(res["brightness_db"]),
+        "subdivision_class": res.get("subdivision_class"),
+        "feel_class": res.get("feel_class"),
+    }
+
+
+def check_tempo_fold_sanity(
+    audio_path: str,
+    declared_bpm: float,
+    *,
+    start_sec: float = 0.0,
+    duration_sec: float | None = None,
+) -> dict:
+    """IMP-27: 1b+2b+4b+8b percussive autocorrelation fold check across (0.75x, 1.00x, 1.333x, 1.50x)."""
+    info = sf.info(audio_path)
+    sr = int(info.samplerate)
+    f0 = max(0, round(max(0.0, start_sec) * sr))
+    span_s = min(40.0, info.duration - max(0.0, start_sec)) if duration_sec is None else min(40.0, float(duration_sec))
+    f1 = min(info.frames, f0 + round(max(2.0, span_s) * sr))
+    if f1 <= f0 + sr or sr < 4000:
+        return {"fold_warning": False, "declared_bpm": declared_bpm, "best_ratio": 1.0, "scores": {}}
+
+    res = detect_tempo_fold_autocorr(
+        audio_path,
+        float(declared_bpm),
+        start_sec=float(start_sec),
+        duration_sec=span_s,
+    )
+    return {
+        "fold_warning": bool(res["fold_flagged"]),
+        "declared_bpm": round(float(declared_bpm), 4),
+        "best_ratio": round(float(res["recommended_ratio"] if res["fold_flagged"] else 1.0), 4),
+        "best_alt_ratio": round(float(res["best_alt_ratio"]), 4),
+        "suggested_bpm": round(float(res["suggested_bpm"]), 4),
+        "fold_type": res.get("fold_type"),
+        "score_1x": float(res["score_1x"]),
+        "best_score": float(res["best_alt_score"] if res["fold_flagged"] else res["score_1x"]),
+        "scores": res["ratio_scores"],
+        "extended_ratio_scores": res.get("extended_ratio_scores", {}),
+    }
+
+
+def verify_bar1_beat1_parity(
+    audio_path: str,
+    bpm: float,
+    *,
+    origin_sec: float = 0.0,
+    start_sec: float = 0.0,
+    scan_sec: float = 32.0,
+) -> dict:
+    """IMP-31: Score quarter-note rotations q in {0..3} + sub-sixteenth kick step 0 lock."""
+    info = sf.info(audio_path)
+    sr = int(info.samplerate)
+    f0 = max(0, round(max(0.0, start_sec) * sr))
+    f1 = min(info.frames, f0 + round(max(2.0, scan_sec) * sr))
+    if f1 <= f0 + sr or sr < 4000:
+        return {
+            "winning_q": 0,
+            "q_scores": [0.0, 0.0, 0.0, 0.0],
+            "step0_kick_offset_ms": 0.0,
+            "step0_locked": True,
+            "recommended_bar_offset_beats": 0,
+        }
+    res = score_bar1_beat1_parity(
+        audio_path,
+        native_bpm=float(bpm),
+        origin_seconds=float(origin_sec),
+        start_sec=float(start_sec),
+        duration_sec=float(scan_sec),
+    )
+    q_map = {int(r["q"]): float(r["score"]) for r in res["rotations"]}
+    q_scores = [q_map.get(q, 0.0) for q in range(4)]
+    step0_off = float((res.get("kick_step0_lock") or {}).get("kick_offset_ms", 0.0))
+    winning_q = int(res["winning_q"])
+    return {
+        "winning_q": winning_q,
+        "q_scores": q_scores,
+        "step0_kick_offset_ms": round(step0_off, 3),
+        "step0_locked": bool(res.get("step0_locked", True)),
+        "recommended_bar_offset_beats": winning_q,
+        "locked_bar1_beat1_sec": res.get("locked_bar1_beat1_sec"),
+    }
+
+
+def prepare_pitch_locked_slot_media(
+    output_dir: str | Path,
+    source_path: str | Path,
+    *,
+    src_bpm: float,
+    play_bpm: float,
+    start_sec: float = 0.0,
+    duration_beats: float = 64.0,
+    pre_beats: int = 8,
+    aural_path: str | Path | None = None,
+) -> dict:
+    """IMP-35: Pre-warp a slot slice with beat-quantized pre-roll (`pre_beats = 8`, never fixed 4.0s)
+    and dense explicit `warp_markers` anchored at `beat = pre_beats -> t = pre_beats * 60 / play_bpm`
+    so verified Beat-1 parity survives pre-warping bit-exactly without re-snapping to a fresh `.aural` grid.
+    """
+    src_p = Path(source_path).expanduser().resolve()
+    if not src_p.is_file():
+        raise PocketError(f"prepare_pitch_locked_slot_media source_path not found: {source_path}")
+    src_spb = 60.0 / float(src_bpm)
+    play_spb = 60.0 / float(play_bpm)
+    eff_pre_beats = int(pre_beats) if start_sec >= float(pre_beats) * src_spb else (4 if start_sec >= 4.0 * src_spb else 0)
+
+    if abs(float(play_bpm) - float(src_bpm)) <= 0.65:
+        inf = sf.info(str(src_p))
+        wms = _densify_warp_markers([(0.0, 0.0), (inf.duration, inf.duration / src_spb)], step_beats=4.0)
+        return {
+            "source_path": str(src_p),
+            "aural_path": str(aural_path) if aural_path else None,
+            "native_bpm": float(src_bpm),
+            "source_start_sec": float(start_sec),
+            "pre_beats": 0,
+            "pre_roll_sec": 0.0,
+            "warp_markers": [[round(s, 8), round(b, 6)] for s, b in wms],
+            "skip_aural_resnap": False,
+        }
+
+    out_dir = Path(output_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    key_raw = f"imp35|{src_p.name}|{src_bpm:.3f}->{play_bpm:.3f}|{start_sec:.4f}|{duration_beats}|pb={eff_pre_beats}"
+    hid = hashlib.sha1(key_raw.encode("utf-8")).hexdigest()[:12]
+    out_wav = out_dir / f"pw_{hid}_{src_p.stem[:24]}.wav"
+
+    try:
+        from .dsp_adapters import warp_slice_with_quantized_preroll
+
+        if out_wav.exists():
+            out_wav.unlink()
+        wres = warp_slice_with_quantized_preroll(
+            str(src_p),
+            str(out_wav),
+            start_sec=float(start_sec),
+            duration_beats=float(duration_beats),
+            src_bpm=float(src_bpm),
+            play_bpm=float(play_bpm),
+            preferred_pre_beats=int(pre_beats),
+            tail_pad_beats=16.0,
+            target_sr=48000,
+        )
+        return {
+            "source_path": str(out_wav),
+            "aural_path": None,
+            "native_bpm": float(play_bpm),
+            "source_start_sec": float(wres["new_start_sec"]),
+            "pre_beats": int(wres["pre_beats"]),
+            "pre_roll_sec": float(wres["pre_roll_sec"]),
+            "warp_markers": wres["warp_markers"],
+            "skip_aural_resnap": True,
+            "resnap_allowed": False,
+            "warping_backend": wres.get("profile", "librubberband_mixed_formant/v1"),
+        }
+    except (ImportError, PocketError, OSError, RuntimeError, ValueError):
+        # Cleanly fall back to pure-NumPy linear resampling when ffmpeg/rubberband is unavailable.
+        pass
+
+    pre_s = eff_pre_beats * src_spb
+    new_start_s = round(eff_pre_beats * play_spb, 8)
+    inf = sf.info(str(src_p))
+    sr_in = int(inf.samplerate)
+    read_s0 = max(0.0, float(start_sec) - pre_s)
+    need_src_s = pre_s + (float(duration_beats) + 16.0) * src_spb + 2.0
+    f0 = round(read_s0 * sr_in)
+    f1 = min(inf.frames, f0 + round(need_src_s * sr_in))
+    pcm, _ = sf.read(str(src_p), start=f0, stop=f1, always_2d=True, dtype="float64")
+    if pcm.shape[1] == 1:
+        pcm = np.repeat(pcm, 2, axis=1)
+
+    ratio = float(play_bpm) / float(src_bpm)
+    n_out = max(4, round(len(pcm) / ratio))
+    idx_q = np.linspace(0.0, max(0.0, float(len(pcm) - 1)), n_out)
+    x_in = np.arange(len(pcm), dtype=np.float64)
+    warped_pcm = np.column_stack([np.interp(idx_q, x_in, pcm[:, 0]), np.interp(idx_q, x_in, pcm[:, 1])])
+    sf.write(str(out_wav), np.clip(warped_pcm, -0.99, 0.99), sr_in, subtype="PCM_24")
+
+    out_dur_s = len(warped_pcm) / float(sr_in)
+    total_out_b = out_dur_s / play_spb
+    anchor_beats = sorted(
+        set([0.0, float(eff_pre_beats)] + [float(b) for b in range(0, math.floor(total_out_b) + 1, 4)] + [round(total_out_b, 6)])
+    )
+    explicit_wms = [[round(b * play_spb, 8), round(b, 6)] for b in anchor_beats if 0.0 <= b <= total_out_b + 1e-6]
+    if len(explicit_wms) < 2:
+        explicit_wms = [[0.0, 0.0], [round(out_dur_s, 8), round(total_out_b, 6)]]
+
+    return {
+        "source_path": str(out_wav),
+        "aural_path": None,
+        "native_bpm": float(play_bpm),
+        "source_start_sec": new_start_s,
+        "pre_beats": eff_pre_beats,
+        "pre_roll_sec": round(pre_s, 6),
+        "warp_markers": explicit_wms,
+        "skip_aural_resnap": True,
+        "resnap_allowed": False,
+        "warping_backend": "numpy_linear_fallback",
+    }
+
+
+def _span_rms_db(audio_path: str, s0_sec: float, s1_sec: float) -> float:
+    info = sf.info(audio_path)
+    sr = int(info.samplerate)
+    f0 = max(0, min(info.frames - 1, round(max(0.0, s0_sec) * sr)))
+    f1 = min(info.frames, max(f0 + 1, round(s1_sec * sr)))
+    if f1 <= f0:
+        return -120.0
+    pcm, _ = sf.read(audio_path, start=f0, stop=f1, always_2d=True, dtype="float64")
+    rms = float(np.sqrt(np.mean(np.square(pcm)) + 1e-24))
+    return 20.0 * math.log10(max(rms, 1e-12))
+
+
+def _leading_silence_ms_and_cue(audio_path: str, start_sec: float, bpm: float, scan_sec: float = 0.6) -> tuple[float, float]:
+    info = sf.info(audio_path)
+    sr = int(info.samplerate)
+    f0 = max(0, round(max(0.0, start_sec) * sr))
+    f1 = min(info.frames, f0 + round(scan_sec * sr))
+    if f1 <= f0:
+        return scan_sec * 1000.0, start_sec
+    pcm, _ = sf.read(audio_path, start=f0, stop=f1, always_2d=True, dtype="float64")
+    win = max(1, round(0.025 * sr))
+    n_w = len(pcm) // win
+    thresh_lin = 10.0 ** (-55.0 / 20.0)
+    silent_ms = 0.0
+    for k in range(n_w):
+        seg = pcm[k * win : (k + 1) * win]
+        if float(np.sqrt(np.mean(seg * seg))) < thresh_lin:
+            silent_ms += (win / float(sr)) * 1000.0
+        else:
+            break
+    # Propose next bar-aligned active Beat-1 cue if silent at start
+    spb = 60.0 / max(bpm, 1.0)
+    bar_s = 4.0 * spb
+    prop_sec = start_sec
+    if silent_ms > 150.0:
+        full_end = min(info.frames, f0 + round(16.0 * sr))
+        full_pcm, _ = sf.read(audio_path, start=f0, stop=full_end, always_2d=True, dtype="float64")
+        t_cand = start_sec + bar_s
+        while (t_cand - start_sec) < 12.0:
+            cf0 = round((t_cand - start_sec) * sr)
+            cf1 = min(len(full_pcm), cf0 + round(0.5 * sr))
+            if cf1 > cf0:
+                rms_c = float(np.sqrt(np.mean(full_pcm[cf0:cf1] ** 2)))
+                if rms_c >= thresh_lin:
+                    prop_sec = t_cand
+                    break
+            t_cand += bar_s
+    return round(silent_ms, 2), round(prop_sec, 4)
+
+
+def _check_seam_energy_floors(
+    placed_slots: list[dict],
+    dest: Path,
+    strict_energy_floor: bool,
+) -> list[dict]:
+    """IMP-17 & IMP-22: Pre-build entry/exit & mid-seam energy floor diagnostics."""
+    diags: list[dict] = []
+    for idx, sl in enumerate(placed_slots):
+        audio_p = str(dest / sl["collected_file"])
+        src_bpm = float(sl["native_bpm"])
+        mode = sl["transition_mode"]
+        c_start = float(sl["arr_start_beat"])
+        c_end = float(sl["arr_end_beat"])
+        s0_sec, s1_sec = _arr_span_to_source_sec(sl, c_start, c_end)
+
+        # Estimate slot active body RMS (median of 1s slices)
+        body_samples = []
+        t_cur = s0_sec
+        while t_cur + 1.0 <= s1_sec and len(body_samples) < 16:
+            body_samples.append(_span_rms_db(audio_p, t_cur, t_cur + 1.0))
+            t_cur += max(1.0, (s1_sec - s0_sec) / 10.0)
+        body_rms_db = float(np.median(body_samples)) if body_samples else _span_rms_db(audio_p, s0_sec, s1_sec)
+
+        in_05s_db = _span_rms_db(audio_p, s0_sec, s0_sec + 0.5)
+        in_2s_db = _span_rms_db(audio_p, s0_sec, min(s1_sec, s0_sec + 2.0))
+        out_2s_db = _span_rms_db(audio_p, max(s0_sec, s1_sec - 2.0), s1_sec)
+        sil_ms, prop_cue_s = _leading_silence_ms_and_cue(audio_p, s0_sec, src_bpm)
+
+        # Check incoming entry (IMP-17: > 150ms < -55 dBFS on stark/drop entries or any incoming seam)
+        if idx > 0 or mode in ("stark", "hardcut", "chapter_breath"):
+            if sil_ms > 150.0 or in_05s_db < -55.0:
+                msg = (
+                    f"IMP-17 silent entry detected on slot {idx + 1} ({sl['label']!r}, mode={mode}): "
+                    f"leading silence {sil_ms:.1f} ms (< -55 dBFS), in.5s={in_05s_db:.1f} dBFS; "
+                    f"proposed next bar-aligned active Beat-1 cue at source_start_sec={prop_cue_s:.3f}s"
+                )
+                if strict_energy_floor:
+                    raise PocketError(msg)
+            if idx > 0 and mode not in ("hardcut", "stark"):
+                # IMP-22 incoming floor: in.5s > -24 dBFS, in2s > -22 dBFS when dropping below active body
+                in_min = min(in_05s_db, in_2s_db)
+                in_drop = (body_rms_db - in_min) >= 4.0
+                in_hard = in_min < -55.0 or (body_rms_db >= -20.0 and in_min < -26.0)
+                if (in_05s_db < -24.0 or in_2s_db < -22.0) and (in_drop or in_hard):
+                    msg = (
+                        f"IMP-22 quiet/silent incoming seam on slot {idx + 1} ({sl['label']!r}): "
+                        f"in.5s={in_05s_db:.1f} dBFS (floor -24), in2s={in_2s_db:.1f} dBFS (floor -22); "
+                        f"proposed bar-aligned active cue at {prop_cue_s:.3f}s"
+                    )
+                    if strict_energy_floor:
+                        raise PocketError(msg)
+
+        # Check outgoing seam continuity against next slot (IMP-22: out2s > -24 dBFS & mid-seam > -26 dBFS)
+        mid_seam_min_db = out_2s_db
+        if idx + 1 < len(placed_slots):
+            nxt = placed_slots[idx + 1]
+            ov_start = float(nxt["arr_start_beat"])
+            seam_lo, seam_hi = _arr_span_to_source_sec(sl, max(c_start, ov_start), max(c_start + 0.5, c_end))
+            # Measure 1s sliding slices across outgoing overlap seam
+            seam_mins = []
+            st_w = seam_lo
+            while st_w + 0.5 <= seam_hi:
+                seam_mins.append(_span_rms_db(audio_p, st_w, min(seam_hi, st_w + 1.0)))
+                st_w += 0.5
+            mid_seam_min_db = min(seam_mins) if seam_mins else out_2s_db
+
+            out_min = min(out_2s_db, mid_seam_min_db)
+            out_drop = (body_rms_db - out_min) >= 4.0
+            out_hard = out_min < -55.0 or (body_rms_db >= -20.0 and out_min < -26.0)
+            if (out_2s_db < -24.0 or mid_seam_min_db < -26.0) and (out_drop or out_hard):
+                msg = (
+                    f"IMP-22 outgoing seam energy drop on slot {idx + 1} ({sl['label']!r}): "
+                    f"out2s={out_2s_db:.1f} dBFS (floor -24), mid_seam_min={mid_seam_min_db:.1f} dBFS (floor -26)"
+                )
+                if strict_energy_floor:
+                    raise PocketError(msg)
+
+        diags.append(
+            {
+                "slot_index": idx + 1,
+                "label": sl["label"],
+                "body_rms_dbfs": round(body_rms_db, 3),
+                "in_05s_dbfs": round(in_05s_db, 3),
+                "in_2s_dbfs": round(in_2s_db, 3),
+                "out_2s_dbfs": round(out_2s_db, 3),
+                "mid_seam_min_dbfs": round(mid_seam_min_db, 3),
+                "leading_silence_ms": sil_ms,
+                "proposed_active_cue_sec": prop_cue_s,
+            }
+        )
+    return diags
+
+
+def set_build_als(
+    *,
+    template_als_path: str,
+    output_dir: str,
+    project_name: str,
+    slots: list[dict],
+    tempo_bpm: float = 124.0,
+    branch_name: str = "main",
+    parent_set_sha256: str | None = None,
+    allow_breakdown_collision: bool = False,
+    staging_audio_format: str = "preserve",
+    multi_warp: bool = True,
+    warp_step_beats: int | str = 16,
+    snap_backbeat: bool = True,
+    bar_align_beats: int = 4,
+    zero_phase_lock: bool = True,
+    aux_clips: list[dict] | None = None,
+    tempo_curve: list[list[float]] | None = None,
+    loudness_mode: str = "manual",
+    target_lufs_curve: list[float] | float | None = None,
+    metric_mod_indices: list[int] | set[int] | None = None,
+    bass_mono_hz: float | None = None,
+    return_fx: dict | None = None,
+    auto_subdivision_pivot: bool = True,
+    strict_energy_floor: bool = True,
+    strict_tempo_fold_check: bool = False,
+) -> dict:
+    """Build a new collected Ableton Live (.als) set with sealed lineage and safety gates."""
+    _text(template_als_path, "template_als_path")
+    _text(output_dir, "output_dir")
+    _text(project_name, "project_name")
+    _text(branch_name, "branch_name")
+    if type(allow_breakdown_collision) is not bool:
+        raise PocketError("allow_breakdown_collision must be a boolean")
+    if type(multi_warp) is not bool:
+        raise PocketError("multi_warp must be a boolean")
+    if type(snap_backbeat) is not bool:
+        raise PocketError("snap_backbeat must be a boolean")
+    if warp_step_beats != "auto" and (type(warp_step_beats) is not int or warp_step_beats < 2):
+        raise PocketError("warp_step_beats must be an integer >= 2 or 'auto'")
+    if staging_audio_format not in ("preserve", "wav24"):
+        raise PocketError("staging_audio_format must be 'preserve' or 'wav24'")
+    if loudness_mode not in _VALID_LOUDNESS_MODES:
+        raise PocketError(f"Unsupported loudness_mode {loudness_mode!r}; expected one of {_VALID_LOUDNESS_MODES}")
+    if not isinstance(slots, list) or not slots:
+        raise PocketError("slots must be a nonempty list of clip descriptors")
+    if type(tempo_bpm) not in (int, float) or not 20.0 <= tempo_bpm <= 400.0:
+        raise PocketError("tempo_bpm must be a number in [20, 400]")
+
+    validated_bass_mono_hz = _validate_bass_mono_hz(bass_mono_hz)
+    mod_set: set[int] = set()
+    if metric_mod_indices is not None:
+        if not isinstance(metric_mod_indices, (list, tuple, set)):
+            raise PocketError("metric_mod_indices must be a list or set of slot indices")
+        for m_idx in metric_mod_indices:
+            if type(m_idx) is not int or m_idx < 1 or m_idx >= len(slots):
+                raise PocketError(f"metric_mod_indices entries must be slot indices in [1, {len(slots) - 1}]")
+            mod_set.add(m_idx)
+
+    # Pre-validate all slot and aux clip descriptors before creating output directory.
+    pre_cur_end = 0.0
+    pre_slot_starts: list[tuple[float, float]] = []
+    for idx, slot in enumerate(slots):
+        deck = slot.get("deck", "A" if idx % 2 == 0 else "B")
+        if deck not in ("A", "B"):
+            raise PocketError(f"Unsupported deck {deck!r}; expected 'A' or 'B'")
+        mode = slot.get("transition_mode", "sculpt")
+        if mode not in _VALID_TRANSITION_MODES:
+            raise PocketError(f"Unsupported transition_mode {mode!r}; expected one of {_VALID_TRANSITION_MODES}")
+        if mode == "chapter_breath" and idx > 0 and idx not in mod_set:
+            raise PocketError(
+                f"transition_mode='chapter_breath' on slot {idx + 1} requires slot index {idx} "
+                f"to be declared in metric_mod_indices"
+            )
+        if slot.get("warp_mode") is not None and slot["warp_mode"] not in _WARP_MODE_MAP:
+            raise PocketError(
+                f"Unsupported warp_mode {slot['warp_mode']!r}; expected one of {tuple(_WARP_MODE_MAP)}"
+            )
+        _validate_freq_cuts(slot.get("hpf_cuts"), "hpf_cuts")
+        _validate_freq_cuts(slot.get("lpf_cuts"), "lpf_cuts")
+        _validate_mid_gain_spec(slot.get("mid_gain_db"), "mid_gain_db")
+        _validate_send_throw_spec(slot.get("reverb_throw"), "reverb_throw")
+        _validate_send_throw_spec(slot.get("delay_throw"), "delay_throw")
+        dur_b = float(slot["duration_beats"])
+        ov_p = float(slot.get("overlap_from_prev", 0.0)) if idx > 0 else 0.0
+        st_b = 0.0 if idx == 0 else max(0.0, pre_cur_end - ov_p)
+        en_b = st_b + dur_b
+        pre_slot_starts.append((st_b, en_b))
+        pre_cur_end = en_b
+
+    if aux_clips is not None:
+        if not isinstance(aux_clips, list):
+            raise PocketError("aux_clips must be a list of clip descriptors")
+        for a_clip in aux_clips:
+            if a_clip.get("warp_mode") is not None and a_clip["warp_mode"] not in _WARP_MODE_MAP:
+                raise PocketError(
+                    f"Unsupported warp_mode {a_clip['warp_mode']!r}; expected one of {tuple(_WARP_MODE_MAP)}"
+                )
+            _validate_freq_cuts(a_clip.get("hpf_cuts"), "aux_clips.hpf_cuts")
+            _validate_freq_cuts(a_clip.get("lpf_cuts"), "aux_clips.lpf_cuts")
+            _validate_mid_gain_spec(a_clip.get("mid_gain_db"), "aux_clips.mid_gain_db")
+            _validate_send_throw_spec(a_clip.get("reverb_throw"), "aux_clips.reverb_throw")
+            _validate_send_throw_spec(a_clip.get("delay_throw"), "aux_clips.delay_throw")
+            _validate_duck_main_mids_db(a_clip.get("duck_main_mids_db"))
+
+    resolved_targets_db: list[float] | None = None
+    if loudness_mode == "headroom_contour":
+        if target_lufs_curve is None:
+            resolved_targets_db = [_DEFAULT_HEADROOM_TARGET_DB] * len(slots)
+        elif type(target_lufs_curve) in (int, float) and math.isfinite(target_lufs_curve):
+            if not -36.0 <= float(target_lufs_curve) <= -6.0:
+                raise PocketError("target_lufs_curve scalar must be in [-36.0, -6.0]")
+            resolved_targets_db = [float(target_lufs_curve)] * len(slots)
+        elif isinstance(target_lufs_curve, list) and len(target_lufs_curve) == len(slots):
+            resolved_targets_db = []
+            for v in target_lufs_curve:
+                if type(v) not in (int, float) or not math.isfinite(v) or not -36.0 <= float(v) <= -6.0:
+                    raise PocketError("target_lufs_curve entries must be finite numbers in [-36.0, -6.0]")
+                resolved_targets_db.append(float(v))
+        else:
+            raise PocketError("target_lufs_curve must be None, a float, or a list matching len(slots)")
+
+    validated_tempo_curve: list[tuple[float, float]] | None = None
+    if tempo_curve is not None:
+        if not isinstance(tempo_curve, list) or not tempo_curve:
+            raise PocketError("tempo_curve must be a nonempty list of [arr_beat, bpm] pairs")
+        validated_tempo_curve = []
+        for pair in tempo_curve:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise PocketError("tempo_curve entries must be [arr_beat, bpm] pairs")
+            t_b, t_bpm = float(pair[0]), float(pair[1])
+            if not (math.isfinite(t_b) and t_b >= 0.0 and math.isfinite(t_bpm) and 20.0 <= t_bpm <= 400.0):
+                raise PocketError("tempo_curve entries require beat >= 0 and bpm in [20, 400]")
+            validated_tempo_curve.append((t_b, t_bpm))
+        _validate_tempo_curve_rules(slots, pre_slot_starts, float(tempo_bpm), validated_tempo_curve, mod_set)
+
+    template_path = Path(template_als_path).expanduser().resolve()
+    if not template_path.is_file():
+        raise PocketError("template_als_path does not exist")
+    dest = Path(output_dir).expanduser().resolve()
+    if dest.exists():
+        raise PocketError("set_build_als output_dir already exists; choose a new directory")
+
+    with gzip.open(template_path, "rb") as gz_in:
+        raw_xml = gz_in.read()
+    root = ET.fromstring(raw_xml)
+    audio_tracks = root.findall(".//Tracks/AudioTrack")
+    if len(audio_tracks) < 2:
+        raise PocketError("Template ALS must contain at least two AudioTrack elements (Deck A and Deck B)")
+    lane_map = {"A": audio_tracks[0], "B": audio_tracks[1]}
+    if len(audio_tracks) >= 3:
+        lane_map["aux"] = audio_tracks[2]
+    if len(audio_tracks) >= 4:
+        lane_map["vocals"] = audio_tracks[3]
+
+    # Validate & configure BassMono and ReturnTrack FX before mutating filesystem.
+    _configure_bass_mono_and_returns(root, lane_map, validated_bass_mono_hz, return_fx)
+
+    template_clip = copy.deepcopy(
+        lane_map["A"].find("./DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events/AudioClip")
+    )
+    if template_clip is None:
+        raise PocketError("Template ALS Deck A must contain a template AudioClip")
+
+    # Prepare new collected project directory structure.
+    samples_dir = dest / "Samples" / "Imported"
+    project_info = dest / "Ableton Project Info"
+    samples_dir.mkdir(parents=True, exist_ok=False)
+    project_info.mkdir(parents=True, exist_ok=False)
+    (project_info / "Project8_1.cfg").write_text("", encoding="utf-8")
+
+    sanitized_refs = _sanitize_template_filerefs(root, str(dest))
+    for tr in lane_map.values():
+        ev = tr.find("./DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events")
+        if ev is not None:
+            for c in list(ev):
+                ev.remove(c)
+        envs = tr.find("./AutomationEnvelopes/Envelopes")
+        if envs is not None:
+            for e in list(envs):
+                envs.remove(e)
+
+    targets = {key: _resolve_track_targets(tr) for key, tr in lane_map.items()}
+    vol_pts = {key: [(0.0, 0.85 if key == "A" else 0.0)] for key in lane_map}
+    hp_pts = {key: [(0.0, _DEFAULT_EQ8_HPF if key != "B" else _HANDOFF_HPF)] for key in lane_map}
+    mid_pts = {key: [(0.0, 0.0)] for key in lane_map}
+    hi_pts = {key: [(0.0, 0.0 if key != "B" else -6.0)] for key in lane_map}
+    lp_pts = {key: [(0.0, _DEFAULT_EQ8_LPF)] for key in lane_map}
+    rev_pts = {key: [(0.0, 0.0)] for key in lane_map}
+    del_pts = {key: [(0.0, 0.0)] for key in lane_map}
+
+    cur_end = 0.0
+    placed_slots = []
+    collected_media = {}
+    all_collisions = []
+    loudness_staging = []
+    tempo_fold_warnings = []
+    sequencing_warnings = []
+    subdivision_pivot_count = 0
+    clip_id = 1000
+
+    for idx, slot in enumerate(slots):
+        deck = slot.get("deck", "A" if idx % 2 == 0 else "B")
+        explicit_mode = slot.get("transition_mode")
+        mode = explicit_mode if explicit_mode is not None else "sculpt"
+        src_path = Path(_text(slot.get("source_path"), "source_path")).expanduser().resolve()
+        asset = identify_audio(src_path)
+        label = slot.get("label", src_path.stem)
+        dur_beats = float(slot["duration_beats"])
+        overlap_prev = float(slot.get("overlap_from_prev", 0.0)) if idx > 0 else 0.0
+        default_swap = (
+            float(round((overlap_prev / 2.0) / 4.0) * 4.0) if overlap_prev >= 8.0 else overlap_prev / 2.0
+        )
+        swap_beats = float(slot.get("swap_beats", default_swap)) if overlap_prev > 0 else 0.0
+        src_start_sec = float(slot.get("source_start_sec", 0.0))
+        native_bpm = float(slot.get("native_bpm", tempo_bpm))
+        allow_loop = bool(slot.get("allow_loop", False))
+        warp_mode = slot.get("warp_mode")
+        skip_aural_resnap = bool(slot.get("skip_aural_resnap", False))
+
+        if slot.get("gain_linear") is not None:
+            gain_linear = float(slot["gain_linear"])
+        elif loudness_mode == "headroom_contour" and resolved_targets_db is not None:
+            gain_linear, stage_info = _compute_headroom_gain_linear(
+                str(src_path), src_start_sec, dur_beats, native_bpm, resolved_targets_db[idx]
+            )
+            loudness_staging.append({"slot": idx + 1, "label": label, **stage_info})
+        else:
+            gain_linear = 0.85
+
+        hpf_cuts = _validate_freq_cuts(slot.get("hpf_cuts"), "hpf_cuts")
+        lpf_cuts = _validate_freq_cuts(slot.get("lpf_cuts"), "lpf_cuts")
+        slot_mid_spec = copy.deepcopy(slot.get("mid_gain_db"))
+        slot_rev_throw = copy.deepcopy(slot.get("reverb_throw"))
+        slot_del_throw = copy.deepcopy(slot.get("delay_throw"))
+        metric_mod_cue = copy.deepcopy(slot.get("metric_mod_cue"))
+
+        # Check automated HPF cuts against detected low-end dropouts before writing clips.
+        dropouts = _load_dropouts_sec(slot)
+        collisions = _check_breakdown_collisions(
+            label, src_start_sec, native_bpm, hpf_cuts, dropouts, allow_breakdown_collision
+        )
+        all_collisions.extend(collisions)
+
+        # IMP-27: 4-bar percussive autocorrelation fold check & IMP-29 groove-feel diagnostics.
+        scan_dur = min(36.0, max(2.0, dur_beats * (60.0 / max(native_bpm, 1.0))))
+        fold_check = check_tempo_fold_sanity(str(src_path), native_bpm, start_sec=src_start_sec, duration_sec=scan_dur)
+        if fold_check.get("fold_warning"):
+            warn_entry = {"slot_index": idx + 1, "label": label, **fold_check}
+            tempo_fold_warnings.append(warn_entry)
+            if strict_tempo_fold_check:
+                raise PocketError(
+                    f"IMP-27 tempo fold mismatch on slot {idx + 1} ({label!r}): declared {native_bpm:.2f} BPM "
+                    f"but 4-bar autocorrelation favors {fold_check['suggested_bpm']:.2f} BPM "
+                    f"(ratio={fold_check['best_ratio']})"
+                )
+
+        # Resolve optional multi-point beat-locked WarpMarkers from explicit markers or aural_path.
+        # IMP-35: When explicit warp_markers or skip_aural_resnap=True is set, NEVER re-snap to a fresh .aural grid.
+        clip_warps: list[tuple[float, float]] | None = None
+        warp_resid_ms: float | None = None
+        grid_origin_s = 0.0
+        if slot.get("warp_markers") is not None:
+            clip_warps = _validate_warp_markers(slot["warp_markers"])
+            grid_origin_s = clip_warps[0][0]
+        elif not skip_aural_resnap and multi_warp and zero_phase_lock:
+            slot_step = slot.get("step_beats", warp_step_beats)
+            sb_int = 16 if slot_step == "auto" else int(slot_step)
+            w_info = compute_zero_phase_grid_lock(
+                str(src_path),
+                nominal_bpm=native_bpm,
+                step_beats=sb_int,
+                snap_backbeat=snap_backbeat,
+                quantize_step_beats=slot.get("quantize_step_beats"),
+                quantize_spans_sec=slot.get("quantize_spans_sec"),
+            )
+            clip_warps = [(float(s), float(b)) for s, b in w_info["warp_markers"]]
+            warp_resid_ms = w_info["median_locked_residual_ms"]
+            native_bpm = float(w_info["bpm"])
+            grid_origin_s = float(w_info.get("origin_seconds", 0.0))
+        elif not skip_aural_resnap and multi_warp and slot.get("aural_path"):
+            slot_step = slot.get("step_beats", warp_step_beats)
+            w_info = compute_beat_locked_warps(
+                str(Path(slot["aural_path"]).expanduser().resolve()),
+                nominal_bpm=native_bpm,
+                step_beats=slot_step,
+                snap_backbeat=snap_backbeat,
+            )
+            clip_warps = [(float(s), float(b)) for s, b in w_info["warp_markers"]]
+            warp_resid_ms = w_info["median_locked_residual_ms"]
+            grid_origin_s = float(w_info.get("origin_seconds", 0.0))
+
+        # Guard against auto-lock skipping valid leading beats [0, first_s) when exact duration fits from src_start_sec.
+        if slot.get("warp_markers") is None and clip_warps and not allow_loop:
+            sec_per_beat = 60.0 / max(native_bpm, 1.0)
+            max_sec = asset["frames"] / max(float(asset["sample_rate"]), 1.0)
+            first_s = clip_warps[0][0]
+            if (
+                first_s >= 0.45 * sec_per_beat
+                and src_start_sec < first_s
+                and (src_start_sec + dur_beats * sec_per_beat) <= max_sec + 0.03
+            ):
+                max_b_cur = _sec_to_beat_on_markers(max_sec, clip_warps)
+                raw_b_cur = max(0.0, _sec_to_beat_on_markers(src_start_sec, clip_warps))
+                if (raw_b_cur + dur_beats) > max_b_cur + 0.05:
+                    k_pre = max(1, round(first_s / sec_per_beat))
+                    if abs(first_s - k_pre * sec_per_beat) <= 0.06:
+                        pre_s = max(0.0, first_s - k_pre * sec_per_beat)
+                        clip_warps = [(pre_s, 0.0)] + [(s, b + float(k_pre)) for s, b in clip_warps]
+                        grid_origin_s = pre_s
+
+        groove_profile = analyze_groove_feel(
+            str(src_path),
+            native_bpm,
+            start_sec=src_start_sec,
+            duration_sec=scan_dur,
+            origin_sec=grid_origin_s,
+        )
+        parity_info = verify_bar1_beat1_parity(
+            str(src_path),
+            native_bpm,
+            origin_sec=grid_origin_s,
+            start_sec=src_start_sec,
+            scan_sec=min(24.0, scan_dur),
+        )
+
+        # IMP-32: Two-sided subdivision_pivot auto-trigger ONLY when one side <= 0.36 and other >= 0.56.
+        if idx > 0 and overlap_prev > 0:
+            prev_tri = float((placed_slots[-1].get("groove_profile") or {}).get("triplet_ratio", 0.5))
+            cur_tri = float(groove_profile["triplet_ratio"])
+            two_sided_mismatch = (prev_tri <= 0.36 and cur_tri >= 0.56) or (
+                cur_tri <= 0.36 and prev_tri >= 0.56
+            )
+            if mode == "auto" or (explicit_mode is None and auto_subdivision_pivot and two_sided_mismatch):
+                mode = "subdivision_pivot" if two_sided_mismatch else "sculpt"
+        elif mode == "auto":
+            mode = "sculpt"
+
+        if mode == "subdivision_pivot":
+            subdivision_pivot_count += 1
+
+        # Collect source audio into Samples/Imported (byte-for-byte preserve or opt-in wav24).
+        slot_fmt = slot.get("staging_audio_format", staging_audio_format)
+        dst_sample, media_entry = _stage_media_file(src_path, samples_dir, asset, slot_fmt)
+        collected_name = dst_sample.name
+        collected_media[collected_name] = media_entry
+
+        start_b = 0.0 if idx == 0 else max(0.0, cur_end - overlap_prev)
+        end_b = start_b + dur_beats
+        slot_bar_align = 1 if skip_aural_resnap else int(slot.get("bar_align_beats", bar_align_beats))
+        slot_bar_off = int(slot.get("bar_offset_beats", 0))
+        clip_el, slot_play_meta = _build_clip(
+            template_clip,
+            clip_id=clip_id,
+            sample_path=dst_sample,
+            name=label,
+            arr_start=start_b,
+            arr_end=end_b,
+            src_start_sec=src_start_sec,
+            native_bpm=native_bpm,
+            sample_frames=asset["frames"],
+            sample_rate=asset["sample_rate"],
+            gain_linear=gain_linear,
+            allow_loop=allow_loop,
+            warp_markers=clip_warps,
+            bar_align_beats=slot_bar_align,
+            bar_offset_beats=slot_bar_off,
+            warp_mode=warp_mode,
+        )
+        lane_map[deck].find("./DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events").append(clip_el)
+        clip_id += 1
+
+        # Check harmonic compatibility immediately when stem_handoff needs automatic -9 dB mid carve.
+        if idx > 0 and overlap_prev > 0 and mode == "stem_handoff":
+            prev_slot_meta = placed_slots[-1]
+            out_lo_s, out_hi_s = _arr_span_to_source_sec(prev_slot_meta, start_b, min(cur_end, end_b))
+            cur_tmp_meta = {
+                "arr_start_beat": start_b,
+                "loop_start_beat": slot_play_meta["loop_start_beat"],
+                "loop_end_beat": slot_play_meta["loop_end_beat"],
+                "loop_on": slot_play_meta["loop_on"],
+                "warp_markers": slot_play_meta["warp_markers"],
+            }
+            in_lo_s, in_hi_s = _arr_span_to_source_sec(cur_tmp_meta, start_b, min(cur_end, end_b))
+            win_a = compute_audio_span_chroma(str(dest / prev_slot_meta["collected_file"]), out_lo_s, out_hi_s)
+            win_b = compute_audio_span_chroma(str(dst_sample), in_lo_s, in_hi_s)
+            key_a = win_a["top_key"] if win_a["tonal_salient"] else prev_slot_meta.get("top_key") or win_a["top_key"]
+            slot_ch_pre = (
+                read_chroma_profile(str(Path(slot["aural_path"]).expanduser().resolve()))
+                if slot.get("aural_path")
+                else None
+            )
+            pre_top_k = slot_ch_pre.get("top_key") if isinstance(slot_ch_pre, dict) else None
+            key_b = win_b["top_key"] if win_b["tonal_salient"] else pre_top_k or win_b["top_key"]
+            if key_a and key_b:
+                rel_pre = classify_harmonic_relation(key_a, key_b)
+                diss_pre = assess_chroma_dissonance(win_a["pitch_class_profile"], win_b["pitch_class_profile"])
+                needs_carve = (
+                    rel_pre.get("friction_level") != "consonant"
+                    or rel_pre["relation"] in ("semitone_clash", "key_signature_clash")
+                    or rel_pre.get("cof_distance", 0) >= 4
+                    or diss_pre["acoustic_clash"]
+                )
+                if needs_carve and slot_mid_spec is None:
+                    carve_end = round(swap_beats if swap_beats > 0 else 0.5 * overlap_prev, 3)
+                    slot_mid_spec = [{"rel_start_beat": 0.0, "rel_end_beat": carve_end, "gain_db": -9.0}]
+                    prev_dur = float(prev_slot_meta["arr_end_beat"]) - float(prev_slot_meta["arr_start_beat"])
+                    prev_deck_id = prev_slot_meta["deck"]
+                    prev_carve = {
+                        "rel_start_beat": round(max(0.0, prev_dur - carve_end), 3),
+                        "rel_end_beat": round(prev_dur, 3),
+                        "gain_db": -9.0,
+                    }
+                    prev_mids = list(prev_slot_meta.get("mid_gain_db") or []) if isinstance(prev_slot_meta.get("mid_gain_db"), list) else []
+                    prev_mids.append(prev_carve)
+                    prev_slot_meta["mid_gain_db"] = prev_mids
+                    _append_mid_carves(mid_pts[prev_deck_id], float(prev_slot_meta["arr_start_beat"]), float(prev_slot_meta["arr_end_beat"]), [prev_carve])
+
+        # Parent-anchored volume & EQ8 handoff automation respecting transition_mode + DJ register ownership.
+        fin_b = 0.0
+        fout_b = float(slot.get("fade_out_beats", 0.0))
+        swap_arr_beat = start_b
+        if mode in ("hardcut", "stark", "chapter_breath"):
+            fin_b = float(slot.get("fade_in_beats", 1.0 if mode == "chapter_breath" else 0.0))
+            if fin_b > 0:
+                vol_pts[deck].extend([(max(0.0, start_b - 0.0625), 0.0), (start_b, 0.0), (start_b + fin_b, 0.85)])
+            else:
+                vol_pts[deck].extend([(max(0.0, start_b - 0.0625), 0.0), (start_b, 0.85)])
+            if fout_b > 0:
+                vol_pts[deck].extend([(end_b - fout_b, 0.85), (end_b, 0.0)])
+            else:
+                vol_pts[deck].append((end_b, 0.85))
+            hp_pts[deck].append((start_b, _DEFAULT_EQ8_HPF))
+            hi_pts[deck].append((start_b, 0.0))
+            if idx > 0:
+                prev_deck = placed_slots[-1]["deck"]
+                vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < start_b - 0.0625]
+                vol_pts[prev_deck].extend([(max(0.0, start_b - 0.0625), 0.85), (start_b, 0.0), (cur_end, 0.0)])
+        elif mode == "subdivision_pivot":
+            b_mid = start_b + min(8.0, 0.5 * overlap_prev) if overlap_prev >= 8.0 else start_b + 0.5 * overlap_prev
+            sw = start_b + (swap_beats if swap_beats > 0 else overlap_prev)
+            swap_arr_beat = sw
+            # Bars 1-2: incoming silent; Bars 3-4: incoming enters HPF>=240Hz; Bar 5 Beat 1: bass swap + Track A exit
+            vol_pts[deck].extend([(max(0.0, start_b - 0.0625), 0.0), (max(start_b, b_mid - 0.125), 0.0), (b_mid, 0.85)])
+            if fout_b > 0:
+                vol_pts[deck].extend([(end_b - fout_b, 0.85), (end_b, 0.0)])
+            else:
+                vol_pts[deck].append((end_b, 0.85))
+            hp_pts[deck].extend([(start_b, _HANDOFF_HPF), (sw - 0.0625, _HANDOFF_HPF), (sw, _DEFAULT_EQ8_HPF)])
+            hi_pts[deck].extend([(start_b, -6.0), (b_mid, 0.0)])
+            if idx > 0 and overlap_prev > 0:
+                prev_deck = placed_slots[-1]["deck"]
+                # Darken Track A highs immediately at start_b (> 2.8 kHz -> 0), full exit at sw
+                lp_pts[prev_deck].extend([(max(0.0, start_b - 0.0625), _DEFAULT_EQ8_LPF), (start_b, 2000.0), (sw, 2000.0), (sw + 0.125, _DEFAULT_EQ8_LPF)])
+                hi_pts[prev_deck].extend([(start_b, -24.0), (sw, -24.0), (sw + 0.125, 0.0)])
+                vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < sw - 0.0625]
+                vol_pts[prev_deck].extend([(max(0.0, sw - 0.0625), 0.85), (sw, 0.0), (cur_end, 0.0)])
+        elif mode == "tight_hat_breakbeat":
+            b_mid = start_b + min(8.0, 0.5 * overlap_prev) if overlap_prev >= 8.0 else start_b + 0.5 * overlap_prev
+            sw = start_b + (swap_beats if swap_beats > 0 else 0.5 * overlap_prev)
+            swap_arr_beat = sw
+            fin_b = float(slot.get("fade_in_beats", min(overlap_prev, 8.0) if overlap_prev > 0 else 0.0))
+            if fin_b > 0:
+                vol_pts[deck].extend([(max(0.0, start_b - 0.125), 0.0), (start_b, 0.0), (start_b + fin_b, 0.85)])
+            else:
+                vol_pts[deck].append((start_b, 0.85))
+            if fout_b > 0:
+                vol_pts[deck].extend([(end_b - fout_b, 0.85), (end_b, 0.0)])
+            else:
+                vol_pts[deck].append((end_b, 0.85))
+            hp_pts[deck].extend([(start_b, _HANDOFF_HPF), (sw - 0.0625, _HANDOFF_HPF), (sw, _DEFAULT_EQ8_HPF)])
+            # Hold highs muffled Bars 1-2, gentle preview Bars 3-4, full open after swap Beat-1
+            lp_pts[deck].extend([(start_b, 1800.0), (b_mid, 4200.0), (sw, _DEFAULT_EQ8_LPF)])
+            hi_pts[deck].extend([(start_b, -18.0), (b_mid, -11.0), (sw, 0.0)])
+            if slot_mid_spec is None and sw > start_b:
+                mid_pts[deck].extend([(max(0.0, start_b - 0.125), 0.0), (start_b, -14.0), (sw - 0.0625, -14.0), (sw, 0.0)])
+            if idx > 0 and overlap_prev > 0:
+                prev_deck = placed_slots[-1]["deck"]
+                hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _HANDOFF_HPF), (cur_end, 520.0)])
+                hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (min(cur_end, sw + 4.0), -6.0), (cur_end, -12.0)])
+                if cur_end > sw and slot_mid_spec is None:
+                    mid_pts[prev_deck].extend([(max(0.0, sw - 0.0625), 0.0), (sw, -14.0), (cur_end, -14.0), (cur_end + 0.125, 0.0)])
+                if placed_slots[-1].get("fade_out_beats", 0.0) <= 0.0 and cur_end > sw:
+                    vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < sw - 0.0625]
+                    vol_pts[prev_deck].extend([(sw, 0.85), (cur_end, 0.0)])
+        else:
+            # sculpt, harmonic_weave, stem_handoff, rotary_groove_blend, breakbeat_quick_blend
+            fin_b = float(
+                slot.get(
+                    "fade_in_beats",
+                    min(overlap_prev, 8.0) if mode in ("harmonic_weave", "stem_handoff") else (swap_beats if swap_beats > 0 else (min(overlap_prev, 16.0) if overlap_prev > 0 else 0.0)),
+                )
+            )
+            if fin_b > 0:
+                vol_pts[deck].extend([(max(0.0, start_b - 0.125), 0.0), (start_b, 0.0), (start_b + fin_b, 0.85)])
+            else:
+                vol_pts[deck].append((start_b, 0.85))
+            if fout_b > 0:
+                vol_pts[deck].extend([(end_b - fout_b, 0.85), (end_b, 0.0)])
+            else:
+                vol_pts[deck].append((end_b, 0.85))
+
+            if swap_beats > 0:
+                sw = start_b + swap_beats
+                swap_arr_beat = sw
+                hp_pts[deck].extend([(start_b, _HANDOFF_HPF), (sw - 0.0625, _HANDOFF_HPF), (sw, _DEFAULT_EQ8_HPF)])
+                hi_pts[deck].extend([(start_b, -4.5), (max(start_b, sw - 4.0), -4.5), (min(end_b, sw + 4.0), 0.0)])
+                # DJ register ownership: tuck incoming Mid (-14 dB) until Bar-1 swap if explicit mid_gain_db not set
+                if slot_mid_spec is None and mode in ("harmonic_weave", "stem_handoff", "rotary_groove_blend"):
+                    mid_pts[deck].extend([(max(0.0, start_b - 0.125), 0.0), (start_b, -14.0), (sw - 0.0625, -14.0), (sw, 0.0)])
+            else:
+                hp_pts[deck].append((start_b, _DEFAULT_EQ8_HPF))
+                hi_pts[deck].append((start_b, 0.0))
+
+            if idx > 0 and overlap_prev > 0:
+                prev_deck = placed_slots[-1]["deck"]
+                sw = start_b + swap_beats
+                hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _HANDOFF_HPF), (cur_end, 520.0)])
+                hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (min(cur_end, sw + 4.0), -4.5), (cur_end, -7.5)])
+                if cur_end > sw and slot_mid_spec is None and mode in ("harmonic_weave", "stem_handoff", "rotary_groove_blend"):
+                    mid_pts[prev_deck].extend([(max(0.0, sw - 0.0625), 0.0), (sw, -14.0), (cur_end, -14.0), (cur_end + 0.125, 0.0)])
+                if placed_slots[-1].get("fade_out_beats", 0.0) <= 0.0 and cur_end > sw:
+                    vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < sw - 0.0625]
+                    vol_pts[prev_deck].extend([(sw, 0.85), (cur_end, 0.0)])
+
+        for cut in hpf_cuts:
+            c0 = start_b + float(cut["rel_start_beat"])
+            c1 = start_b + float(cut["rel_end_beat"])
+            freq = float(cut["freq_hz"])
+            hp_pts[deck].extend(
+                [(c0 - 0.0625, _DEFAULT_EQ8_HPF), (c0, freq), (c1 - 0.0625, freq), (c1, _DEFAULT_EQ8_HPF)]
+            )
+        for cut in lpf_cuts:
+            c0 = start_b + float(cut["rel_start_beat"])
+            c1 = start_b + float(cut["rel_end_beat"])
+            freq = float(cut["freq_hz"])
+            lp_pts[deck].extend(
+                [(max(0.0, c0 - 0.0625), _DEFAULT_EQ8_LPF), (c0, freq), (c1 - 0.0625, freq), (c1, _DEFAULT_EQ8_LPF)]
+            )
+
+        _append_mid_carves(mid_pts[deck], start_b, end_b, slot_mid_spec)
+        _append_send_throws(rev_pts[deck], start_b, slot_rev_throw)
+        _append_send_throws(del_pts[deck], start_b, slot_del_throw)
+
+        slot_chroma = (
+            read_chroma_profile(str(Path(slot["aural_path"]).expanduser().resolve()))
+            if slot.get("aural_path")
+            else None
+        )
+        slot_top_key = slot_chroma.get("top_key") if isinstance(slot_chroma, dict) else None
+        slot_tonal_conf = slot_chroma.get("tonal_confidence") if isinstance(slot_chroma, dict) else None
+
+        placed_slots.append(
+            {
+                "index": idx + 1,
+                "deck": deck,
+                "label": label,
+                "transition_mode": mode,
+                "arr_start_beat": start_b,
+                "arr_end_beat": end_b,
+                "source_start_sec": src_start_sec,
+                "native_bpm": native_bpm,
+                "gain_linear": gain_linear,
+                "overlap_from_prev": overlap_prev,
+                "swap_beats": swap_beats,
+                "swap_arr_beat": swap_arr_beat,
+                "fade_in_beats": fin_b,
+                "fade_out_beats": fout_b,
+                "hpf_cuts": list(hpf_cuts) if hpf_cuts else [],
+                "lpf_cuts": list(lpf_cuts) if lpf_cuts else [],
+                "mid_gain_db": slot_mid_spec,
+                "reverb_throw": slot_rev_throw,
+                "delay_throw": slot_del_throw,
+                "metric_mod_cue": metric_mod_cue,
+                "groove_profile": groove_profile,
+                "bar1_parity": parity_info,
+                "tempo_fold_check": fold_check,
+                "source_sha256": asset["sha256"],
+                "collected_file": f"Samples/Imported/{collected_name}",
+                "warp_marker_count": len(slot_play_meta["warp_markers"]),
+                **slot_play_meta,
+                **({"median_locked_residual_ms": warp_resid_ms} if warp_resid_ms is not None else {}),
+                **({"top_key": slot_top_key, "tonal_confidence": slot_tonal_conf} if slot_top_key else {}),
+            }
+        )
+        cur_end = end_b
+
+    # IMP-17 & IMP-22: Pre-build entry/exit & mid-seam energy floor diagnostics.
+    energy_diagnostics = _check_seam_energy_floors(placed_slots, dest, strict_energy_floor=strict_energy_floor)
+
+    # IMP-29: Advisory warning when > 25% of transitions trigger subdivision_pivot.
+    n_transitions = max(0, len(placed_slots) - 1)
+    if n_transitions > 0 and (subdivision_pivot_count / float(n_transitions)) > 0.25:
+        sequencing_warnings.append(
+            {
+                "code": "IMP-29_excessive_subdivision_pivot",
+                "subdivision_pivot_count": subdivision_pivot_count,
+                "total_transitions": n_transitions,
+                "fraction": round(subdivision_pivot_count / float(n_transitions), 4),
+                "message": (
+                    f"{subdivision_pivot_count}/{n_transitions} transitions ({100.0 * subdivision_pivot_count / n_transitions:.1f}%) "
+                    "triggered subdivision_pivot (> 25% threshold); consider clustering tracks into coherent "
+                    "straight-4/4 vs broken/triplet groove chapters along a smooth brightness contour."
+                ),
+            }
+        )
+
+    # Place optional 3rd/4th-lane aux & vocals clips.
+    placed_aux = []
+    if aux_clips is not None:
+        for a_idx, a_clip in enumerate(aux_clips):
+            lane = a_clip.get("lane", "aux")
+            if lane not in ("aux", "vocals"):
+                raise PocketError(f"Unsupported aux_clips lane {lane!r}; expected 'aux' or 'vocals'")
+            if lane not in lane_map:
+                raise PocketError(f"Template ALS does not contain an AudioTrack for lane {lane!r}")
+            src_path = Path(_text(a_clip.get("source_path"), "aux_clips.source_path")).expanduser().resolve()
+            asset = identify_audio(src_path)
+            label = a_clip.get("label", src_path.stem)
+            a_start = float(a_clip["arr_start_beat"])
+            a_dur = float(a_clip["duration_beats"])
+            if a_start < 0.0 or a_dur <= 0.0:
+                raise PocketError("aux_clips require arr_start_beat >= 0 and duration_beats > 0")
+            a_end = a_start + a_dur
+            src_start_sec = float(a_clip.get("source_start_sec", 0.0))
+            native_bpm = float(a_clip.get("native_bpm", tempo_bpm))
+            allow_loop = bool(a_clip.get("allow_loop", False))
+            gain_linear = float(a_clip.get("gain_linear", 0.85))
+            a_warp_mode = a_clip.get("warp_mode")
+            a_lpf_cuts = _validate_freq_cuts(a_clip.get("lpf_cuts"), "aux_clips.lpf_cuts")
+            a_hpf_cuts = _validate_freq_cuts(a_clip.get("hpf_cuts"), "aux_clips.hpf_cuts")
+            duck_db = _validate_duck_main_mids_db(a_clip.get("duck_main_mids_db"))
+            aux_mid_spec = copy.deepcopy(a_clip.get("mid_gain_db"))
+            aux_rev_throw = copy.deepcopy(a_clip.get("reverb_throw"))
+            aux_del_throw = copy.deepcopy(a_clip.get("delay_throw"))
+
+            a_warps: list[tuple[float, float]] | None = None
+            raw_warps = a_clip.get("relative_warp_markers") or a_clip.get("warp_markers")
+            if raw_warps is not None:
+                a_warps = _validate_warp_markers(raw_warps)
+            elif multi_warp and a_clip.get("aural_path"):
+                w_info = compute_beat_locked_warps(
+                    str(Path(a_clip["aural_path"]).expanduser().resolve()),
+                    nominal_bpm=native_bpm,
+                    snap_backbeat=snap_backbeat,
+                )
+                a_warps = [(float(s), float(b)) for s, b in w_info["warp_markers"]]
+
+            slot_fmt = a_clip.get("staging_audio_format", staging_audio_format)
+            dst_sample, media_entry = _stage_media_file(src_path, samples_dir, asset, slot_fmt)
+            collected_media[dst_sample.name] = media_entry
+
+            clip_el, aux_play_meta = _build_clip(
+                template_clip,
+                clip_id=clip_id,
+                sample_path=dst_sample,
+                name=label,
+                arr_start=a_start,
+                arr_end=a_end,
+                src_start_sec=src_start_sec,
+                native_bpm=native_bpm,
+                sample_frames=asset["frames"],
+                sample_rate=asset["sample_rate"],
+                gain_linear=gain_linear,
+                allow_loop=allow_loop,
+                warp_markers=a_warps,
+                warp_mode=a_warp_mode,
+                is_aux=True,
+            )
+            lane_map[lane].find("./DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events").append(clip_el)
+            clip_id += 1
+
+            fin_b = float(a_clip.get("fade_in_beats", 0.0))
+            fout_b = float(a_clip.get("fade_out_beats", 0.0))
+            vol_level = float(a_clip.get("volume_linear", 0.85))
+            if fin_b > 0:
+                vol_pts[lane].extend([(max(0.0, a_start - 0.125), 0.0), (a_start, 0.0), (a_start + fin_b, vol_level)])
+            else:
+                vol_pts[lane].extend([(max(0.0, a_start - 0.0625), 0.0), (a_start, vol_level)])
+            if fout_b > 0:
+                vol_pts[lane].extend([(a_end - fout_b, vol_level), (a_end, 0.0)])
+            else:
+                vol_pts[lane].extend([(a_end, vol_level), (a_end + 0.0625, 0.0)])
+
+            if a_clip.get("hpf_hz") is not None:
+                f_hz = float(a_clip["hpf_hz"])
+                hp_pts[lane].extend([(max(0.0, a_start - 0.0625), _DEFAULT_EQ8_HPF), (a_start, f_hz), (a_end, f_hz)])
+            for cut in a_hpf_cuts:
+                c0 = a_start + float(cut["rel_start_beat"])
+                c1 = a_start + float(cut["rel_end_beat"])
+                freq = float(cut["freq_hz"])
+                hp_pts[lane].extend(
+                    [(max(0.0, c0 - 0.0625), _DEFAULT_EQ8_HPF), (c0, freq), (c1 - 0.0625, freq), (c1, _DEFAULT_EQ8_HPF)]
+                )
+            for cut in a_lpf_cuts:
+                c0 = a_start + float(cut["rel_start_beat"])
+                c1 = a_start + float(cut["rel_end_beat"])
+                freq = float(cut["freq_hz"])
+                lp_pts[lane].extend(
+                    [(max(0.0, c0 - 0.0625), _DEFAULT_EQ8_LPF), (c0, freq), (c1 - 0.0625, freq), (c1, _DEFAULT_EQ8_LPF)]
+                )
+            _append_mid_carves(mid_pts[lane], a_start, a_end, aux_mid_spec)
+            _append_send_throws(rev_pts[lane], a_start, aux_rev_throw)
+            _append_send_throws(del_pts[lane], a_start, aux_del_throw)
+
+            # IMP-08: Auto-generate main-deck EQ8 mid-carve envelopes when duck_main_mids_db is specified.
+            if duck_db is not None:
+                for s_obj in placed_slots:
+                    ov0 = max(a_start, float(s_obj["arr_start_beat"]))
+                    ov1 = min(a_end, float(s_obj["arr_end_beat"]))
+                    if ov1 > ov0:
+                        _append_mid_carves(mid_pts[s_obj["deck"]], ov0, ov1, duck_db)
+
+            aux_chroma = (
+                read_chroma_profile(str(Path(a_clip["aural_path"]).expanduser().resolve()))
+                if a_clip.get("aural_path")
+                else None
+            )
+            aux_top_key = aux_chroma.get("top_key") if isinstance(aux_chroma, dict) else None
+            aux_tonal_conf = aux_chroma.get("tonal_confidence") if isinstance(aux_chroma, dict) else None
+
+            placed_aux.append(
+                {
+                    "index": a_idx + 1,
+                    "lane": lane,
+                    "label": label,
+                    "arr_start_beat": a_start,
+                    "arr_end_beat": a_end,
+                    "source_start_sec": src_start_sec,
+                    "native_bpm": native_bpm,
+                    "gain_linear": gain_linear,
+                    "volume_linear": vol_level,
+                    "fade_in_beats": fin_b,
+                    "fade_out_beats": fout_b,
+                    "hpf_hz": float(a_clip["hpf_hz"]) if a_clip.get("hpf_hz") is not None else None,
+                    "lpf_cuts": list(a_lpf_cuts) if a_lpf_cuts else [],
+                    "duck_main_mids_db": duck_db,
+                    "mid_gain_db": aux_mid_spec,
+                    "reverb_throw": aux_rev_throw,
+                    "delay_throw": aux_del_throw,
+                    "source_sha256": asset["sha256"],
+                    "collected_file": f"Samples/Imported/{dst_sample.name}",
+                    "warp_marker_count": len(aux_play_meta["warp_markers"]),
+                    **aux_play_meta,
+                    **({"top_key": aux_top_key, "tonal_confidence": aux_tonal_conf} if aux_top_key else {}),
+                }
+            )
+            cur_end = max(cur_end, a_end)
+
+    for key, tr in lane_map.items():
+        if targets[key]["vol"] and len(vol_pts[key]) > 0:
+            _set_envelope_points(tr, targets[key]["vol"], vol_pts[key])
+        if targets[key]["hp_freq"] and len(hp_pts[key]) > 0:
+            _set_envelope_points(tr, targets[key]["hp_freq"], hp_pts[key])
+        if targets[key]["mid_gain"] and len(mid_pts[key]) > 1:
+            _set_envelope_points(tr, targets[key]["mid_gain"], mid_pts[key])
+        if targets[key]["hi_gain"] and len(hi_pts[key]) > 0:
+            _set_envelope_points(tr, targets[key]["hi_gain"], hi_pts[key])
+        if targets[key].get("lp_freq") and len(lp_pts[key]) > 1:
+            _set_envelope_points(tr, targets[key]["lp_freq"], lp_pts[key])
+        if targets[key]["send_reverb"] and len(rev_pts[key]) > 1:
+            _set_envelope_points(tr, targets[key]["send_reverb"], rev_pts[key])
+        if targets[key]["send_delay"] and len(del_pts[key]) > 1:
+            _set_envelope_points(tr, targets[key]["send_delay"], del_pts[key])
+
+    mt = root.find(".//MainTrack")
+    if mt is not None:
+        if mt.find(".//Tempo/Manual") is not None:
+            mt.find(".//Tempo/Manual").attrib["Value"] = f"{tempo_bpm:.6f}"
+        if validated_tempo_curve is not None:
+            tempo_target = mt.find(".//Tempo/AutomationTarget")
+            if tempo_target is not None:
+                _set_envelope_points(mt, tempo_target.attrib["Id"], validated_tempo_curve)
+
+    als_path = dest / f"{project_name}.als"
+    xml_bytes = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8")
+    with gzip.open(als_path, "wb") as gz:
+        gz.write(xml_bytes)
+
+    als_sha = sha256_file(als_path)
+    # Round-trip validation through Pocket's Thread inspector.
+    thread_map = inspect_set(str(als_path))
+
+    harmonic_transitions: list[dict] = []
+    for idx in range(len(placed_slots) - 1):
+        s_out = placed_slots[idx]
+        s_in = placed_slots[idx + 1]
+        ov_start = float(s_in["arr_start_beat"])
+        ov_end = float(s_out["arr_end_beat"])
+        mode = s_in["transition_mode"]
+        if mode in ("hardcut", "stark", "chapter_breath") or ov_end <= ov_start:
+            out_lo, out_hi = _arr_span_to_source_sec(s_out, max(s_out["arr_start_beat"], ov_start - 8.0), ov_start)
+            in_lo, in_hi = _arr_span_to_source_sec(s_in, ov_start, min(s_in["arr_end_beat"], ov_start + 8.0))
+        else:
+            out_lo, out_hi = _arr_span_to_source_sec(s_out, ov_start, ov_end)
+            in_lo, in_hi = _arr_span_to_source_sec(s_in, ov_start, ov_end)
+        win_a = compute_audio_span_chroma(str(dest / s_out["collected_file"]), out_lo, out_hi)
+        win_b = compute_audio_span_chroma(str(dest / s_in["collected_file"]), in_lo, in_hi)
+        eff_key_a = win_a["top_key"] if win_a["tonal_salient"] else (s_out.get("top_key") or win_a["top_key"])
+        eff_key_b = win_b["top_key"] if win_b["tonal_salient"] else (s_in.get("top_key") or win_b["top_key"])
+        if eff_key_a and eff_key_b:
+            rel = classify_harmonic_relation(eff_key_a, eff_key_b)
+            diss = assess_chroma_dissonance(win_a["pitch_class_profile"], win_b["pitch_class_profile"])
+            audible_clash = bool(
+                mode in ("sculpt", "harmonic_weave")
+                and ov_end > ov_start
+                and win_a["tonal_salient"]
+                and win_b["tonal_salient"]
+                and (
+                    rel["relation"] in ("semitone_clash", "key_signature_clash")
+                    or (rel.get("cof_distance", 0) >= 4 and rel.get("semitone_distance", 0) != 6)
+                    or diss["acoustic_clash"]
+                )
+            )
+            harmonic_transitions.append(
+                {
+                    "transition_id": f"T{idx + 1:02d}",
+                    "outgoing_label": s_out["label"],
+                    "incoming_label": s_in["label"],
+                    "transition_mode": mode,
+                    "whole_key_a": s_out.get("top_key"),
+                    "whole_key_b": s_in.get("top_key"),
+                    "window_key_a": win_a["top_key"],
+                    "window_confidence_a": win_a["tonal_confidence"],
+                    "window_tonal_dbfs_a": win_a["tonal_rms_dbfs"],
+                    "window_salient_a": win_a["tonal_salient"],
+                    "window_key_b": win_b["top_key"],
+                    "window_confidence_b": win_b["tonal_confidence"],
+                    "window_tonal_dbfs_b": win_b["tonal_rms_dbfs"],
+                    "window_salient_b": win_b["tonal_salient"],
+                    "acoustic_dissonance": diss,
+                    "audible_clash": audible_clash,
+                    **rel,
+                }
+            )
+
+    aux_harmonic_pairings: list[dict] = []
+    for a_obj in placed_aux:
+        a_lo_s, a_hi_s = _arr_span_to_source_sec(a_obj, a_obj["arr_start_beat"], a_obj["arr_end_beat"])
+        win_aux = compute_audio_span_chroma(str(dest / a_obj["collected_file"]), a_lo_s, a_hi_s)
+        eff_aux_key = win_aux["top_key"] if win_aux["tonal_salient"] else (a_obj.get("top_key") or win_aux["top_key"])
+        if not eff_aux_key:
+            continue
+        for s_obj in placed_slots:
+            ov_lo = max(float(a_obj["arr_start_beat"]), float(s_obj["arr_start_beat"]))
+            ov_hi = min(float(a_obj["arr_end_beat"]), float(s_obj["arr_end_beat"]))
+            if ov_hi <= ov_lo:
+                continue
+            s_lo_s, s_hi_s = _arr_span_to_source_sec(s_obj, ov_lo, ov_hi)
+            win_slot = compute_audio_span_chroma(str(dest / s_obj["collected_file"]), s_lo_s, s_hi_s)
+            eff_slot_key = (
+                win_slot["top_key"] if win_slot["tonal_salient"] else (s_obj.get("top_key") or win_slot["top_key"])
+            )
+            if not eff_slot_key:
+                continue
+            rel = classify_harmonic_relation(eff_slot_key, eff_aux_key)
+            diss = assess_chroma_dissonance(win_slot["pitch_class_profile"], win_aux["pitch_class_profile"])
+            audible_clash = bool(
+                win_slot["tonal_salient"]
+                and win_aux["tonal_salient"]
+                and (
+                    rel["relation"] in ("semitone_clash", "key_signature_clash")
+                    or (rel.get("cof_distance", 0) >= 4 and rel.get("semitone_distance", 0) != 6)
+                    or diss["acoustic_clash"]
+                )
+            )
+            aux_harmonic_pairings.append(
+                {
+                    "aux_label": a_obj["label"],
+                    "aux_lane": a_obj["lane"],
+                    "slot_index": s_obj["index"],
+                    "slot_label": s_obj["label"],
+                    "overlap_beats": [ov_lo, ov_hi],
+                    "window_slot_key": win_slot["top_key"],
+                    "window_slot_confidence": win_slot["tonal_confidence"],
+                    "window_slot_salient": win_slot["tonal_salient"],
+                    "window_aux_key": win_aux["top_key"],
+                    "window_aux_confidence": win_aux["tonal_confidence"],
+                    "window_aux_salient": win_aux["tonal_salient"],
+                    "acoustic_dissonance": diss,
+                    "audible_clash": audible_clash,
+                    **rel,
+                }
+            )
+
+    manifest = {
+        "schema": SCHEMA,
+        "project_name": project_name,
+        "branch_name": branch_name,
+        "parent_set_sha256": parent_set_sha256,
+        "template_als_sha256": sha256_file(template_path),
+        "als_path": str(als_path),
+        "als_sha256": als_sha,
+        "tempo_bpm": tempo_bpm,
+        "tempo_curve": [[b, bpm] for b, bpm in validated_tempo_curve] if validated_tempo_curve else None,
+        "metric_mod_indices": sorted(mod_set),
+        "bass_mono_hz": validated_bass_mono_hz,
+        "return_fx": return_fx,
+        "multi_warp": multi_warp,
+        "warp_step_beats": warp_step_beats,
+        "snap_backbeat": snap_backbeat,
+        "loudness_mode": loudness_mode,
+        **({"loudness_staging": loudness_staging} if loudness_staging else {}),
+        "total_beats": cur_end,
+        "sanitized_template_filerefs": sanitized_refs,
+        "staging_audio_format": staging_audio_format,
+        "allow_breakdown_collision": allow_breakdown_collision,
+        "breakdown_collisions": all_collisions,
+        "energy_diagnostics": energy_diagnostics,
+        "tempo_fold_warnings": tempo_fold_warnings,
+        "sequencing_warnings": sequencing_warnings,
+        "collected_media": collected_media,
+        "slots": placed_slots,
+        "aux_clips": placed_aux,
+        "harmonic_transitions": harmonic_transitions,
+        "aux_harmonic_pairings": aux_harmonic_pairings,
+        "thread_validation": {
+            "verified": True,
+            "track_count": len(thread_map.get("tracks", [])),
+        },
+    }
+    manifest_bytes = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
+    manifest_path = dest / "build_manifest.json"
+    manifest_path.write_bytes(manifest_bytes)
+    (dest / "build_manifest.json.sha256").write_text(
+        hashlib.sha256(manifest_bytes).hexdigest() + "\n", encoding="utf-8"
+    )
+    return manifest
