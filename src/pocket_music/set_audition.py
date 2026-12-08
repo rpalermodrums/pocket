@@ -40,6 +40,7 @@ _FOUR_BAND_MODES = (
     "rotary_groove_blend",
     "breakbeat_quick_blend",
     "melodic_cadence_handoff",
+    "isolator_dub_wash",
 )
 _DEFAULT_HPF_HZ = 32.0
 _HANDOFF_HPF_HZ = 240.0
@@ -629,6 +630,12 @@ def _apply_4band_slot_envelopes(
                 micro = min(0.04, 0.5 / max(in_ov, 1.0))
                 w_in = _cos_fade_in(p, max(0.0, p_sw - micro), min(1.0, p_sw + micro))
                 g_sub[m], g_body[m], g_harm[m], g_tops[m] = w_in, w_in, w_in, w_in
+            elif in_style == "isolator_dub_wash":
+                # Track B stays silent while Track A's isolator wash builds, then blooms cleanly on p_sw
+                # underneath Track A's fading wet dub cloud (zero dry harmonic clash).
+                bloom = min(0.12, 1.5 / max(in_ov, 1.0))
+                w_in = _cos_fade_in(p, p_sw, min(1.0, p_sw + bloom))
+                g_sub[m], g_body[m], g_harm[m], g_tops[m] = w_in, w_in, w_in, w_in
             elif in_style == "tight_hat_breakbeat":
                 # Bars 1-2 highs muffled (<=0.02); Bars 3-4 gentle preview (<=0.28); after swap opens to 1.0
                 p_b3 = min(0.45, 8.0 / max(in_ov, 1.0)) if in_ov >= 16.0 else 0.40
@@ -689,6 +696,15 @@ def _apply_4band_slot_envelopes(
                 g_body[m] *= w_out
                 g_harm[m] *= w_out
                 g_tops[m] *= w_out
+            elif out_style == "isolator_dub_wash":
+                # Rotary isolator bass strip before p_sw: Sub pulls cleanly out early, Body thins progressively,
+                # while Harm/Tops feed the wet dub-wash send up to a crisp dry cut on Beat 1 (p_sw).
+                breath = min(0.14, 1.5 / max(out_ov, 1.0))
+                w_dry = _cos_fade_out(p, max(0.0, p_sw - breath), min(1.0, p_sw + 0.01))
+                g_sub[m] *= _cos_fade_out(p, 0.0, max(0.08, 0.45 * p_sw))
+                g_body[m] *= _cos_fade_out(p, max(0.0, 0.15 * p_sw), max(0.20, 0.85 * p_sw))
+                g_harm[m] *= w_dry
+                g_tops[m] *= w_dry
             elif out_style == "tight_hat_breakbeat":
                 w_sw = _cos_fade_out(p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05))
                 g_sub[m] *= w_sw
@@ -781,6 +797,118 @@ def _render_local_dub_accent(
             * rev_lvl
         )
     return dly_out + rev_out
+
+
+def render_isolator_dub_wash_tail(
+    pcm_feed: np.ndarray,
+    local_bpm: float,
+    sr: int,
+    *,
+    rev_lvl: float = 0.34,
+    dly_lvl: float = 0.30,
+    feedback: float = 0.54,
+    tail_sec: float = 6.0,
+    cymbal_swell_lvl: float = 0.0,
+) -> np.ndarray:
+    """Rotary-isolator dub-wash genre bridge for cross-era and dub-pop transitions.
+
+    Band-isolates the outgoing feed (`[240 Hz, 4600 Hz]`), applies a rising rotary-send swell peaking
+    at the dry cut, feeds a local-BPM dotted-eighth stereo ping-pong tape delay with progressive
+    low-pass darkening plus a lush dark plate reverb tail, and optionally layers a subtle stereo
+    shimmering cymbal/air swell peaking right at the dry handoff point (`len(pcm_feed)`).
+    """
+    feed = np.asarray(pcm_feed, dtype=np.float64)
+    if feed.ndim == 1:
+        feed = np.column_stack([feed, feed])
+    n_in = len(feed)
+    if n_in < 16 or sr <= 9800:
+        return np.zeros((max(1, n_in), 2), dtype=np.float64)
+
+    # Rising send swell peaking at the exact dry cut (n_in)
+    p = np.linspace(0.0, 1.0, n_in, dtype=np.float64)
+    send_env = (0.12 + 0.88 * (p**1.35)) * np.minimum(1.0, p / 0.04)
+    # Soft 15 ms de-click at cut boundary
+    fade_out_n = min(n_in // 4, max(8, round(0.015 * sr)))
+    if fade_out_n > 1:
+        send_env[-fade_out_n:] *= np.linspace(1.0, 0.0, fade_out_n)
+    isolated = sosfilt(
+        butter(3, [240.0, min(4600.0, sr * 0.44)], btype="bandpass", fs=sr, output="sos"),
+        feed,
+        axis=0,
+    ) * send_env[:, None]
+
+    tail_frames = max(round(2.0 * sr), round(max(1.0, tail_sec) * sr))
+    ext = np.vstack([isolated, np.zeros((tail_frames, 2), dtype=np.float64)])
+
+    # 1. Local-BPM dotted-eighth stereo ping-pong tape delay with progressive tap darkening
+    dly_out = np.zeros_like(ext)
+    if dly_lvl > 0.0:
+        d_s = 0.75 * (60.0 / max(40.0, min(240.0, local_bpm)))
+        dl, dr = max(1, round(d_s * sr)), max(1, round(d_s * 1.018 * sr))
+        sos_dark = butter(2, min(2200.0, sr * 0.42), btype="lowpass", fs=sr, output="sos")
+        cl, cr = ext[:, 0].copy(), ext[:, 1].copy()
+        g = float(dly_lvl)
+        for k in range(1, 10):
+            ol, or_ = k * dl, k * dr
+            if ol >= len(ext) and or_ >= len(ext):
+                break
+            if 0 < ol < len(ext):
+                dly_out[ol:, 0] += g * cr[: len(ext) - ol]
+            if 0 < or_ < len(ext):
+                dly_out[or_:, 1] += g * cl[: len(ext) - or_]
+            g *= feedback
+            cl, cr = sosfilt(sos_dark, cr), sosfilt(sos_dark, cl)
+
+    # 2. Dark lush stereo plate reverb (~2.6s decay, gently low-passed so it never clashes with Track B)
+    rev_out = np.zeros_like(ext)
+    if rev_lvl > 0.0:
+        ir_len = min(tail_frames, round(3.2 * sr))
+        rng = np.random.default_rng(2608)
+        t = np.arange(ir_len, dtype=np.float64) / sr
+        env_l = np.exp(-t / 0.85) * (1.0 - np.exp(-t / 0.018))
+        env_r = np.exp(-t / 0.90) * (1.0 - np.exp(-t / 0.022))
+        ir = np.column_stack([rng.standard_normal(ir_len) * env_l, rng.standard_normal(ir_len) * env_r])
+        ir = sosfilt(butter(2, [260.0, min(2400.0, sr * 0.42)], btype="bandpass", fs=sr, output="sos"), ir, axis=0)
+        ir /= np.sqrt(np.sum(ir**2, axis=0) + 1e-12) * 1.45
+        rev_out = (
+            np.column_stack(
+                [
+                    fftconvolve(ext[:, 0], ir[:, 0], mode="full")[: len(ext)],
+                    fftconvolve(ext[:, 1], ir[:, 1], mode="full")[: len(ext)],
+                ]
+            )
+            * float(rev_lvl)
+        )
+
+    wet = dly_out + rev_out
+
+    # 3. Optional subtle stereo brushed-cymbal / air swell peaking right at n_in (Track B downbeat)
+    if cymbal_swell_lvl > 0.0:
+        sw_pre = min(n_in, round(min(4.0, 4.0 * (60.0 / max(60.0, local_bpm))) * sr))
+        sw_post = min(tail_frames, round(2.4 * sr))
+        sw_len = sw_pre + sw_post
+        rng_c = np.random.default_rng(7712)
+        raw_c = np.column_stack([rng_c.standard_normal(sw_len), rng_c.standard_normal(sw_len)])
+        cym = sosfilt(
+            butter(3, [3200.0, min(11500.0, sr * 0.46)], btype="bandpass", fs=sr, output="sos"),
+            raw_c,
+            axis=0,
+        )
+        # Normalize relative to the feed RMS so the shimmer sits tastefully in the mix pocket
+        feed_rms = float(np.sqrt(np.mean(isolated**2)) + 1e-6)
+        cym_rms = float(np.sqrt(np.mean(cym**2)) + 1e-9)
+        cym *= (feed_rms / cym_rms) * float(cymbal_swell_lvl)
+        t_pre = np.linspace(0.0, 1.0, sw_pre, dtype=np.float64) ** 2.6
+        t_post = np.exp(-np.arange(sw_post, dtype=np.float64) / max(1.0, 0.55 * sr))
+        cym_env = np.concatenate([t_pre, t_post])[:, None]
+        start_c = n_in - sw_pre
+        wet[start_c : start_c + sw_len] += cym * cym_env
+
+    # Gentle tail fade-out over the final 0.5 s so the buffer closes cleanly at 0.0
+    end_fade = min(len(wet) // 4, round(0.5 * sr))
+    if end_fade > 1:
+        wet[-end_fade:] *= np.linspace(1.0, 0.0, end_fade)[:, None]
+    return wet
 
 
 def _synth_metric_mod_shaker_cue(
@@ -1048,6 +1176,30 @@ def _render_rough_preview_prints(
             win_view = seg_map[deck][pad_frames : pad_frames + win_frames]
             win_view[mask] += pcm_sub
 
+            # Automatic rotary-isolator dub-wash wet cloud for isolator_dub_wash outgoing transitions
+            if next_slot is not None and next_mode == "isolator_dub_wash" and out_ov >= 4.0:
+                sw_out_b = float(next_slot.get("swap_arr_beat", float(next_slot["arr_start_beat"]) + out_sw_rel))
+                wash_b0 = max(s_start, sw_out_b - min(16.0, max(4.0, out_ov)))
+                w_mask = (b_sub >= wash_b0) & (b_sub <= sw_out_b)
+                if int(np.sum(w_mask)) > 64:
+                    wi0_local = int(np.argmax(w_mask))
+                    wi1_local = int(len(w_mask) - np.argmax(w_mask[::-1]))
+                    seg_wash = pcm_sub[wi0_local:wi1_local]
+                    t_span_w = max(0.1, len(seg_wash) / float(sample_rate))
+                    local_bpm_w = ((b_sub[wi1_local - 1] - b_sub[wi0_local]) / t_span_w) * 60.0
+                    cym_lvl = float(next_slot.get("dub_wash_cymbal_swell", 0.0))
+                    wash_wet = render_isolator_dub_wash_tail(
+                        seg_wash,
+                        local_bpm_w,
+                        sample_rate,
+                        cymbal_swell_lvl=cym_lvl,
+                    )
+                    global_indices = np.flatnonzero(mask)
+                    dst0 = pad_frames + int(global_indices[wi0_local])
+                    take = min(len(wash_wet), len(seg_map[deck]) - dst0)
+                    if take > 0:
+                        seg_map[deck][dst0 : dst0 + take] += wash_wet[:take]
+
             # IMP-33: Render metric_mod_cue shaker/hat lead-in in rough preview as well as full-set render.
             mm_cue = s_obj.get("metric_mod_cue")
             if s_idx > 0 and isinstance(mm_cue, dict) and mm_cue.get("enabled", True):
@@ -1287,6 +1439,41 @@ def _render_full_set_print(
             shaped = _apply_piecewise_hpf(pcm, hpf_vec, sample_rate) * vol[:, None]
 
         master[i0:i1] += shaped
+
+        # Automatic rotary-isolator dub-wash wet cloud for isolator_dub_wash outgoing transitions
+        if next_slot is not None and next_mode == "isolator_dub_wash" and out_ov >= 4.0:
+            sw_out_b = float(next_slot.get("swap_arr_beat", float(next_slot["arr_start_beat"]) + out_sw_rel))
+            wash_b0 = max(s_start, sw_out_b - min(16.0, max(4.0, out_ov)))
+            wi0 = int(np.searchsorted(b_vec, wash_b0, side="left"))
+            wi1 = int(np.searchsorted(b_vec, sw_out_b, side="left"))
+            if wi1 > wi0 + 64:
+                seg_wash = pcm[max(0, wi0 - i0) : max(0, wi1 - i0)] * (
+                    0.72 if staging_mode == "open_master" else 0.85
+                )
+                if len(seg_wash) > 64:
+                    t_span_w = max(0.1, len(seg_wash) / float(sample_rate))
+                    local_bpm_w = ((sw_out_b - wash_b0) / t_span_w) * 60.0
+                    cym_lvl = float(next_slot.get("dub_wash_cymbal_swell", 0.0))
+                    wash_wet = render_isolator_dub_wash_tail(
+                        seg_wash,
+                        local_bpm_w,
+                        sample_rate,
+                        cymbal_swell_lvl=cym_lvl,
+                    )
+                    take = min(len(wash_wet), total_frames - wi0)
+                    if take > 0:
+                        master[wi0 : wi0 + take] += wash_wet[:take]
+                        dub_fx_events.append(
+                            {
+                                "slot_index": idx + 1,
+                                "kind": "isolator_dub_wash",
+                                "arr_start_beat": round(wash_b0, 4),
+                                "arr_end_beat": round(sw_out_b, 4),
+                                "local_bpm": round(local_bpm_w, 3),
+                                "delay_ms": round(0.75 * 60000.0 / max(local_bpm_w, 1.0), 3),
+                                "cymbal_swell_lvl": cym_lvl,
+                            }
+                        )
 
         # IMP-33: Optional metric modulation 16th-note dotted-rhythm shaker/hat lead-in cue
         mm_cue = s_obj.get("metric_mod_cue")
