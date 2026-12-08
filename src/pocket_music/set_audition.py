@@ -42,8 +42,40 @@ _FOUR_BAND_MODES = (
     "melodic_cadence_handoff",
     "isolator_dub_wash",
 )
+_SHORT_OVERLAP_FOUR_BAND_MODES = (
+    "melodic_cadence_handoff",
+    "isolator_dub_wash",
+)
 _DEFAULT_HPF_HZ = 32.0
 _HANDOFF_HPF_HZ = 240.0
+
+
+def _uses_4band_overlap(style: str | None, overlap_beats: float) -> bool:
+    if not style or style not in _FOUR_BAND_MODES:
+        return False
+    return overlap_beats >= 4.0 or (style in _SHORT_OVERLAP_FOUR_BAND_MODES and overlap_beats > 0.0)
+
+
+def _group_send_throws(
+    rev_spec,
+    del_spec,
+    *,
+    default_rev_level: float = 0.24,
+    default_dly_level: float = 0.22,
+) -> list[tuple[float, float, float, float]]:
+    """Group reverb and delay send throws by their exact beat intervals without discarding mismatched timelines."""
+    rev_items = ([rev_spec] if isinstance(rev_spec, dict) else list(rev_spec)) if rev_spec else []
+    del_items = ([del_spec] if isinstance(del_spec, dict) else list(del_spec)) if del_spec else []
+    grouped: dict[tuple[float, float], list[float]] = {}
+    for r_it in rev_items:
+        key = (round(float(r_it["rel_start_beat"]), 6), round(float(r_it["rel_end_beat"]), 6))
+        entry = grouped.setdefault(key, [0.0, 0.0])
+        entry[0] = max(entry[0], float(r_it.get("level", default_rev_level)))
+    for d_it in del_items:
+        key = (round(float(d_it["rel_start_beat"]), 6), round(float(d_it["rel_end_beat"]), 6))
+        entry = grouped.setdefault(key, [0.0, 0.0])
+        entry[1] = max(entry[1], float(d_it.get("level", default_dly_level)))
+    return [(k[0], k[1], v[0], v[1]) for k, v in grouped.items()]
 
 
 def _text(value, name: str) -> str:
@@ -494,7 +526,19 @@ def _decode_unwarped_aux_span(
     allow_loop = bool(a_obj.get("allow_loop") or a_obj.get("loop_on"))
     dur_src_s = total_frames_in / float(sr_in)
     if allow_loop and dur_src_s > 0.05:
-        t_src = np.mod(t_src, dur_src_s)
+        raw_lo = a_obj.get("loop_start_sec")
+        raw_hi = a_obj.get("loop_end_sec")
+        if raw_lo is None and a_obj.get("loop_coordinate_unit") == "seconds":
+            raw_lo = a_obj.get("loop_start_beat")
+        if raw_hi is None and a_obj.get("loop_coordinate_unit") == "seconds":
+            raw_hi = a_obj.get("loop_end_beat")
+        loop_lo_s = max(0.0, min(dur_src_s, float(raw_lo if raw_lo is not None else a_obj.get("source_start_sec", 0.0))))
+        loop_hi_s = max(loop_lo_s, min(dur_src_s, float(raw_hi if raw_hi is not None else dur_src_s)))
+        loop_len_s = loop_hi_s - loop_lo_s
+        if loop_len_s > 0.05:
+            t_src = loop_lo_s + np.mod(t_src - loop_lo_s, loop_len_s)
+        else:
+            t_src = np.mod(t_src, dur_src_s)
         valid_mask = np.ones(n_out, dtype=bool)
     else:
         valid_mask = (t_src >= 0.0) & (t_src < dur_src_s)
@@ -633,17 +677,11 @@ def render_aux_clip_span(
     rev_spec = a_obj.get("reverb_throw")
     del_spec = a_obj.get("delay_throw")
     if rev_spec or del_spec:
-        rev_items = ([rev_spec] if isinstance(rev_spec, dict) else list(rev_spec)) if rev_spec else []
-        del_items = ([del_spec] if isinstance(del_spec, dict) else list(del_spec)) if del_spec else []
-        max_throws = max(len(rev_items), len(del_items))
-        for tk in range(max_throws):
-            r_it = rev_items[tk] if tk < len(rev_items) else None
-            d_it = del_items[tk] if tk < len(del_items) else None
-            ref_it = d_it or r_it
-            if ref_it is None:
-                continue
-            ab0 = a_start + float(ref_it["rel_start_beat"])
-            ab1 = a_start + float(ref_it["rel_end_beat"])
+        for rel_b0, rel_b1, rev_lvl, dly_lvl in _group_send_throws(
+            rev_spec, del_spec, default_rev_level=0.24, default_dly_level=0.22
+        ):
+            ab0 = a_start + rel_b0
+            ab1 = a_start + rel_b1
             li0 = int(np.searchsorted(b_sub, ab0, side="left"))
             li1 = int(np.searchsorted(b_sub, ab1, side="left"))
             if li1 > li0 + 64:
@@ -651,8 +689,6 @@ def render_aux_clip_span(
                 local_bpm = ((float(b_sub[li1 - 1]) - float(b_sub[li0])) / t_span) * 60.0
                 if local_bpm < 30.0 or local_bpm > 260.0:
                     local_bpm = native_bpm
-                rev_lvl = float(r_it.get("level", 0.24)) if r_it else 0.0
-                dly_lvl = float(d_it.get("level", 0.22)) if d_it else 0.0
                 seg_in = dry_pcm[li0:li1].copy()
                 if len(seg_in) > 16:
                     w_env = np.linspace(0.0, 1.0, len(seg_in))[:, None]
@@ -806,7 +842,7 @@ def _apply_4band_slot_envelopes(
     in_tuck = 0.56 if in_has_explicit_mid else 0.20
     out_tuck = 0.56 if out_has_explicit_mid else 0.20
 
-    if in_style and in_ov >= 4.0:
+    if _uses_4band_overlap(in_style, in_ov):
         m = b_sub < (s_start + in_ov)
         if np.any(m):
             p = np.clip((b_sub[m] - s_start) / max(in_ov, 1e-6), 0.0, 1.0)
@@ -865,7 +901,7 @@ def _apply_4band_slot_envelopes(
             w = _cos_fade_in(b_sub[m] - s_start, 0.0, 0.5)
             g_sub[m], g_body[m], g_harm[m], g_tops[m] = w, w, w, w
 
-    if out_style and out_ov >= 4.0:
+    if _uses_4band_overlap(out_style, out_ov):
         b_out0 = s_end - out_ov
         m = b_sub >= b_out0
         if np.any(m):
@@ -938,8 +974,8 @@ def _apply_4band_slot_envelopes(
             g_harm[m] *= w
             g_tops[m] *= w
 
-    in_end_b = s_start + (in_ov if (in_style and in_ov >= 4.0) else 1.0)
-    out_start_b = s_end - max(out_ov if (out_style and out_ov >= 4.0) else 0.0, fout_beats) - 1.0
+    in_end_b = s_start + (in_ov if _uses_4band_overlap(in_style, in_ov) else 1.0)
+    out_start_b = s_end - max(out_ov if _uses_4band_overlap(out_style, out_ov) else 0.0, fout_beats) - 1.0
 
     if in_end_b >= out_start_b:
         sub, body, harm, tops = _split_4bands(pcm, sr)
@@ -1317,12 +1353,14 @@ def _render_rough_preview_prints(
             fout_b = float(s_obj.get("fade_out_beats", 0.0))
 
             aux_duck_specs = _aux_ducking_specs_for_slot(s_obj, aux_clips)
-            if (mode in _FOUR_BAND_MODES and in_ov >= 4.0) or (next_mode in _FOUR_BAND_MODES and out_ov >= 4.0):
+            pcm_pre_env = pcm_sub
+            if _uses_4band_overlap(mode if s_idx > 0 else None, in_ov) or _uses_4band_overlap(next_mode, out_ov):
                 in_style = mode if (s_idx > 0 and mode in _FOUR_BAND_MODES) else None
                 out_style = next_mode if (next_slot is not None and next_mode in _FOUR_BAND_MODES) else None
                 pcm_sub = _apply_mid_carve(pcm_sub, b_sub, s_start, s_end, s_obj.get("mid_gain_db"), sample_rate)
                 if aux_duck_specs:
                     pcm_sub = _apply_mid_carve(pcm_sub, b_sub, s_start, s_end, aux_duck_specs, sample_rate)
+                pcm_pre_env = pcm_sub
                 pcm_sub = _apply_4band_slot_envelopes(
                     pcm_sub,
                     b_sub,
@@ -1394,14 +1432,14 @@ def _render_rough_preview_prints(
             win_view[mask] += pcm_sub
 
             # Automatic rotary-isolator dub-wash wet cloud for isolator_dub_wash outgoing transitions
-            if next_slot is not None and next_mode == "isolator_dub_wash" and out_ov >= 4.0:
+            if next_slot is not None and next_mode == "isolator_dub_wash" and out_ov > 0.0:
                 sw_out_b = float(next_slot.get("swap_arr_beat", float(next_slot["arr_start_beat"]) + out_sw_rel))
                 wash_b0 = max(s_start, sw_out_b - min(16.0, max(4.0, out_ov)))
                 w_mask = (b_sub >= wash_b0) & (b_sub <= sw_out_b)
                 if int(np.sum(w_mask)) > 64:
                     wi0_local = int(np.argmax(w_mask))
                     wi1_local = int(len(w_mask) - np.argmax(w_mask[::-1]))
-                    seg_wash = pcm_sub[wi0_local:wi1_local]
+                    seg_wash = pcm_pre_env[wi0_local:wi1_local] * 0.85
                     t_span_w = max(0.1, len(seg_wash) / float(sample_rate))
                     local_bpm_w = ((b_sub[wi1_local - 1] - b_sub[wi0_local]) / t_span_w) * 60.0
                     cym_lvl = float(next_slot.get("dub_wash_cymbal_swell", 0.0))
@@ -1611,7 +1649,7 @@ def _render_full_set_print(
         aux_duck_specs = _aux_ducking_specs_for_slot(s_obj, aux_clips)
         if aux_duck_specs:
             pcm = _apply_mid_carve(pcm, b_sub, s_start, s_end, aux_duck_specs, sample_rate)
-        if (mode in _FOUR_BAND_MODES and in_ov >= 4.0) or (next_mode in _FOUR_BAND_MODES and out_ov >= 4.0):
+        if _uses_4band_overlap(mode if idx > 0 else None, in_ov) or _uses_4band_overlap(next_mode, out_ov):
             in_style = mode if (idx > 0 and mode in _FOUR_BAND_MODES) else None
             out_style = next_mode if (next_slot is not None and next_mode in _FOUR_BAND_MODES) else None
             shaped = _apply_4band_slot_envelopes(
@@ -1657,7 +1695,7 @@ def _render_full_set_print(
         master[i0:i1] += shaped
 
         # Automatic rotary-isolator dub-wash wet cloud for isolator_dub_wash outgoing transitions
-        if next_slot is not None and next_mode == "isolator_dub_wash" and out_ov >= 4.0:
+        if next_slot is not None and next_mode == "isolator_dub_wash" and out_ov > 0.0:
             sw_out_b = float(next_slot.get("swap_arr_beat", float(next_slot["arr_start_beat"]) + out_sw_rel))
             wash_b0 = max(s_start, sw_out_b - min(16.0, max(4.0, out_ov)))
             wi0 = int(np.searchsorted(b_vec, wash_b0, side="left"))
@@ -1709,26 +1747,20 @@ def _render_full_set_print(
                 )
                 master[ci0:ci1] += cue_buf
 
-        # IMP-24: Render local-BPM-synced send FX (reverb_throw / delay_throw)
+        # IMP-24: Render local-BPM-synced send FX (reverb_throw / delay_throw) on independent timelines
         rev_spec = s_obj.get("reverb_throw")
         del_spec = s_obj.get("delay_throw")
         if rev_spec or del_spec:
-            rev_items = ([rev_spec] if isinstance(rev_spec, dict) else list(rev_spec)) if rev_spec else []
-            del_items = ([del_spec] if isinstance(del_spec, dict) else list(del_spec)) if del_spec else []
-            max_throws = max(len(rev_items), len(del_items))
-            for tk in range(max_throws):
-                r_it = rev_items[tk] if tk < len(rev_items) else None
-                d_it = del_items[tk] if tk < len(del_items) else None
-                ref_it = d_it or r_it
-                ab0 = s_start + float(ref_it["rel_start_beat"])
-                ab1 = s_start + float(ref_it["rel_end_beat"])
+            for rel_b0, rel_b1, rev_lvl, dly_lvl in _group_send_throws(
+                rev_spec, del_spec, default_rev_level=0.18, default_dly_level=0.16
+            ):
+                ab0 = s_start + rel_b0
+                ab1 = s_start + rel_b1
                 ai0 = int(np.searchsorted(b_vec, ab0, side="left"))
                 ai1 = int(np.searchsorted(b_vec, ab1, side="left"))
                 if ai1 > ai0 + 64:
                     t_span = max(0.1, (ai1 - ai0) / float(sample_rate))
                     local_bpm = ((ab1 - ab0) / t_span) * 60.0
-                    rev_lvl = float(r_it.get("level", 0.18)) if r_it else 0.0
-                    dly_lvl = float(d_it.get("level", 0.16)) if d_it else 0.0
                     seg_in = shaped[max(0, ai0 - i0) : max(0, ai1 - i0)].copy()
                     if len(seg_in) > 16:
                         w_env = np.linspace(0.0, 1.0, len(seg_in))[:, None]
