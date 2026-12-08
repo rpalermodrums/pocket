@@ -302,6 +302,8 @@ def _build_clip(
     bar_offset_beats: int = 0,
     warp_mode: str | None = None,
     is_aux: bool = False,
+    is_warped: bool = True,
+    real_duration_sec: float | None = None,
 ):
     clip = copy.deepcopy(template_clip)
     clip.attrib["Id"] = str(clip_id)
@@ -321,7 +323,13 @@ def _build_clip(
         else:
             wm_el.attrib["Value"] = str(_WARP_MODE_MAP[warp_mode])
 
-    if warp_markers is not None:
+    if not is_warped:
+        src_start_beat = src_start_sec / sec_per_beat
+        eff_dur_sec = float(real_duration_sec) if real_duration_sec is not None else (dur_beats * sec_per_beat)
+        src_end_beat = src_start_beat + dur_beats
+        needs_loop = (src_start_sec + eff_dur_sec) > max_sec + 0.05
+        raw_avail = max(4.0, max(0.0, max_sec - src_start_sec) / sec_per_beat)
+    elif warp_markers is not None:
         raw_start_beat = _sec_to_beat_on_markers(src_start_sec, warp_markers)
         # IMP-14: Sub-beat phase markers near 0.0s (first_marker_beat in [0, 1)) must NOT skip
         # forward a full 4-beat bar via ceil(first_marker_beat).
@@ -392,7 +400,7 @@ def _build_clip(
 
     clip.find("./Name").attrib["Value"] = name
     if clip.find("./IsWarped") is not None:
-        clip.find("./IsWarped").attrib["Value"] = "true"
+        clip.find("./IsWarped").attrib["Value"] = "true" if is_warped else "false"
     if clip.find("./SampleVolume") is not None:
         clip.find("./SampleVolume").attrib["Value"] = f"{gain_linear:.6f}"
 
@@ -2417,6 +2425,7 @@ def set_build_als(
             src_start_sec = float(a_clip.get("source_start_sec", 0.0))
             native_bpm = float(a_clip.get("native_bpm", tempo_bpm))
             allow_loop = bool(a_clip.get("allow_loop", False))
+            unwarped = bool(a_clip.get("unwarped", False))
             gain_linear = float(a_clip.get("gain_linear", 0.85))
             a_warp_mode = a_clip.get("warp_mode")
             a_lpf_cuts = _validate_freq_cuts(a_clip.get("lpf_cuts"), "aux_clips.lpf_cuts")
@@ -2428,15 +2437,24 @@ def set_build_als(
 
             a_warps: list[tuple[float, float]] | None = None
             raw_warps = a_clip.get("relative_warp_markers") or a_clip.get("warp_markers")
-            if raw_warps is not None:
-                a_warps = _validate_warp_markers(raw_warps)
-            elif multi_warp and a_clip.get("aural_path"):
-                w_info = compute_beat_locked_warps(
-                    str(Path(a_clip["aural_path"]).expanduser().resolve()),
-                    nominal_bpm=native_bpm,
-                    snap_backbeat=snap_backbeat,
+            if not unwarped:
+                if raw_warps is not None:
+                    a_warps = _validate_warp_markers(raw_warps)
+                elif multi_warp and a_clip.get("aural_path"):
+                    w_info = compute_beat_locked_warps(
+                        str(Path(a_clip["aural_path"]).expanduser().resolve()),
+                        nominal_bpm=native_bpm,
+                        snap_backbeat=snap_backbeat,
+                    )
+                    a_warps = [(float(s), float(b)) for s, b in w_info["warp_markers"]]
+
+            real_dur_s: float | None = None
+            if unwarped:
+                real_dur_s = max(
+                    0.0,
+                    _beat_to_sec_local(a_end, float(tempo_bpm), validated_tempo_curve)
+                    - _beat_to_sec_local(a_start, float(tempo_bpm), validated_tempo_curve),
                 )
-                a_warps = [(float(s), float(b)) for s, b in w_info["warp_markers"]]
 
             slot_fmt = a_clip.get("staging_audio_format", staging_audio_format)
             dst_sample, media_entry = _stage_media_file(src_path, samples_dir, asset, slot_fmt)
@@ -2458,6 +2476,8 @@ def set_build_als(
                 warp_markers=a_warps,
                 warp_mode=a_warp_mode,
                 is_aux=True,
+                is_warped=not unwarped,
+                real_duration_sec=real_dur_s,
             )
             lane_map[lane].find("./DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events").append(clip_el)
             clip_id += 1
@@ -2477,6 +2497,9 @@ def set_build_als(
             if a_clip.get("hpf_hz") is not None:
                 f_hz = float(a_clip["hpf_hz"])
                 hp_pts[lane].extend([(max(0.0, a_start - 0.0625), _DEFAULT_EQ8_HPF), (a_start, f_hz), (a_end, f_hz)])
+            if a_clip.get("lpf_hz") is not None:
+                f_hz = float(a_clip["lpf_hz"])
+                lp_pts[lane].extend([(max(0.0, a_start - 0.0625), _DEFAULT_EQ8_LPF), (a_start, f_hz), (a_end, f_hz)])
             for cut in a_hpf_cuts:
                 c0 = a_start + float(cut["rel_start_beat"])
                 c1 = a_start + float(cut["rel_end_beat"])
@@ -2520,11 +2543,15 @@ def set_build_als(
                     "arr_end_beat": a_end,
                     "source_start_sec": src_start_sec,
                     "native_bpm": native_bpm,
+                    "unwarped": unwarped,
+                    "allow_loop": allow_loop,
                     "gain_linear": gain_linear,
                     "volume_linear": vol_level,
                     "fade_in_beats": fin_b,
                     "fade_out_beats": fout_b,
                     "hpf_hz": float(a_clip["hpf_hz"]) if a_clip.get("hpf_hz") is not None else None,
+                    "lpf_hz": float(a_clip["lpf_hz"]) if a_clip.get("lpf_hz") is not None else None,
+                    "hpf_cuts": list(a_hpf_cuts) if a_hpf_cuts else [],
                     "lpf_cuts": list(a_lpf_cuts) if a_lpf_cuts else [],
                     "duck_main_mids_db": duck_db,
                     "mid_gain_db": aux_mid_spec,
@@ -2712,7 +2739,16 @@ def set_build_als(
 
     aux_harmonic_pairings: list[dict] = []
     for a_obj in placed_aux:
-        a_lo_s, a_hi_s = _arr_span_to_source_sec(a_obj, a_obj["arr_start_beat"], a_obj["arr_end_beat"])
+        if a_obj.get("unwarped"):
+            a_lo_s = float(a_obj.get("source_start_sec", 0.0))
+            real_span_s = max(
+                0.5,
+                _beat_to_sec_local(float(a_obj["arr_end_beat"]), float(tempo_bpm), validated_tempo_curve)
+                - _beat_to_sec_local(float(a_obj["arr_start_beat"]), float(tempo_bpm), validated_tempo_curve),
+            )
+            a_hi_s = a_lo_s + real_span_s
+        else:
+            a_lo_s, a_hi_s = _arr_span_to_source_sec(a_obj, a_obj["arr_start_beat"], a_obj["arr_end_beat"])
         win_aux = compute_audio_span_chroma(str(dest / a_obj["collected_file"]), a_lo_s, a_hi_s)
         eff_aux_key = win_aux["top_key"] if win_aux["tonal_salient"] else (a_obj.get("top_key") or win_aux["top_key"])
         if not eff_aux_key:
