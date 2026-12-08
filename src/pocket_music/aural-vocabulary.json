@@ -1,0 +1,98 @@
+{
+  "schema": "pocket.aural-vocabulary/v1",
+  "clock": "Integer source sample frames; half-open [start_frame,end_frame). One frame contains one sample per channel. Divide by source.sample_rate to convert to seconds. Points occupy one frame.",
+  "identity": "source.sha256 identifies encoded file bytes. recording_id identifies the edition. Record and document IDs are meaningful only inside that edition.",
+  "evidence": {
+    "measurement": "Observed or algorithmically detected signal feature at the producing method's resolution.",
+    "hypothesis": "Interpretation that can have competing alternatives over the same span.",
+    "authored": "Supplied creative decision, counted interpretation, score or correction.",
+    "listener": "Attributed listening observation scoped to this passage."
+  },
+  "coverage": "Coverage declares analysis or annotation over an interval for one layer and producer. Zero rows do not prove absence. A query reports the union of covered frames inside its requested interval.",
+  "methods": {
+    "pocket.signal.rectangular/v1": {
+      "layer": "signal.window",
+      "resolution": "Native sample rate. Rectangular nonoverlapping windows of max(1,floor((sample_rate+5)/10)) frames from zero, with a possibly shorter final window.",
+      "power": "Floating PCM full scale=1. One-sided FFT bin power averaged across channels. Exact band edges are inclusive at the bottom, exclusive at the top. 10*log10(power) for positive powers. An unanalyzable or incomplete frequency band is null.",
+      "fields": {
+        "mean_square": "Full-scale squared, mean squared sample value over channels and frames.",
+        "peak_abs": "Full-scale amplitude, maximum absolute decoded sample.",
+        "channel_rms": "Full-scale amplitude per source channel, in source order.",
+        "low_power": "Full-scale squared, sum over bin centers in [35,180) Hz.",
+        "mid_power": "Full-scale squared, sum over bin centers in [180,2000) Hz.",
+        "high_power": "Full-scale squared, sum over bin centers in [2000,6000) Hz.",
+        "centroid_hz": "Power-weighted spectral centroid in Hz. Silence and very short tails have no value.",
+        "flatness": "Geometric mean / arithmetic mean of one-sided bin power, 0 to 1. Silence and very short tails have no value.",
+        "stereo_correlation": "Zero-lag Pearson correlation of the two channels, -1 to +1. Null for undefined values or channel counts other than two."
+      }
+    },
+    "pocket.signal.live-runs/v1": {
+      "layer": "signal.window",
+      "fields_from": "pocket.signal.rectangular/v1",
+      "resolution": "Rectangular windows with the duration, fields, units and nulls of pocket.signal.rectangular/v1. Anchor the grid at the start of each contiguous observed run. A known source-frame gap or end of stream closes the run and may shorten its final window. Coverage contains one interval per observed run and excludes gaps."
+    },
+    "pocket.signal.rectangular/v2": {
+      "layer": "signal.window",
+      "fields_from": "pocket.signal.rectangular/v1",
+      "resolution": "Extends pocket.signal.rectangular/v1 with five universal, genre-neutral spectral band powers: sub_power [35,180) Hz, low_mid_power [180,500) Hz, presence_power [1000,4000) Hz, brilliance_power [4800,10000) Hz, and air_power [10000,18000) Hz (null when upper edge exceeds Nyquist or window < 20 ms)."
+    },
+    "pocket.signal.low-end-dropouts/v1": {
+      "layer": "x.pocket.low_end_dropouts",
+      "resolution": "Contiguous spans >= 4.0 s where [35,180) Hz drops >= 12.0 dB below the recording's active low-end median (windows >= -55 dBFS)."
+    },
+    "pocket.signal.loudness/v1": {
+      "layer": "signal.loudness",
+      "resolution": "Whole-recording and 16-second windowed ITU-R BS.1770-4 K-weighted integrated loudness (LUFS), gated active-body RMS (500 ms blocks >= -45 dBFS), sample peak, 99.95th-percentile peak (p9995_dbfs), 4x oversampled true peak (true_peak_dbtp), and crest factor."
+    },
+    "pocket.live/v1": {
+      "layers": {
+        "x.pocket.live_capture": "One measurement spanning the final complete source clock. stream_id is the provisional live UUID in lowercase hex, source_sha256 is the encoded recording identity, sample_format is f32le, captured_frames and missing_frames partition the clock, and signal_producer identifies the window profile.",
+        "x.pocket.live_gap": "One authored record for each known forward jump in the source frame counter. The reason is supplied by the producer and coverage matches the entire missing interval. The journal contains no PCM for these frames."
+      }
+    },
+    "pocket.peek": "Each projected value cites its original document_id and pointer. Inspect the original document for parameters, uncertainty and relative normalization, including tempo candidates and unresolved bar phase. The source coordinate locates the estimate; detector timing has finite precision.",
+    "pocket.rhythm.drum-bands/v1": {
+      "layer": "rhythm.attack",
+      "resolution": "Native sample rate. Causal second-order Butterworth bandpass filters for kick_attack [45,125) Hz and snare_clap [800,4500) Hz with rising-edge transient refinement.",
+      "fields": {
+        "band": "Named drum band: kick_attack or snare_clap.",
+        "strength_relative": "Whole-recording band peak ratio in (0,1].",
+        "peak_dbfs": "Band-limited local amplitude peak in dBFS.",
+        "edge_method": "Identifier of the envelope and rising-edge refinement method.",
+        "normalization_scope": "Scope of strength_relative normalization (whole_recording)."
+      }
+    },
+    "pocket.rhythm.grid-reconcile/v1": {
+      "layer": "rhythm.grid",
+      "resolution": "Whole-recording cross-crop pulse candidates fit to kick_attack measurements with snare_clap bar-slot shares and density-adjusted ranking. Preserves competing 1x, 1/2x, 2x and 4:3 counting families explicitly; bar_phase_status remains unresolved."
+    },
+    "pocket.rhythm.phrase-grid/v1": {
+      "layer": "rhythm.phrase",
+      "resolution": "Ranked 4-beat bar_phase_hypotheses (kick anchor, snare backbeat, and 4-11 kHz high-band Beat-1 accent), candidate 4-bar/8-bar phrase boundaries from combined low-end (35-160 Hz) and mid/high (400-8000 Hz) spectral-flux step changes, and ranked phrase_downbeat_hypotheses (0 vs 4 mod-8 bar offset). Sets bar_phase_status to hypothesis and automatic_edit_authorized to false."
+    },
+    "pocket.harmony.chroma-profile/v1": {
+      "layer": "harmony.chroma",
+      "resolution": "Whole-recording 12-bin L2-normalized pitch-class chroma profile (C..B, 80-2200 Hz) and top-3 Krumhansl-Schmuckler tonal-center hypotheses with correlation scores. Sets key_status to hypothesis and automatic_edit_authorized to false."
+    },
+    "pocket.harmony.jazz-chords/v1": {
+      "layer": "harmony.chord",
+      "resolution": "Anti-aliased resample_poly decimation plus Brown-Puckette sparse multi-rate CQT/VQT (B=24 bins/octave) with global tuning estimation, split-register bass_chroma [36.7,130.8) Hz (raw measurement on harmony.chroma; h=1..4 harmonic-salience weighting for bass pitch-class disambiguation on harmony.chord) and upper_chroma [164.8,2637) Hz (light 3-5 frame HPSS), scored against 12 extended jazz chord qualities (144 templates) with unit-L2 cardinality fairness, slash-bass detection, low_register_uncertainty flags, and explicit abstention. Sets automatic_edit_authorized to false."
+    },
+    "pocket.aural-score/v1": {
+      "layer": "pitch.note",
+      "resolution": "Embedded authored performance and written score supporting monophonic or polyphonic onset-group voices, optional key_signatures, structured harmony chord-symbol track (projected to harmony.chord), and rehearsal/form marks (projected to structure.phrase)."
+    },
+    "pocket.handoff-band-envelope/v2": {
+      "layer": "x.pocket.handoff_measurements",
+      "resolution": "Extends v1 handoff with four_band ownership (sub_kick [32,170), low_mid [180,500), vocal_lead [1000,4000), hi_hat_air [4800,12000) Hz), sustained-overlap cross-deck kick-flam lag measurement, 0.5s collision/masking cells, and single-hash multi-cue batching."
+    },
+    "pocket.basic_pitch": "Projected pitch.note rows are hypotheses from an optional retained note analysis. Timing envelopes can include rational estimates. The model's equal-tempered cents value describes a bin. Corrections carry separate attribution and supersession links."
+  },
+  "interpretation_limits": [
+    "A pulse fit may correspond to a subdivision or half-time count.",
+    "Chroma aggregates octaves and overtones. A named key, chord or played note needs an explicit claim.",
+    "Texture recurrence does not establish a formal section or phrase start.",
+    "Band energy in a stereo mix cannot identify the originating deck or instrument.",
+    "Human preference is available only through explicit listener observations."
+  ]
+}
