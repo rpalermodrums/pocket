@@ -96,10 +96,13 @@ pocket weave plan --spec workshop-spec.json --output new-plan-directory
 ```
 
 Use actual returned handles; the illustrative path and SHA are not valid inputs.
-`warm_up`, `peak_time` and `after_hours` are the initial exploratory settings.
-Anchors retain relative order, not fixed opening/closing positions. Estimated
-performance duration remains separate from full-record duration. See
-[Weave](weave.md) for its exact feedback and duration semantics.
+`warm_up`, `peak_time` and `after_hours` are the initial exploratory settings (with `open` also supported).
+Anchors retain relative order, while optional `opener_track_id`,
+`closer_track_id`, `chapter_waypoints` and `tempo_arc` give more explicit
+shape. Estimated performance duration remains separate from full-record
+duration, and `create_aural_record_bag` can populate missing acoustic fields
+from verified `.aural` stores. See [Record bags](record-bag.md), [Weave](weave.md)
+and [Whisker](whisker.md) for exact semantics.
 
 ## MCP and public Python
 

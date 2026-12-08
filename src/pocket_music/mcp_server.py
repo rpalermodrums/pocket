@@ -109,6 +109,27 @@ _SELECTION_NAMES = {
     "update_session": "whisker_update",
 }
 
+# JSON/MCP transport overrides for providers whose Python signatures also accept
+# in-memory numpy arrays, Path objects, tuples, or sets for Python callers.
+_STRICT_INPUT_OVERRIDES = {
+    "aural_groove_feel": {"pcm": None},
+    "analyze_groove_feel_and_brightness": {"pcm": None},
+    "check_tempo_fold_sanity": {"pcm": None, "ratios": list[float]},
+    "detect_tempo_fold_autocorr": {"source": str, "ratios": list[float]},
+    "score_bar1_beat1_parity": {"source": str},
+    "verify_kick_step0_lock": {"source": str},
+    "compute_zero_phase_grid_lock": {"quantize_spans_sec": list[list[float]] | None},
+    "build_continuous_tempo_curve": {
+        "metric_mod_indices": list[int] | None,
+        "slot_starts": list[list[float]] | None,
+    },
+    "prepare_pitch_locked_slot_media": {
+        "output_dir": str,
+        "source_path": str,
+        "aural_path": str | None,
+    },
+}
+
 
 def build_server(error_format=None):
     import os
@@ -167,7 +188,10 @@ def build_server(error_format=None):
                 try:
                     signature = inspect.signature(function)
                     bound = signature.bind(**arguments)
-                    hints = get_type_hints(function, include_extras=True)
+                    hints = {
+                        **get_type_hints(function, include_extras=True),
+                        **_STRICT_INPUT_OVERRIDES.get(name, {}),
+                    }
                     for failed, value in bound.arguments.items():
                         TypeAdapter(hints[failed]).validate_python(value, strict=True)
                 except (TypeError, ValueError) as error:
@@ -199,6 +223,7 @@ def build_server(error_format=None):
             return result
 
     server = PocketServer("Pocket", instructions=(
+        "Use AURAL for portable whole-recording evidence. Inspect its layers and query source frames. "
         "Use Peek for bounded source evidence, Thread for saved arrangement/source intent, "
         "Stitch for controlled transition trials, Weave for set routes and Whisker for next-record options. "
         "Baste reads fresh live state without saving; runtime IDs are not durable handles. "
@@ -302,10 +327,18 @@ def build_server(error_format=None):
     for name, module, _, _, read_only, description in PUBLIC_CAPABILITIES:
         function = getattr(import_module(f'.{module}', __package__), name)
         server.strict_providers[name] = function
-        server.add_tool(_compact_response(function), name=name, description=description,
+        idempotent = name not in {'aural_build', 'aural_live_seal', 'aural_enrich', 'aural_score_attach',
+                                  'aural_score_export', 'aural_passage_attach', 'material_to_aural_score',
+                                  'create_aural_record_bag', 'resample_audio', 'warp_audio',
+                                  'warp_slice_with_quantized_preroll', 'prepare_pitch_locked_slot_media',
+                                  'set_build_als',
+                                  'set_audition_plan', 'set_audition_review',
+                                  'stem_extract_eq', 'stem_separate_sam'} and (module != 'shuttle' or read_only or name == 'shuttle_act')
+        server.add_tool(_compact_response(function, _STRICT_INPUT_OVERRIDES.get(name)),
+                        name=name, description=description,
                         structured_output=False,
                         annotations=ToolAnnotations(readOnlyHint=read_only, destructiveHint=False,
-                                                    idempotentHint=(read_only or name == 'shuttle_act') if module == 'shuttle' else True,
+                                                    idempotentHint=idempotent,
                                                     openWorldHint=False))
     return server
 

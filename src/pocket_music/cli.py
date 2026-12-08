@@ -196,6 +196,20 @@ def parser() -> argparse.ArgumentParser:
         command = commands.add_parser(name.replace('_', '-'), help=name.replace('_', ' '))
         command.add_argument('--spec', required=True, help='JSON arguments for this public capability')
         command.add_argument('--output', help='New response JSON file; artifact destinations belong in --spec')
+    live = commands.add_parser("aural-live-capture", help="Capture interleaved f32le PCM from stdin")
+    modes = live.add_subparsers(dest="mode", required=True)
+    for mode in ("start", "resume"):
+        action = modes.add_parser(mode, help=f"{mode.capitalize()} a durable AURAL signal journal")
+        action.add_argument("path", help="Live journal path")
+        action.add_argument("--checkpoint", action="store_true", help="Keep the stream resumable at EOF")
+        if mode == "start":
+            action.add_argument("--sample-rate", required=True, type=int)
+            action.add_argument("--channels", required=True, type=int)
+        else:
+            action.add_argument("--stream-id", required=True)
+            action.add_argument("--start-frame", required=True, type=int, help="Last committed frame boundary")
+            action.add_argument("--gap-frames", type=int)
+            action.add_argument("--gap-reason", help="Reason for a known forward frame jump before these samples")
     workspace = commands.add_parser("workspace", help="Serve the local human workspace; Ctrl-C stops it")
     workspace.add_argument("--workspace-dir", required=True)
     workspace.add_argument("--bag-handle", help="JSON file containing a bag handle or create result")
@@ -219,6 +233,9 @@ def _dispatch(args: argparse.Namespace):
     if args.command in public:
         name, module, *_ = public[args.command]
         return getattr(importlib.import_module(f'.{module}', __package__), name)(**_read_object(args.spec))
+    if args.command == "aural-live-capture":
+        from .aural_live import capture_stdin
+        return capture_stdin(args, sys.stdin.buffer)
     if args.command == "baste":
         from .baste import observe_live
         return observe_live(timeout_seconds=args.timeout_seconds, bridge_dir=args.bridge_dir)

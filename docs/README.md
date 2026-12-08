@@ -30,6 +30,9 @@ These work anywhere Python runs. No DAW is needed.
 - [MIDI and sound tools](midi.md): import, generate, edit, structure and export
   MIDI material with explicit timing, locks and expression. Also covers audio
   hypotheses, control curves and sound plans.
+- [Playable sample zones](playable-materials.md): prepare exact sample zones,
+  editable trigger patterns and receiver packages for manual loading, then
+  recover a recorded MIDI phrase back into triggers.
 - [What's supported](midi-capabilities.md): what works on its own, what works
   with Ableton Live, and what's still on the roadmap.
 

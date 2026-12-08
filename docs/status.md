@@ -18,15 +18,24 @@ comparisons and scoped listening reports. Declared join envelopes add a narrow,
 explicit fade at passage joints. See [musical context and practice](musical-context.md).
 
 **A listening page.** `pocket practice-review` serves a local page that plays a
-comparison through declared browser previews and saves attributed reports naming
-the exact preview and interval heard. Verified preview bytes are the player's
-input. They don't prove what a device played. So far, Chromium is the only
-browser qualified for the preview format. See [practice review](practice-review.md).
+comparison (practice renders, edited revisions, join envelopes or deterministic
+MIDI reference synthesis) through declared browser previews and saves attributed
+reports naming the exact preview and interval heard. Verified preview bytes are
+the player's input. They don't prove what a device played. So far, Chromium is
+the only browser qualified for the preview format. See
+[practice review](practice-review.md).
 
-**Recordings, MIDI and sets.** [Peek](peek.md) inspects recordings. The
-[MIDI and sound tools](midi.md) create, edit and export material. The
-[selection tools](selection-interfaces.md) plan and play sets of records, and
-they include a local workspace page.
+**Recordings, MIDI and sets.** [Peek](peek.md) inspects passages, while the
+AURAL tools analyze full recordings (signal profiles, loudness, beat grids,
+groove feel and brightness, cue windows, harmonic compatibility, handoffs and
+layer audits). The [MIDI and sound tools](midi.md) and
+[playable sample zones](playable-materials.md) create, edit, voice and export
+material. Optional stem isolation (`stem_extract_eq`, `stem_separate_sam`),
+offline Ableton Live `.als` set building and audition review (`set_build_als`,
+`set_audition_plan`, `set_audition_review`), bounded
+[recording acquisition](acquisition.md) and the
+[selection tools](selection-interfaces.md) (including a local workspace page)
+keep measurements, authored plans and listening reports strictly separate.
 
 **Ableton Live, narrowly.** [Thread](thread.md), [Stitch](stitch.md),
 [Baste](baste.md) and [Pipette](pipette.md) work with Ableton Live 12. Each
@@ -66,3 +75,23 @@ installed package and live MCP discovery. Real recordings and listening notes
 stay on the machines of the people who made them. A native observation, a
 rendered file, a signal check and a human listening report each answer a
 different question, and none of them stands in for another.
+
+
+## Offline audio DSP and time-stretching adapters
+
+Pocket keeps its core Python dependencies lean ([`numpy`](https://numpy.org/doc/stable/), [`scipy`](https://docs.scipy.org/doc/scipy/) and [`soundfile`](https://python-soundfile.readthedocs.io/)), using [`ffmpeg`](https://ffmpeg.org/ffmpeg-filters.html) as an optional external binary for local decoding and declared previews. None of these tools changes Pocket's rule against [implicit processing](concepts.md#profiles-limits-and-refusals): any resampling, time-stretching or effect chain belongs in an explicit, versioned profile.
+
+- **Core numerical and file primitives ([`scipy`](https://docs.scipy.org/doc/scipy/), [`soundfile`](https://python-soundfile.readthedocs.io/)):** Stay in core. Deterministic filter primitives (`sosfilt`, `sosfiltfilt`, `fftconvolve`) and lossless PCM I/O handle signal measurements and offline rendering without hidden coloration.
+- **Explicit versioned resampling and time-stretching (`dsp_adapters`):** Supports dependency-free Catmull-Rom cubic interpolation (`catmull_rom_cubic/v1`), 28-bit polyphase sinc resampling via [`ffmpeg` `aresample`](https://ffmpeg.org/ffmpeg-filters.html#aresample) (`libsoxr_28bit/v1`), and pitch- and formant-preserving time-stretching via [`ffmpeg` `rubberband`](https://ffmpeg.org/ffmpeg-filters.html#rubberband) / [Rubber Band Library](https://breakfastquay.com/rubberband/) (`librubberband_mixed_formant/v1`), including bar-aligned integer pre-roll warping that anchors dense `warp_markers` without losing Bar-1 Beat-1 parity. Deterministic tool discovery searches `PATH` and standard macOS/Linux user/system bin directories without installing packages or binaries.
+- **Optional offline effects ([`pedalboard`](https://spotify.github.io/pedalboard/)):** Isolated in the optional `pocket-music[dsp]` extra (`pedalboard_dsp/v1`) for declared offline effect chains when a full DAW render is unnecessary, refusing cleanly when not installed.
+- **General MIR libraries ([`librosa`](https://librosa.org/doc/latest/index.html)):** Kept out of core. Its dependency tree (`numba`, `llvmlite`, `scikit-learn`) is heavy for a default checkout, and Pocket's deterministic NumPy/SciPy analyzers keep [measurements and hypotheses](concepts.md#four-kinds-of-evidence) reproducible across machines.
+
+## Set continuity, remix preparation and offline audition
+
+AURAL analysis, [record bags](record-bag.md), saved [Ableton Live](concepts.md#working-with-ableton-live) `.als` projects and declared offline audition renders work together under strict evidentiary boundaries:
+
+- **AURAL signal, rhythm, feel and layer audits:** Single-pass `dj_prep` analysis (`aural_build`) computes extended spectral bands (`pocket.signal.rectangular/v2`) and `signal.loudness` LUFS/crest metrics; `aural_tempo_summary` adds `recommended_bpm`, `160–190 BPM` prior scoring and 4-bar percussive autocorrelation tempo-fold checks; `aural_cue_candidates` ranks evolving groove-sustaining windows; `aural_groove_feel` exposes `four_on_floor_score`, `triplet_ratio` and `brightness_db` alongside Bar-1 Beat-1 parity and step-0 kick lock (`score_bar1_beat1_parity`); `aural_handoff` applies steep `<= 150 Hz` kick pre-filtering and energy-weighted vocal masking; and `aural_layer_audit` checks sub-sixteenth phase lock, chroma clash, `300–3500 Hz` mid crowding, `< 125 Hz` sub floor and groove-preserving remix guards.
+- **DJ-deck register-ownership transitions and tempo terraces (`set_build_als`, `set_audition_plan`, `set_audition_review`):** Model transitions as complementary four-band handoffs (`harmonic_weave`, `stem_handoff`, `chapter_breath`, `subdivision_pivot` with two-sided straight/triplet gating, and `tight_hat_breakbeat`) where only one deck owns Low (`< 150 Hz`) and Mid (`250–3200 Hz`) registers across a phrase-locked Bar-1 swap. Tempo arcs support multi-track tempo terraces, finish solo glides before overlap entry so overlapping decks share a rock-solid constant tempo, verify two-endpoint overlap phase and tempo slope (`<= 15 ms` across both halves) with dense `warp_markers`, support subtle high-passed dotted-cadence 16th-note cueing on declared `4:3` metric modulations, lock send-FX throws to local arrangement tempo, enforce entry and mid-seam energy-floor checks, write native `.als` `WarpMode`/`BassMono`/`Eq8`/return tuning, and stage full-set audition renders to open crest-preserving headroom (`-18.0 dBFS` RMS / `-1.50 dBFS` ceiling).
+- **Selection, stem isolation and archival acquisition:** `create_aural_record_bag` enriches [record bags](record-bag.md) with measured AURAL fields without overwriting caller annotations or human verdicts; [Whisker](whisker.md) and [Weave](weave.md) support harmonic, timbral, groove-feel and brightness clustering alongside waypoints and tempo arcs; [recording acquisition](acquisition.md) supports opt-in bounded-section archival excerpts (`--download-sections`); and optional stem separation (`stem_model_inspect`, `stem_separate_sam`) pairs an isolated Metal/MLX `SIGTRAP` preflight probe with opt-in `trim_and_polish` that leaves raw stems untouched.
+
+Signal audits, `.als` manifests and offline audition renders establish technical intent and output audio; only attributed [listening reports](concepts.md#four-kinds-of-evidence) judge how the music sounds.
