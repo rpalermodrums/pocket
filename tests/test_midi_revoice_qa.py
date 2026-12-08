@@ -61,7 +61,7 @@ def test_qa_pitch_only_exact_locks_hypothesis_and_original(tmp_path):
 
 @pytest.mark.parametrize('change,match', [
     (lambda op: op.update(extra=1), 'fields'),
-    (lambda op: op['destinations'][0].update(extra=1), 'exactly'),
+    (lambda op: op['destinations'][0].update(extra=1), 'optional written_pitch'),
     (lambda op: op['destinations'].append(copy.deepcopy(op['destinations'][0])), 'unique'),
     (lambda op: op.update(destinations=[]), '1–4096'),
     (lambda op: op['destinations'][0].update(note_id='note:1'), 'exactly cover'),
