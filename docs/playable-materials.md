@@ -29,7 +29,9 @@ Use `sample_material_create` for exact source-frame zones and explicit key,
 channel, playback, choke, retrigger, and velocity bindings. Query the returned
 handle with `sample_material_query`. Pass the returned `revision_sha256` to
 `sample_material_transform` when shifting, duplicating, deleting, or reassigning
-triggers. Export each chosen revision with `playable_export` into a new directory.
+triggers, or use `sample_material_replace_pattern` to retain the exact zones and
+original source bytes while publishing a fresh trigger pattern revision. Export
+each chosen revision with `playable_export` into a new directory.
 A trigger's gate stays distinct from the recording's duration in one-shot mode.
 
 These public functions also have CLI commands with hyphenated names and MCP tools

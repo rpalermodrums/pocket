@@ -4,9 +4,11 @@
 > import a MIDI file or a clip from a saved Live set, generate simple patterns
 > (always alongside a "leave it alone" option), make precise edits with locks on
 > what must not change, organize phrases and sections, and export a standard
-> MIDI file that lists anything it couldn't carry. Related tools cover control
-> curves, per-note expression, sound plans and hypotheses drawn from audio.
-> Pocket never decides key, groove or taste for you.
+> MIDI file that lists anything it couldn't carry. Related tools cover
+> [harmony progressions, voicings and reference synthesis](harmony.md),
+> [playable sample zones](playable-materials.md), control curves, per-note
+> expression, sound plans and hypotheses drawn from audio. Pocket never decides
+> key, groove or taste for you.
 >
 > **You need** nothing extra for most of it. MIDI file import and export need
 > the `midi` extra (`python -m pip install -e '.[midi]'`). A few steps work

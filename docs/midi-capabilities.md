@@ -9,31 +9,43 @@
 
 **Works on its own, with no DAW or model:**
 
-- Import, generate, query, edit and export MIDI material, with locks,
+- Import, generate, query, edit, spell and export MIDI material, with locks,
   lineage and an explicit report of anything lost in export.
+- [Harmony progressions, deterministic voicings and reference synthesis](harmony.md)
+  (`harmony_progression_*`, `harmony_voicing_propose`, `material_spell`,
+  `midi_reference_render`, `midi_reference_compare`), playable in
+  [practice review](practice-review.md).
+- [Playable sample zones](playable-materials.md) and trigger-pattern export
+  packages (`sample_material_*`, `playable_export`, `performance_import`,
+  `performance_extract`).
 - Phrase and motif structure, whole-clip sequences and multi-section
   development from phrases you supply.
 - Exact musical time: tempo maps, pickups, partial bars and conversions.
 - Control curves (CC1 and CC11), sustain and release analysis, and per-note
   expression planning and file encoding.
 - Deterministic audio attack and pulse hypotheses on exact passages of long
-  recordings, with attributed corrections.
+  recordings, with attributed corrections, plus whole-recording [AURAL](aural.md)
+  stores, deterministic [EQ/Mid-Side stem carving](stems.md) and explicit
+  [offline DSP adapters](dsp-adapters.md).
 - Sound plans, parameter alternatives and preset catalogs, as plans only.
 
-**Optional, with a model you set up yourself:** learned pulse hypotheses
-(BeatThis) and note hypotheses (Basic Pitch), each on a narrow, pinned CPU
-profile.
+**Optional, with a model or binary you set up yourself:** learned pulse
+hypotheses (BeatThis) and note hypotheses (Basic Pitch) on narrow, pinned CPU
+profiles; isolated offline [stem separation](stems.md) (SAM Audio or a custom
+local adapter); and high-precision `ffmpeg` (`libsoxr`/`librubberband`) or
+`[dsp]` (`pedalboard`) [DSP adapters](dsp-adapters.md).
 
 **Inside Ableton Live 12, narrowly and supervised:** reading clip notes from the
 open set, a guarded writer that inserts up to three notes or changes one
-velocity in a specific test set, and a candidate loop in which a person saves,
-reopens and renders in Live while Pocket checks the files, attaches renders,
-records feedback and promotes a kept result.
+velocity in a specific test set, an [offline `.als` set builder and audition loop](set-builder.md)
+where Live export remains a supervised native step, and a candidate loop in
+which a person saves, reopens and renders in Live while Pocket checks the files,
+attaches renders, records feedback and promotes a kept result.
 
 **Not available yet:** writing native parameters, loading or saving presets,
 native automation, recording gestures, automatic save or render, applying
-candidates automatically, general transcription, source separation, native
-Serum control and live performance.
+candidates automatically, general transcription, native Serum control and
+general live performance scheduling.
 
 Call `capabilities_list` (`pocket capabilities-list`, or the MCP tool) for the
 current inventory on your own installation, with dependencies and pagination.

@@ -27,7 +27,16 @@ options = rank_next_tracks(
 
 Ranking uses only attributed `profile` fields and eligible cached local embeddings. Titles, artists and Spotify catalog metadata are display/identity fields, not inferred acoustic properties. Missing/null energy, tempo or tags stay unknown. Nonempty profiles require `user`, `agent_hypothesis` or `measured` provenance to count as evidence. Energy, vocal-density, `sub_bass_weight` and `syncopation` are 0–1; BPM is 20–400. When supplied, `key` and `intro_chroma`/`outro_chroma` are scored through `aural_harmony` under `intent.harmonic_character` (`consonant`, `modal_jazz` or `monk_tension`), alongside `sub_bass_weight`, `spectral_centroid` and `syncopation`; high-friction clashes and sub-bass drops surface as explicit warnings and transition prompts rather than silent rejections.
 
-For groove-feel and spectral-brightness clustering, track feel measurements from `aural_groove_feel` (`four_on_floor_score`, high-band `triplet_ratio` in `1.4–9 kHz`, and `brightness_db` comparing `1.4–9 kHz` to `40–140 Hz`) help keep straight `4/4` grooves and broken/shuffled triplet grooves grouped into coherent multi-track chapters instead of ping-ponging track by track. Downstream set builders (`set_build_als` and `set_audition`) expose the same metrics and emit an advisory warning when more than 25% of transitions require a `subdivision_pivot` feel switch. Scores, clustering signals and transition prompts are heuristics, not listening verdicts.
+For groove-feel and spectral-brightness clustering, `cluster_groove_chapters`
+uses track feel measurements from [`aural_groove_feel`](aural.md#rhythm-tempo-folds-groove-feel-and-bar-1-parity)
+(`four_on_floor_score`, high-band `triplet_ratio` in `1.4–9 kHz`, and
+`brightness_db` comparing `1.4–9 kHz` to `40–140 Hz`) to keep straight `4/4`
+grooves and broken/shuffled triplet grooves grouped into coherent multi-track
+chapters while preserving the baseline order. Downstream set builders
+([`set_build_als` and `set_audition`](set-builder.md)) expose the same metrics
+and emit an advisory warning when more than 25% of transitions require a
+`subdivision_pivot` feel switch. Scores, clustering signals and transition
+prompts are heuristics, not listening verdicts.
 
 Every option has `track_id`, title/artists, a bounded heuristic `score`, a `lane` (hold/lift/left_turn), reasons, unknowns, `tempo_options`, `proposed_transition` and evidence components. Scores are neither probabilities nor listener verdicts. Missing evidence lowers the amount of support rather than becoming a perfect match. Where viable candidates exist, the shortlist includes distinct lanes; it never invents a lane or duplicates a record. Sort/tie-breaking is deterministic. An explicit target energy always wins. Without one, live `hold` targets the current annotated energy and `lift` targets current +0.15 (capped at 1). Setting baselines apply to opening/explore/left-turn choices or when current energy is unknown; unknown current energy is never invented. A direction or target changes the ranking; it does not remove human override.
 

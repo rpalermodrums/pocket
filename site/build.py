@@ -132,7 +132,7 @@ def generate_reference(destination, root, revision):
         'New to the vocabulary? Start with [key ideas](../docs/concepts.md).', '',
         '[Download complete contracts](installed-contracts.json) · [Download all MCP tools](mcp-tools.json)', '',
         f'{len(names)} providers, and {len(data["mcp_tools"])} MCP registrations in total, including tool-family and compatibility names.', '',
-        '<label for="provider-filter">Find a provider</label><input id="provider-filter" type="search" placeholder="Try context, MIDI, feedback…"><p id="provider-count" role="status"></p>', '']
+        '<label for="provider-filter">Find a provider</label><input id="provider-filter" type="search" placeholder="Try aural, context, harmony, set…"><p id="provider-count" role="status"></p>', '']
     from html import escape
     for row in data['registered_providers']:
         text += [f'<details class="provider" id="{row["name"]}"><summary><code>{row["name"]}</code> <span>{escape(row["description"])}</span></summary><div class="provider-body">',

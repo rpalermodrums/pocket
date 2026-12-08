@@ -66,10 +66,16 @@ step.
 |---|---|---|
 | [Musical context and practice](docs/musical-context.md) | Mark passages and cues, render exact alternatives, compare them | Nothing extra |
 | [Practice review](docs/practice-review.md) | Listen in your browser and save what you heard, pinned to the exact audio | macOS or Linux |
-| [Peek](docs/peek.md) | Look inside a recording: attacks, pulse candidates, tempo drift, tonal hints | Nothing extra |
+| [Peek](docs/peek.md) | Look inside one passage: attacks, pulse candidates, tempo drift, tonal hints | Nothing extra |
+| [AURAL](docs/aural.md) | Package whole-recording signal, loudness, beat grids, groove feel, harmony and handoff audits into a portable `.aural` SQLite file | Nothing extra |
 | [MIDI and sound tools](docs/midi.md) | Create, edit, structure and export MIDI with explicit timing and locks | `midi` extra for files |
+| [Harmony, voicings and reference synthesis](docs/harmony.md) | Author rational-time chord progressions, enharmonic spellings, jazz voicings and deterministic reference audio | Nothing extra |
+| [Playable sample zones](docs/playable-materials.md) | Cut exact recording zones into pad triggers, export Live Drum Rack kits and recover recorded MIDI takes | Local audio |
+| [Stem isolation](docs/stems.md) | Carve stems with zero-phase EQ/Mid-Side filtering or run isolated offline SAM Audio separation | Local audio; own model for ML |
+| [Explicit DSP adapters](docs/dsp-adapters.md) | Opt-in versioned resampling, pitch-preserving time-stretching, quantized pre-roll warping and offline effects | Optional `ffmpeg` or `dsp` extra |
 | [Thread](docs/thread.md) | Follow the clips and sources through a saved Ableton Live set | A saved `.als` |
 | [Stitch](docs/stitch.md) | Compare exact renders of a transition, with notes on what you heard | Rendered audio |
+| [Offline Live set builder](docs/set-builder.md) | Build a declarative `.als` set with tempo terraces and four-band handoffs, then stage multi-cue audition reviews | A template `.als` |
 | [Baste](docs/baste.md) | Take a read-only look at the Live session that's open right now | Live 12 Suite, macOS |
 | [Pipette](docs/pipette.md) | Carry one kept trial into a new project without disturbing the original | A Stitch trial |
 | [Weave](docs/weave.md) | Sketch several possible orders for a crate of records | A [record bag](docs/record-bag.md) |
@@ -100,9 +106,10 @@ describes discovery, input schemas and machine-readable errors.
 ## Optional extras
 
 ```sh
-python -m pip install -e '.[midi]'            # MIDI file import and export
-python -m pip install -e '.[agent]'           # the MCP server
-python -m pip install -e '.[agent,dev,midi]'  # everything the test suite needs
+python -m pip install -e '.[midi]'                # MIDI file import and export
+python -m pip install -e '.[agent]'               # the MCP server
+python -m pip install -e '.[dsp]'                 # optional pedalboard offline DSP chains
+python -m pip install -e '.[agent,dev,midi,dsp]'  # everything the full test suite can use
 ```
 
 Core workflows run entirely on your machine. The optional acquisition, Spotify

@@ -22,6 +22,10 @@
       "target": "docs/architecture.md"
     },
     {
+      "source": "docs/aural.md",
+      "target": "docs/aural.md"
+    },
+    {
       "source": "docs/baste.md",
       "target": "docs/baste.md"
     },
@@ -38,12 +42,20 @@
       "target": "docs/contracts.md"
     },
     {
+      "source": "docs/dsp-adapters.md",
+      "target": "docs/dsp-adapters.md"
+    },
+    {
       "source": "docs/feedback.md",
       "target": "docs/feedback.md"
     },
     {
       "source": "docs/getting-started.md",
       "target": "docs/getting-started.md"
+    },
+    {
+      "source": "docs/harmony.md",
+      "target": "docs/harmony.md"
     },
     {
       "source": "docs/midi-capabilities.md",
@@ -98,12 +110,20 @@
       "target": "docs/selection-interfaces.md"
     },
     {
+      "source": "docs/set-builder.md",
+      "target": "docs/set-builder.md"
+    },
+    {
       "source": "docs/set-map.md",
       "target": "docs/set-map.md"
     },
     {
       "source": "docs/set-workshop.md",
       "target": "docs/set-workshop.md"
+    },
+    {
+      "source": "docs/shuttle.md",
+      "target": "docs/shuttle.md"
     },
     {
       "source": "docs/site-maintenance.md",
@@ -116,6 +136,10 @@
     {
       "source": "docs/status.md",
       "target": "docs/status.md"
+    },
+    {
+      "source": "docs/stems.md",
+      "target": "docs/stems.md"
     },
     {
       "source": "docs/stitch.md",
@@ -237,7 +261,7 @@
       ]
     },
     {
-      "Practice and listening": [
+      "Practice and analysis": [
         {
           "Musical context & practice": "docs/musical-context.md"
         },
@@ -245,17 +269,26 @@
           "Practice review": "docs/practice-review.md"
         },
         {
-          "Peek: inspect a recording": "docs/peek.md"
+          "Peek: inspect a passage": "docs/peek.md"
+        },
+        {
+          "AURAL: whole recordings": "docs/aural.md"
         }
       ]
     },
     {
-      "MIDI and sound": [
+      "MIDI, harmony and sound": [
         {
           "MIDI & sound tools": "docs/midi.md"
         },
         {
+          "Harmony & voicings": "docs/harmony.md"
+        },
+        {
           "Playable sample zones": "docs/playable-materials.md"
+        },
+        {
+          "Stem isolation": "docs/stems.md"
         },
         {
           "What's supported": "docs/midi-capabilities.md"
@@ -269,6 +302,9 @@
         },
         {
           "Stitch: compare a transition": "docs/stitch.md"
+        },
+        {
+          "Offline set builder": "docs/set-builder.md"
         },
         {
           "Listening notes": "docs/feedback.md"
@@ -297,11 +333,17 @@
         },
         {
           "Local workspace": "docs/workspace.md"
+        },
+        {
+          "Shuttle: live crate play": "docs/shuttle.md"
         }
       ]
     },
     {
-      "Optional connections": [
+      "Optional connections & DSP": [
+        {
+          "Explicit DSP adapters": "docs/dsp-adapters.md"
+        },
         {
           "Recording acquisition": "docs/acquisition.md"
         },
