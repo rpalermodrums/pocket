@@ -171,7 +171,7 @@ def validate_material(record):
     for note in record['notes']:
         fields = {'id', 'voice_id', 'role_ref', 'onset', 'duration_qn', 'pitch', 'velocity',
                   'release_velocity', 'channel', 'mute', 'expression_refs', 'source_binding', 'derived_from'}
-        if fields != note.keys():
+        if not (fields <= note.keys() <= fields | {'written_pitch'}):
             raise PocketError('Note has missing or unsupported fields; retain rich native attributes in source_binding')
         for field in ('onset', 'pitch', 'velocity', 'release_velocity'):
             if not isinstance(note[field], dict):
@@ -192,6 +192,14 @@ def validate_material(record):
         integer(note['pitch'].get('midi_note'), 'MIDI pitch', 0, 127)
         if isinstance(note['pitch'].get('cents_offset'), bool) or not isinstance(note['pitch'].get('cents_offset'), (int, float)):
             raise PocketError('Pitch cents offset must be numeric')
+        if 'written_pitch' in note:
+            from .harmony_model import validate_written_pitch
+            validate_written_pitch(
+                note['written_pitch'],
+                expected_midi=note['pitch']['midi_note'],
+                label='note.written_pitch',
+                code='evidence_mismatch',
+            )
         for field, low in (('velocity', 1), ('release_velocity', 0)):
             velocity = note[field]
             if not isinstance(velocity, dict) or velocity.get('domain') != 'midi1_7bit':
@@ -268,14 +276,18 @@ def new_material(seed, *, tracks, clips, notes, events=None, sources=None, cover
 
 
 def make_note(note_id, onset, duration, pitch, velocity, *, channel=1, role=None, voice='voice:1',
-              release=64, source=None):
-    return {'id': note_id, 'voice_id': voice, 'role_ref': role,
+              release=64, source=None, written_pitch=None):
+    note = {'id': note_id, 'voice_id': voice, 'role_ref': role,
             'onset': {'space': 'clip_qn', **qn(onset)}, 'duration_qn': qn(duration),
             'pitch': {'midi_note': pitch, 'cents_offset': 0, 'tuning_ref': 'tuning:12tet-a440'},
             'velocity': {'value': velocity, 'domain': 'midi1_7bit'},
             'release_velocity': {'value': release, 'domain': 'midi1_7bit'},
             'channel': channel, 'mute': False, 'expression_refs': [],
             'source_binding': source, 'derived_from': []}
+    if written_pitch is not None:
+        from .harmony_model import validate_written_pitch
+        note['written_pitch'] = validate_written_pitch(written_pitch, expected_midi=pitch)
+    return note
 
 
 def resolve_selection(record, selection=None, *, require_hash=False):
@@ -436,3 +448,72 @@ def material_query(material: ArtifactHandle | MaterialRecord, store_root: str, q
     if len(canonical_bytes(bounded)) > max_bytes:
         raise PocketError('Query metadata exceeds byte budget; narrow the selection')
     return bounded
+
+
+def material_spell(
+    store_root: str,
+    request_id: str,
+    material: ArtifactHandle | MaterialRecord,
+    spellings: list[dict],
+    attribution: dict,
+) -> dict:
+    """Batch-attach or update written_pitch spellings on notes of an immutable pocket.material/v1 revision."""
+    from .harmony_model import validate_attribution, validate_written_pitch
+
+    record = load_material(material, store_root)
+    if not isinstance(spellings, list) or not (1 <= len(spellings) <= MAX_NOTES):
+        raise PocketError(f'spellings must contain 1..{MAX_NOTES} entries', code='invalid_arguments')
+    attr = validate_attribution(attribution)
+
+    def work():
+        child = copy.deepcopy(record)
+        by_id = {n['id']: n for n in child['notes']}
+        seen: set[str] = set()
+        updated = 0
+        for idx, entry in enumerate(spellings):
+            if not isinstance(entry, dict) or set(entry.keys()) != {'note_id', 'written_pitch'}:
+                raise PocketError(f'spellings[{idx}] requires exactly note_id and written_pitch', code='invalid_arguments')
+            nid = entry['note_id']
+            if not isinstance(nid, str) or nid not in by_id:
+                raise PocketError(f'Unknown note_id {nid!r} in material revision', code='invalid_arguments')
+            if nid in seen:
+                raise PocketError(f'Duplicate note_id {nid!r} in spellings', code='invalid_arguments')
+            seen.add(nid)
+            note = by_id[nid]
+            wp = validate_written_pitch(
+                entry['written_pitch'],
+                expected_midi=note['pitch']['midi_note'],
+                label=f'spellings[{idx}].written_pitch',
+                code='invalid_arguments',
+            )
+            if note.get('written_pitch') != wp:
+                note['written_pitch'] = wp
+                updated += 1
+        child['parent_revision'] = record['revision_sha256']
+        child['provenance'] = {
+            **child['provenance'],
+            'last_spelling': {'provider': 'material-spell-v1', 'attribution': attr, 'updated': updated},
+        }
+        finalized = finalize_material(child)
+        handle = put_record(finalized, store_root)
+        spelled_count = sum(1 for n in finalized['notes'] if 'written_pitch' in n)
+        total_count = len(finalized['notes'])
+        return receipt(
+            artifacts={'material': handle},
+            coverage={'basis': 'symbolic', 'listening': 'not_performed'},
+            material_id=finalized['material_id'],
+            parent_revision_sha256=record['revision_sha256'],
+            revision_sha256=finalized['revision_sha256'],
+            updated_count=updated,
+            spelled_note_count=spelled_count,
+            total_note_count=total_count,
+            complete=spelled_count == total_count,
+        )
+
+    return run_request(
+        store_root,
+        request_id,
+        'material_spell',
+        {'material': material, 'spellings': spellings, 'attribution': attr},
+        work,
+    )

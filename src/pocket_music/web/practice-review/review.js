@@ -2,9 +2,9 @@
 // Practice review page. All text from the server is inserted with textContent.
 // Media events only move the playhead; a report exists only after an explicit save.
 import {
-  DECISIONS, draftHasContent, draftStale, formatSeconds, frameToSeconds, intervalError, listeningState,
-  newClientRequestId, newDraft, reportLine, reportPayload, saveProblem, secondsToFrame, shortcutAllowed,
-  switchBlocked,
+  DECISIONS, draftHasContent, draftStale, formatSeconds, frameToSeconds, intervalCoverage, intervalError,
+  listeningState, newClientRequestId, newDraft, reportLine, reportPayload, saveProblem, secondsToFrame,
+  shortcutAllowed, switchBlocked, wholeInterval,
 } from "/review-model.mjs";
 
 const $ = id => document.getElementById(id);
@@ -182,6 +182,14 @@ function renderSelection() {
   $("interval").textContent = problem || `Frames ${draft.start}–${draft.end} of ${current.frames} `
     + `(${formatSeconds(frameToSeconds(draft.start, current.sample_rate))}–`
     + `${formatSeconds(frameToSeconds(draft.end, current.sample_rate))}). These exact frames will be saved.`;
+  const coverage = problem ? null : intervalCoverage(draft.start, draft.end, current.frames, current.sample_rate);
+  $("span").hidden = !coverage;
+  $("coverage").textContent = coverage ? coverage.text : "";
+  if (coverage) {
+    // CSSOM, not a style attribute, so the page's style-src 'self' policy still applies to markup.
+    $("span-fill").style.left = `${coverage.left * 100}%`;
+    $("span-fill").style.width = `${coverage.width * 100}%`;
+  }
 }
 
 function renderForm() {
@@ -267,6 +275,16 @@ function mark(field) {
   renderSelection();
   renderForm();
   announce(`${field === "start" ? "Start" : "End"} set to frame ${draft[field]}.`);
+}
+
+function markWhole() {
+  const current = item();
+  if (!current.preview || saving) return;
+  Object.assign(draft, wholeInterval(current.frames));
+  draft.clientRequestId = null;
+  renderSelection();
+  renderForm();
+  announce(`Interval set to the whole preview, frames 0–${current.frames}.`);
 }
 
 function watchInterval() {
@@ -489,6 +507,7 @@ function wire() {
   $("make-preview").addEventListener("click", makePreview);
   $("mark-start").addEventListener("click", () => mark("start"));
   $("mark-end").addEventListener("click", () => mark("end"));
+  $("mark-whole").addEventListener("click", markWhole);
   $("play-selection").addEventListener("click", playSelection);
   for (const field of ["start", "end"]) {
     $(field).addEventListener("input", event => {

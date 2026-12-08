@@ -60,6 +60,12 @@
             <label>End (seconds)<input id="end" type="number" min="0" step="0.001" inputmode="decimal"></label>
             <button type="button" id="mark-end">End at playhead <kbd>]</kbd></button>
           </div>
+          <div class="row">
+            <button type="button" id="mark-whole">Whole preview</button>
+          </div>
+          <!-- The marked span drawn against the whole preview; the text below says the same in words. -->
+          <div id="span" class="span" aria-hidden="true" hidden><div id="span-fill" class="span-fill"></div></div>
+          <p id="coverage" class="meta"></p>
           <p id="interval" class="meta" aria-live="polite"></p>
           <button type="button" id="play-selection">Play this interval <kbd>P</kbd></button>
         </fieldset>
