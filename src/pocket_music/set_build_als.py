@@ -55,6 +55,7 @@ _VALID_TRANSITION_MODES = (
     "rotary_groove_blend",
     "breakbeat_quick_blend",
     "melodic_cadence_handoff",
+    "isolator_dub_wash",
     "auto",
 )
 _WARP_MODE_MAP = {
@@ -750,9 +751,11 @@ def _validate_tempo_curve_rules(
     tempo_bpm: float,
     tempo_curve: list[tuple[float, float]] | None,
     metric_mod_indices: set[int],
+    coupled_ramp_indices: set[int] | None = None,
 ) -> None:
     if not tempo_curve or len(tempo_curve) < 2:
         return
+    coupled_set = set(coupled_ramp_indices or ())
     # 1. Check no abrupt step tempo jump occurs outside declared metric_mod_indices.
     for k in range(len(tempo_curve) - 1):
         b0, t0 = tempo_curve[k]
@@ -768,9 +771,11 @@ def _validate_tempo_curve_rules(
                     f"Step tempo jump ({t0:.2f} -> {t1:.2f} BPM at beat {b1:.2f}) refused outside "
                     f"declared metric_mod_indices"
                 )
-    # 2. IMP-11 / IMP-30: Enforce constant-tempo plateau (0.00 BPM drift) across active overlaps.
+    # 2. IMP-11 / IMP-30: Enforce constant-tempo plateau (0.00 BPM drift) across active overlaps,
+    #    except at explicitly declared metric_mod_indices or coupled_ramp_indices (where both tracks
+    #    enter locked at Track A's BPM and smoothly accelerate/decelerate together mid-transition).
     for i in range(1, len(slots)):
-        if i in metric_mod_indices:
+        if i in metric_mod_indices or i in coupled_set:
             continue
         mode = slots[i].get("transition_mode", "sculpt")
         ov = float(slots[i].get("overlap_from_prev", 0.0))
@@ -801,18 +806,26 @@ def build_continuous_tempo_curve(
     slot_starts: list[tuple[float, float]] | None = None,
     total_beats: float | None = None,
     play_bpms: list[float] | None = None,
+    settle_beats_before_overlap: float = 0.0,
+    coupled_ramp_indices: list[int] | set[int] | None = None,
 ) -> list[list[float]]:
     """Build a continuous, lurch-free tempo curve with constant-BPM overlap plateaus & tempo terraces (IMP-11, IMP-30).
 
-    - Finishes any smooth solo tempo glide BEFORE `st_next` so the ENTIRE overlap `[st_i, st_i + ov]`
-      plays at constant `play_bpms[i]` (`dBPM = 0.000`) and Track B never changes tempo mid-mix or post-mix.
+    - Finishes any smooth solo tempo glide BEFORE `st_next` (optionally settling at `play_bpms[i+1]` for
+      `settle_beats_before_overlap` or per-slot `tempo_settle_beats` beats prior to Track B's entry so
+      the outgoing track locks into the new tempo pocket well ahead of the transition).
+    - Supports `coupled_ramp_indices` where both tracks enter locked at `play_bpms[i]` and smoothly ramp
+      together to `play_bpms[i+1]` across the overlap window.
     - Supports multi-track tempo terraces / groove plateaus where consecutive tracks share a steady BPM.
     - Step tempo changes are allowed ONLY at declared `metric_mod_indices`.
     """
     if not isinstance(slots, list) or not slots:
         raise PocketError("build_continuous_tempo_curve requires a nonempty list of slots")
+    if float(settle_beats_before_overlap) < 0.0:
+        raise PocketError("settle_beats_before_overlap must be >= 0.0")
     n = len(slots)
     mod_set = {int(x) for x in (metric_mod_indices or ())}
+    coupled_set = {int(x) for x in (coupled_ramp_indices or ())} - mod_set
 
     resolved_starts: list[tuple[float, float]] = []
     if slot_starts is not None:
@@ -861,29 +874,42 @@ def build_continuous_tempo_curve(
         st_i, en_i = resolved_starts[i]
         ov_in = 0.0 if i == 0 else float(slots[i].get("overlap_in", slots[i].get("overlap_from_prev", 0.0)))
 
-        # Incoming overlap plateau is rock-solid at resolved_bpms[i]
+        # Incoming overlap: rock-solid plateau at resolved_bpms[i] unless declared as a coupled ramp
         if i > 0:
-            _add_pt(st_i, resolved_bpms[i])
-            if ov_in > 0.0:
+            if i in coupled_set and ov_in > 0.0:
+                _add_pt(st_i, resolved_bpms[i - 1])
                 _add_pt(min(en_i, st_i + ov_in), resolved_bpms[i])
+            else:
+                _add_pt(st_i, resolved_bpms[i])
+                if ov_in > 0.0:
+                    _add_pt(min(en_i, st_i + ov_in), resolved_bpms[i])
 
-        # Solo plateau anchor & smooth glide finishing BEFORE st_{i+1}
+        # Solo plateau anchor & smooth glide finishing BEFORE st_{i+1} (with optional early settle plateau)
         if i < n - 1:
             st_next = resolved_starts[i + 1][0]
             solo_start = min(st_next, st_i + ov_in)
             if (i + 1) in mod_set:
                 _add_pt(max(solo_start, st_next - 0.02), resolved_bpms[i])
+            elif (i + 1) in coupled_set:
+                # Hold Track A's BPM all the way into st_next so both decks enter locked together and ramp mid-overlap
+                _add_pt(st_next, resolved_bpms[i])
             elif abs(resolved_bpms[i + 1] - resolved_bpms[i]) <= 1e-6:
                 # Tempo terrace / groove plateau: hold exact steady BPM
                 _add_pt(st_next, resolved_bpms[i])
             else:
                 solo_span = max(0.0, st_next - solo_start)
-                if solo_span > 8.0:
-                    hold_until = solo_start + 0.35 * solo_span
+                req_settle = float(slots[i].get("tempo_settle_beats", settle_beats_before_overlap))
+                eff_settle = min(max(0.0, req_settle), max(0.0, solo_span - 16.0)) if solo_span > 24.0 else 0.0
+                glide_end = st_next - eff_settle
+                glide_window = max(0.0, glide_end - solo_start)
+                if glide_window > 8.0:
+                    hold_until = solo_start + 0.35 * glide_window
                     _add_pt(hold_until, resolved_bpms[i])
                 else:
                     _add_pt(solo_start, resolved_bpms[i])
-                _add_pt(st_next, resolved_bpms[i + 1])
+                _add_pt(glide_end, resolved_bpms[i + 1])
+                if eff_settle > 1e-4:
+                    _add_pt(st_next, resolved_bpms[i + 1])
 
     _add_pt(resolved_total, resolved_bpms[-1])
     return pts
@@ -970,23 +996,74 @@ def _apply_affine_overlap_shift(
     dt2: float,
     max_s: float,
 ) -> list[list[float]] | None:
+    """Apply an affine phase/slope warp shift across `[ls_b, ls_b + ov]`.
+
+    - Smoothly tapers `dt` back to `0.0` across the solo body after `b_end` (`[b_end, b_recover]`) so
+      exact-length clips (e.g. studio dubplates whose final warp marker sits at `duration`) never
+      overflow `max_s`, and so Track B's outro remains untouched for transition `i+1`.
+    - When `ls_b == 0.0` and a bounded negative shift (`-0.20 <= dt_a < 0`) would push `s[0] < 0`,
+      keeps `b = 0.0` anchored at `s = 0.0` and ramps cleanly into `dt(b)` by `b_lead = min(1.0, 0.25 * ov)`.
+    """
+    if len(wms) < 2:
+        return None
     b_start = ls_b
     b_end = ls_b + ov
     slope = (dt2 - dt1) / max(1.0, 0.5 * ov)
     dt_a = dt1 - slope * (0.25 * ov)
     dt_b = dt2 + slope * (0.25 * ov)
+    last_b = float(wms[-1][1])
+    use_recovery = (last_b - b_end) >= 8.0
+    b_recover = min(last_b, b_end + max(32.0, 0.5 * (last_b - b_end))) if use_recovery else b_end
 
+    # Ensure dense anchor points exist around boundary clamps/tapers.
+    work_wms: list[tuple[float, float]] = [(float(w[0]), float(w[1])) for w in wms]
+    need_lead_clamp = (
+        float(work_wms[0][1]) <= ls_b + 1e-6
+        and (float(work_wms[0][0]) + dt_a) < 0.0
+        and abs(dt_a) <= 0.20
+    )
+    extra_beats: list[float] = []
+    if need_lead_clamp:
+        b_lead = b_start + min(1.0, max(0.25, 0.25 * ov))
+        extra_beats.append(b_lead)
+    if use_recovery and b_end < last_b - 1e-4:
+        extra_beats.append(b_end)
+        if b_recover < last_b - 1e-4:
+            extra_beats.append(b_recover)
+    if extra_beats:
+        existing_b = [b for _, b in work_wms]
+        for eb in extra_beats:
+            if existing_b[0] < eb < existing_b[-1] and not any(abs(b - eb) <= 1e-4 for b in existing_b):
+                es = _beat_to_sec_on_markers(eb, work_wms)
+                work_wms.append((es, eb))
+                existing_b.append(eb)
+        work_wms.sort(key=lambda x: x[1])
+
+    b_lead = b_start + min(1.0, max(0.25, 0.25 * ov))
     cand = []
-    for s_val, b_val in wms:
+    last_idx = len(work_wms) - 1
+    for k, (s_val, b_val) in enumerate(work_wms):
         if b_val <= b_start:
             dt = dt_a
-        elif b_val >= b_end:
-            dt = dt_b
-        else:
+        elif b_val <= b_end:
             dt = dt_a + (b_val - b_start) * slope
+        elif use_recovery and b_val < b_recover:
+            frac = (b_val - b_end) / max(1e-6, b_recover - b_end)
+            dt = dt_b * (1.0 - frac)
+        elif use_recovery:
+            dt = 0.0
+        else:
+            dt = dt_b
         ns = round(float(s_val) + dt, 8)
-        if b_val == wms[0][1] and ns < 0.0 and b_val <= ls_b + 1e-6:
-            return None
+        if b_val == work_wms[0][1] and ns < 0.0 and b_val <= ls_b + 1e-6:
+            if need_lead_clamp:
+                ns = 0.0
+            else:
+                return None
+        elif need_lead_clamp and b_start < b_val < b_lead and ns <= 0.0:
+            ns = round(max(1e-4, float(s_val) * 0.5), 8)
+        if k == last_idx and ns >= max_s and float(s_val) <= max_s + 0.02 and dt <= 0.005:
+            ns = round(max_s - 1e-4, 8)
         if 0.0 <= ns < max_s:
             cand.append([ns, float(b_val)])
     if (
@@ -997,6 +1074,61 @@ def _apply_affine_overlap_shift(
     ):
         return None
     return cand
+
+
+def _apply_trailing_overlap_shift_track_a(
+    prev_wms: list[list[float]],
+    prev_ls: float,
+    prev_dur_b: float,
+    prev_ov_start_b: float,
+    ov: float,
+    dt1: float,
+    dt2: float,
+    max_s: float,
+) -> list[list[float]] | None:
+    """Shift Track A's trailing overlap `[prev_ov_start_b, prev_ov_start_b + ov]` safely even on exact-length files."""
+    if len(prev_wms) < 2:
+        return None
+    slope = (dt2 - dt1) / max(1.0, 0.5 * ov)
+    dt_a = dt1 - slope * (0.25 * ov)
+    dt_b = dt2 + slope * (0.25 * ov)
+    ov_end_b = prev_ov_start_b + ov
+    work_wms: list[tuple[float, float]] = [(float(w[0]), float(w[1])) for w in prev_wms]
+    need_tail_clamp = (float(work_wms[-1][0]) + dt_b) >= max_s and abs(dt_b) <= 0.20
+    if need_tail_clamp:
+        b_pen = ov_end_b - min(1.0, max(0.25, 0.25 * ov))
+        existing_b = [b for _, b in work_wms]
+        if existing_b[0] < b_pen < existing_b[-1] and not any(abs(b - b_pen) <= 1e-4 for b in existing_b):
+            work_wms.append((_beat_to_sec_on_markers(b_pen, work_wms), b_pen))
+            work_wms.sort(key=lambda x: x[1])
+
+    cand_a: list[list[float]] = []
+    last_idx = len(work_wms) - 1
+    for k, (s_val, b_val) in enumerate(work_wms):
+        if b_val < prev_ov_start_b - 4.0:
+            dt = 0.0
+        elif b_val < prev_ov_start_b:
+            dt = dt_a * ((b_val - (prev_ov_start_b - 4.0)) / 4.0)
+        elif b_val <= ov_end_b:
+            dt = dt_a + (b_val - prev_ov_start_b) * slope
+        else:
+            dt = dt_b
+        ns = round(float(s_val) + dt, 8)
+        if need_tail_clamp and k == last_idx and ns >= max_s:
+            ns = round(max_s - 0.001, 8)
+        if 0.0 <= ns < max_s:
+            cand_a.append([ns, float(b_val)])
+    if (
+        len(cand_a) >= 2
+        and math.ceil(cand_a[0][1] - 1e-6) <= prev_ls
+        and _max_beat_from_warps(cand_a, max_s) >= (prev_ls + prev_dur_b - 0.05)
+        and all(
+            cand_a[k][0] < cand_a[k + 1][0] and cand_a[k][1] < cand_a[k + 1][1]
+            for k in range(len(cand_a) - 1)
+        )
+    ):
+        return cand_a
+    return None
 
 
 def solve_all_overlap_phases(
@@ -1012,9 +1144,9 @@ def solve_all_overlap_phases(
     - Densifies warp_markers (`step_beats=4..8`) on every slot.
     - Measures beat-onset cross-correlation lag in BOTH halves (`lag_1` in `[0, ov/2]` and
       `lag_2` in `[ov/2, ov]`) plus quarter-overlap sub-windows.
-    - Solves affine `(dt_start, dt_end)` warp corrections (shifting Track B or Track A's trailing
-      overlap if Track B sits at 0.0s), verifying `|lag_1| <= 15 ms`, `|lag_2| <= 15 ms`, and
-      `|lag_2 - lag_1| <= 15 ms`.
+    - Solves affine `(dt_start, dt_end)` warp corrections (shifting Track B with a smooth solo-body
+      recovery taper, or Track A's trailing overlap with boundary-safe clamps for exact-length and
+      `0.0s`-start clips), verifying `|lag_1| <= 15 ms`, `|lag_2| <= 15 ms`, and `|lag_2 - lag_1| <= 15 ms`.
     """
     if not isinstance(slots, list) or not slots:
         raise PocketError("solve_all_overlap_phases requires a nonempty list of slots")
@@ -1064,91 +1196,87 @@ def solve_all_overlap_phases(
 
         l1, g1, z1 = _measure_overlap_lag(pa, pb, prev_s, cur_s, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve)
         l2, g2, z2 = _measure_overlap_lag(pa, pb, prev_s, cur_s, arr_st, prev_st, half, half, tempo_bpm, tempo_curve)
-        base_score = z1 + z2
         pre_worst = l1 if abs(l1) >= abs(l2) else l2
         cur_s["pre_shift_lag_ms"] = round(float(pre_worst), 3)
         shifted_deck = None
 
-        need_shift = (
-            (abs(l1) > max_lag_ms and g1 >= 0.02)
-            or (abs(l2) > max_lag_ms and g2 >= 0.02)
-            or abs(l2 - l1) > max_lag_ms
-        )
-        if need_shift:
+        for _pass in range(2):
+            if _pass > 0:
+                l1, g1, z1 = _measure_overlap_lag(pa, pb, prev_s, cur_s, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve)
+                l2, g2, z2 = _measure_overlap_lag(pa, pb, prev_s, cur_s, arr_st, prev_st, half, half, tempo_bpm, tempo_curve)
+            need_shift = (
+                (abs(l1) > max_lag_ms and g1 >= 0.02)
+                or (abs(l2) > max_lag_ms and g2 >= 0.02)
+                or abs(l2 - l1) > max_lag_ms
+            )
+            if not need_shift:
+                break
+
+            base_score = z1 + z2
             ls_b = float(cur_s.get("loop_start_beat", 0.0))
             cur_dur_b = float(cur_s.get("duration_beats", float(cur_s["arr_end_beat"]) - arr_st))
             cur_wms = cur_s["warp_markers"]
             best_score = base_score
             best_choice: tuple[str, list[list[float]]] | None = None
             d1_s, d2_s = l1 / 1000.0, l2 / 1000.0
-            for sgn in (-1.0, +1.0):
-                for dt1, dt2 in ((sgn * d1_s, sgn * d2_s), (sgn * 0.5 * (d1_s + d2_s), sgn * 0.5 * (d1_s + d2_s))):
-                    cand_b = _apply_affine_overlap_shift(cur_wms, ls_b, cur_dur_b, ov, dt1, dt2, inf_b.duration - 0.005)
-                    if cand_b is not None:
-                        tw = dict(cur_s)
-                        tw["warp_markers"] = cand_b
-                        nl1, _ng1, nz1 = _measure_overlap_lag(
-                            pa, pb, prev_s, tw, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve
-                        )
-                        nl2, _ng2, nz2 = _measure_overlap_lag(
-                            pa, pb, prev_s, tw, arr_st, prev_st, half, half, tempo_bpm, tempo_curve
-                        )
-                        if (nz1 + nz2) > best_score + 0.02 and (abs(nl1) + abs(nl2)) <= (abs(l1) + abs(l2)) + 1e-6:
-                            best_score = nz1 + nz2
-                            best_choice = ("B", cand_b)
+            dt_candidates = [
+                (-d1_s, -d2_s),
+                (+d1_s, +d2_s),
+                (-0.5 * (d1_s + d2_s), -0.5 * (d1_s + d2_s)),
+                (+0.5 * (d1_s + d2_s), +0.5 * (d1_s + d2_s)),
+                (-d1_s, -d1_s),
+                (+d1_s, +d1_s),
+                (-d2_s, -d2_s),
+                (+d2_s, +d2_s),
+                (-d1_s, +d2_s),
+                (+d1_s, -d2_s),
+            ]
+            for dt1, dt2 in dt_candidates:
+                cand_b = _apply_affine_overlap_shift(cur_wms, ls_b, cur_dur_b, ov, dt1, dt2, inf_b.duration - 0.005)
+                if cand_b is not None:
+                    tw = dict(cur_s)
+                    tw["warp_markers"] = cand_b
+                    nl1, _ng1, nz1 = _measure_overlap_lag(
+                        pa, pb, prev_s, tw, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve
+                    )
+                    nl2, _ng2, nz2 = _measure_overlap_lag(
+                        pa, pb, prev_s, tw, arr_st, prev_st, half, half, tempo_bpm, tempo_curve
+                    )
+                    if (nz1 + nz2) > best_score + 0.02 and (abs(nl1) + abs(nl2)) <= (abs(l1) + abs(l2)) + 1e-6:
+                        best_score = nz1 + nz2
+                        best_choice = ("B", cand_b)
 
             if best_choice is None:
                 prev_ls = float(prev_s.get("loop_start_beat", 0.0))
                 prev_dur_b = float(prev_s.get("duration_beats", float(prev_s["arr_end_beat"]) - prev_st))
                 prev_ov_start_b = prev_ls + (arr_st - prev_st)
                 prev_wms = prev_s["warp_markers"]
-                for sgn in (-1.0, +1.0):
-                    for dt1, dt2 in ((sgn * d1_s, sgn * d2_s), (sgn * 0.5 * (d1_s + d2_s), sgn * 0.5 * (d1_s + d2_s))):
-                        slope = (dt2 - dt1) / max(1.0, 0.5 * ov)
-                        dt_a = dt1 - slope * (0.25 * ov)
-                        dt_b = dt2 + slope * (0.25 * ov)
-                        cand_a = []
-                        for s_val, b_val in prev_wms:
-                            if b_val < prev_ov_start_b - 4.0:
-                                dt = 0.0
-                            elif b_val < prev_ov_start_b:
-                                dt = dt_a * ((b_val - (prev_ov_start_b - 4.0)) / 4.0)
-                            elif b_val <= prev_ov_start_b + ov:
-                                dt = dt_a + (b_val - prev_ov_start_b) * slope
-                            else:
-                                dt = dt_b
-                            ns = round(float(s_val) + dt, 8)
-                            if 0.0 <= ns < inf_a.duration - 0.005:
-                                cand_a.append([ns, float(b_val)])
-                        if (
-                            len(cand_a) >= 2
-                            and math.ceil(cand_a[0][1] - 1e-6) <= prev_ls
-                            and _max_beat_from_warps(cand_a, inf_a.duration - 0.005) >= (prev_ls + prev_dur_b - 0.05)
-                            and all(
-                                cand_a[k][0] < cand_a[k + 1][0] and cand_a[k][1] < cand_a[k + 1][1]
-                                for k in range(len(cand_a) - 1)
-                            )
-                        ):
-                            twa = dict(prev_s)
-                            twa["warp_markers"] = cand_a
-                            nl1, _ng1, nz1 = _measure_overlap_lag(
-                                pa, pb, twa, cur_s, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve
-                            )
-                            nl2, _ng2, nz2 = _measure_overlap_lag(
-                                pa, pb, twa, cur_s, arr_st, prev_st, half, half, tempo_bpm, tempo_curve
-                            )
-                            if (nz1 + nz2) > best_score + 0.02 and (abs(nl1) + abs(nl2)) <= (abs(l1) + abs(l2)) + 1e-6:
-                                best_score = nz1 + nz2
-                                best_choice = ("A", cand_a)
+                for dt1, dt2 in dt_candidates:
+                    cand_a = _apply_trailing_overlap_shift_track_a(
+                        prev_wms, prev_ls, prev_dur_b, prev_ov_start_b, ov, dt1, dt2, inf_a.duration - 0.005
+                    )
+                    if cand_a is not None:
+                        twa = dict(prev_s)
+                        twa["warp_markers"] = cand_a
+                        nl1, _ng1, nz1 = _measure_overlap_lag(
+                            pa, pb, twa, cur_s, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve
+                        )
+                        nl2, _ng2, nz2 = _measure_overlap_lag(
+                            pa, pb, twa, cur_s, arr_st, prev_st, half, half, tempo_bpm, tempo_curve
+                        )
+                        if (nz1 + nz2) > best_score + 0.02 and (abs(nl1) + abs(nl2)) <= (abs(l1) + abs(l2)) + 1e-6:
+                            best_score = nz1 + nz2
+                            best_choice = ("A", cand_a)
 
-            if best_choice is not None:
-                who, new_wms = best_choice
-                shifted_deck = who
-                if who == "B":
-                    cur_s["warp_markers"] = new_wms
-                    cur_s["source_start_sec"] = round(_beat_to_sec_on_markers(ls_b, new_wms), 6)
-                else:
-                    prev_s["warp_markers"] = new_wms
+            if best_choice is None:
+                break
+            who, new_wms = best_choice
+            shifted_deck = who
+            if who == "B":
+                cur_s["warp_markers"] = new_wms
+                cur_s["source_start_sec"] = round(_beat_to_sec_on_markers(ls_b, new_wms), 6)
+            else:
+                prev_s["warp_markers"] = new_wms
 
         # Final two-endpoint + sub-window verification (IMP-30)
         fl1, _fg1, _fz1 = _measure_overlap_lag(
@@ -1579,6 +1707,7 @@ def set_build_als(
     loudness_mode: str = "manual",
     target_lufs_curve: list[float] | float | None = None,
     metric_mod_indices: list[int] | set[int] | None = None,
+    coupled_ramp_indices: list[int] | set[int] | None = None,
     bass_mono_hz: float | None = None,
     return_fx: dict | None = None,
     auto_subdivision_pivot: bool = True,
@@ -1616,6 +1745,15 @@ def set_build_als(
             if type(m_idx) is not int or m_idx < 1 or m_idx >= len(slots):
                 raise PocketError(f"metric_mod_indices entries must be slot indices in [1, {len(slots) - 1}]")
             mod_set.add(m_idx)
+
+    coupled_set: set[int] = set()
+    if coupled_ramp_indices is not None:
+        if not isinstance(coupled_ramp_indices, (list, tuple, set)):
+            raise PocketError("coupled_ramp_indices must be a list or set of slot indices")
+        for c_idx in coupled_ramp_indices:
+            if type(c_idx) is not int or c_idx < 1 or c_idx >= len(slots):
+                raise PocketError(f"coupled_ramp_indices entries must be slot indices in [1, {len(slots) - 1}]")
+            coupled_set.add(c_idx)
 
     # Pre-validate all slot and aux clip descriptors before creating output directory.
     pre_cur_end = 0.0
@@ -1692,7 +1830,7 @@ def set_build_als(
             if not (math.isfinite(t_b) and t_b >= 0.0 and math.isfinite(t_bpm) and 20.0 <= t_bpm <= 400.0):
                 raise PocketError("tempo_curve entries require beat >= 0 and bpm in [20, 400]")
             validated_tempo_curve.append((t_b, t_bpm))
-        _validate_tempo_curve_rules(slots, pre_slot_starts, float(tempo_bpm), validated_tempo_curve, mod_set)
+        _validate_tempo_curve_rules(slots, pre_slot_starts, float(tempo_bpm), validated_tempo_curve, mod_set, coupled_set)
 
     template_path = Path(template_als_path).expanduser().resolve()
     if not template_path.is_file():
@@ -2018,6 +2156,39 @@ def set_build_als(
                 vol_pts[prev_deck].extend(
                     [(max(start_b, sw - breath), 0.85), (sw, 0.0), (cur_end, 0.0)]
                 )
+        elif mode == "isolator_dub_wash":
+            # Rotary-isolator dub-wash genre bridge: strip Track A's low-end while swelling its
+            # isolated mids/highs into Return A Reverb + Return B Dotted-8th Delay, then cut dry
+            # Track A to 0.0 on the phrase downbeat so Track B emerges smoothly beneath the wet cloud.
+            sw = start_b + (swap_beats if swap_beats > 0 else 0.5 * overlap_prev)
+            swap_arr_beat = sw
+            breath = min(1.5, max(0.5, 0.20 * max(overlap_prev, 4.0)))
+            bloom = min(1.5, max(0.5, 0.20 * max(overlap_prev, 4.0)))
+            vol_pts[deck].extend(
+                [(max(0.0, start_b - 0.0625), 0.0), (sw, 0.0), (min(end_b, sw + bloom), 0.85)]
+            )
+            if fout_b > 0:
+                vol_pts[deck].extend([(end_b - fout_b, 0.85), (end_b, 0.0)])
+            else:
+                vol_pts[deck].append((end_b, 0.85))
+            hp_pts[deck].append((start_b, _DEFAULT_EQ8_HPF))
+            hi_pts[deck].append((start_b, 0.0))
+            if idx > 0 and overlap_prev > 0:
+                prev_deck = placed_slots[-1]["deck"]
+                wash_start = max(float(placed_slots[-1]["arr_start_beat"]), min(start_b, sw - min(16.0, max(4.0, overlap_prev))))
+                hp_pts[prev_deck].extend(
+                    [(max(0.0, wash_start - 0.0625), _DEFAULT_EQ8_HPF), (wash_start, _DEFAULT_EQ8_HPF), (sw, 360.0), (sw + 0.125, _DEFAULT_EQ8_HPF)]
+                )
+                rev_pts[prev_deck].extend(
+                    [(max(0.0, wash_start - 0.0625), 0.0), (wash_start, 0.0), (sw, 0.38), (sw + 0.125, 0.0)]
+                )
+                del_pts[prev_deck].extend(
+                    [(max(0.0, wash_start - 0.0625), 0.0), (wash_start, 0.0), (sw, 0.34), (sw + 0.125, 0.0)]
+                )
+                vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < max(start_b, sw - breath)]
+                vol_pts[prev_deck].extend(
+                    [(max(start_b, sw - breath), 0.85), (sw, 0.0), (cur_end, 0.0)]
+                )
         elif mode == "subdivision_pivot":
             b_mid = start_b + min(8.0, 0.5 * overlap_prev) if overlap_prev >= 8.0 else start_b + 0.5 * overlap_prev
             sw = start_b + (swap_beats if swap_beats > 0 else overlap_prev)
@@ -2163,6 +2334,11 @@ def set_build_als(
                 **slot_play_meta,
                 **({"median_locked_residual_ms": warp_resid_ms} if warp_resid_ms is not None else {}),
                 **({"top_key": slot_top_key, "tonal_confidence": slot_tonal_conf} if slot_top_key else {}),
+                **(
+                    {"dub_wash_cymbal_swell": float(slot["dub_wash_cymbal_swell"])}
+                    if slot.get("dub_wash_cymbal_swell") is not None
+                    else {}
+                ),
             }
         )
         cur_end = end_b
@@ -2451,7 +2627,7 @@ def set_build_als(
             )
             overlapping_pitched_mode = (
                 ov_end > ov_start
-                and mode not in ("hardcut", "stark", "chapter_breath", "melodic_cadence_handoff")
+                and mode not in ("hardcut", "stark", "chapter_breath", "melodic_cadence_handoff", "isolator_dub_wash")
             )
             audible_clash = bool(
                 overlapping_pitched_mode
