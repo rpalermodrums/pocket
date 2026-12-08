@@ -74,6 +74,10 @@
       "target": "docs/pipette.md"
     },
     {
+      "source": "docs/playable-materials.md",
+      "target": "docs/playable-materials.md"
+    },
+    {
       "source": "docs/practice-review.md",
       "target": "docs/practice-review.md"
     },
@@ -249,6 +253,9 @@
       "MIDI and sound": [
         {
           "MIDI & sound tools": "docs/midi.md"
+        },
+        {
+          "Playable sample zones": "docs/playable-materials.md"
         },
         {
           "What's supported": "docs/midi-capabilities.md"

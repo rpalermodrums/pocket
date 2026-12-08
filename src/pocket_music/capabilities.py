@@ -12,6 +12,13 @@ from .errors import PocketError
 
 # Public name, provider module, domain, operation, read-only, summary.
 PUBLIC_CAPABILITIES = (
+    ('sample_material_create', 'sample_material', 'sample', 'create', False, 'Retain exact source-frame zones, explicit pad bindings and editable sample triggers; no inferred pitches.'),
+    ('sample_material_query', 'sample_material', 'sample', 'query', True, 'Verify and inspect a source-bound sample material revision.'),
+    ('sample_material_transform', 'sample_material', 'sample', 'transform', False, 'Apply literal trigger edits while retaining exact source zones and parent revisions.'),
+    ('sample_material_replace_pattern', 'sample_material', 'sample', 'replace_pattern', False, 'Retain zones and original source bytes while publishing a new trigger revision.'),
+    ('playable_export', 'sample_material', 'sample', 'export', False, 'Prepare a new self-contained sample/MIDI package and explicit manual Ableton receiver settings; native playability remains unverified.'),
+    ('performance_import', 'performance', 'performance', 'import', False, 'Retain supplied MIDI take bytes, controls and explicit clock/coverage evidence without inferring performed history.'),
+    ('performance_extract', 'performance', 'performance', 'extract', False, 'Extract an attributed exact take selection without replacing its source or silently dropping controls.'),
     ('shuttle_build_bridge', 'shuttle', 'performance', 'build_bridge', False, 'Build the optional local Serato/FLX4 bridge without starting it.'),
     ('shuttle_prepare', 'shuttle', 'performance', 'prepare', False, 'Snapshot one local crate and prepare an unordered Whisker session.'),
     ('shuttle_observe', 'shuttle', 'performance', 'observe', True, 'Read fresh supported Serato state and actual master signal; no listening claim.'),
@@ -21,8 +28,14 @@ PUBLIC_CAPABILITIES = (
     ('request_status', 'artifact_store', 'artifact', 'status', True, 'Inspect request journals and retained artifact integrity without redispatching.'),
     ('material_import', 'material', 'material', 'import', False, 'Retain source bytes and project supported MIDI material.'),
     ('material_query', 'material', 'material', 'query', True, 'Bounded summaries, exact selections and semantic differences.'),
+    ('material_spell', 'material', 'material', 'spell', False, 'Batch-attach or update enharmonic written_pitch spellings on notes of an immutable material revision.'),
     ('material_sequence', 'material_sequence', 'material', 'sequence', False, 'Construct declared whole-clip note occurrences with retained parents and explicit clock/placement.'),
     ('material_structure', 'material_structure', 'material', 'structure', False, 'Attributed phrase and motif relationships bound to exact material revisions.'),
+    ('harmony_progression_create', 'harmony_progression', 'harmony', 'create', False, 'Create an immutable rational-time chord progression artifact on an arrangement_qn clock.'),
+    ('harmony_progression_edit', 'harmony_progression', 'harmony', 'edit', False, 'Edit a chord progression with span replacements, diatonic transposition, key regions, locks and parent lineage.'),
+    ('harmony_progression_query', 'harmony_progression', 'harmony', 'query', True, 'Query bounded summary, chord spans or key regions of a harmony progression revision.'),
+    ('harmony_progression_diff', 'harmony_progression', 'harmony', 'diff', True, 'Compare two harmony progression revisions on matching clocks and return piecewise-constant chord diffs.'),
+    ('harmony_voicing_propose', 'harmony_voicing', 'harmony', 'propose', False, 'Deterministically generate bounded voicing candidate materials alongside no_addition with transparent geometric metrics.'),
     ('midi_analyze', 'midi_analysis', 'midi', 'analyze', True, 'Symbolic statistics, declared-voice intervals and role gate relationships.'),
     ('midi_generate', 'midi_generate', 'midi', 'generate', False, 'Deterministic explicit patterns, alternatives and no addition.'),
     ('midi_develop', 'midi_develop', 'midi', 'develop', False, 'Bounded explicit motif repetitions and seeded endpoint alternatives through public providers.'),
@@ -32,8 +45,62 @@ PUBLIC_CAPABILITIES = (
     ('midi_timing_query', 'midi_timing_alternatives', 'midi', 'timing_query', True, 'Query bounded timing proofs after isolated public-edit replay without source audio or a model runtime.'),
     ('midi_lifecycle', 'midi_lifecycle', 'midi', 'lifecycle', False, 'Declared symbolic note/sustain/tail reservations; no receiver or allocation qualification.'),
     ('midi_transform', 'midi_edit', 'midi', 'transform', False, 'Literal notes, split/merge, selected edits, explicit grid/groove timing, dynamics and attributed revoicing with exact locks.'),
+    ('midi_reference_render', 'midi_reference_render', 'midi', 'reference_render', False, 'Deterministically render MIDI material to reference-timbre float64 WAV audio; never exact-source PCM or production audio.'),
+    ('midi_reference_compare', 'midi_reference_render', 'midi', 'reference_compare', False, 'Bind baseline and candidate MIDI reference renders to a question for browser A/B listening review.'),
     ('midi_export', 'midi_io', 'midi', 'export', False, 'SMF derivative with explicit fidelity, raw-event policy and optional exact CC1/CC11 steps.'),
     ('midi_expression_plan', 'midi_expression', 'expression', 'plan', False, 'Declared member-channel allocation and exact expression bytes; receiver setup remains unverified.'),
+    ('aural_build', 'aural_build', 'audio', 'aural_build', False, 'Create a portable time-indexed recording analysis at a fresh path.'),
+    ('aural_inspect', 'aural_store', 'audio', 'aural_inspect', True, 'Discover recording identity, evidence layers and temporal coverage.'),
+    ('aural_query', 'aural_store', 'audio', 'aural_query', True, 'Page through evidence overlapping an exact source-frame interval.'),
+    ('aural_detail', 'aural_store', 'audio', 'aural_detail', True, 'Open an original evidence document or record by JSON pointer.'),
+    ('aural_contrast', 'aural_tools', 'audio', 'aural_contrast', True, 'Compare measured broadband and band power across a cue in one recording.'),
+    ('aural_render_audit', 'aural_tools', 'audio', 'aural_render_audit', True, 'Strictly audit signal.window levels, silence spans and slot transitions without silent fallbacks.'),
+    ('aural_validate', 'aural_tools', 'audio', 'aural_validate', True, 'Check interchange integrity, coverage, coordinates and evidence links.'),
+    ('aural_handoff', 'aural_handoff', 'audio', 'aural_handoff', True, 'Measure a scored cue against aligned master and deck prints, or compare two renditions.'),
+    ('aural_handoff_batch', 'aural_handoff', 'audio', 'aural_handoff_batch', True, 'Evaluate multiple scored cues in one manifest while hashing each physical print once.'),
+    ('aural_live_read', 'aural_live', 'audio', 'aural_live_read', True, 'Tail committed signal windows and gaps on a provisional capture clock.'),
+    ('aural_live_seal', 'aural_live', 'audio', 'aural_live_seal', False, 'Bind a finished capture to verified audio and publish its AURAL edition.'),
+    ('aural_score_attach', 'aural_score', 'audio', 'aural_score_attach', False, 'Embed a source-bound performed and written score in a new AURAL edition.'),
+    ('aural_score_export', 'aural_score_export', 'audio', 'aural_score_export', False, 'Export the ensemble and each selected part to MIDI, ABC and MusicXML.'),
+    ('aural_passage_attach', 'aural_passages', 'audio', 'aural_passage_attach', False, 'Embed attributed, timed sung lines in a new AURAL edition.'),
+    ('aural_passage_search', 'aural_passages', 'audio', 'aural_passage_search', True, 'Find cited occurrences of a phrase in sung lyrics, listener feedback or annotations.'),
+    ('aural_enrich', 'aural_enrich', 'audio', 'aural_enrich', False, 'Create a child edition with scoped pitch, chord, acoustic changes, aligned stems and attributed annotations.'),
+    ('aural_tempo_summary', 'aural_drum_grid', 'audio', 'aural_tempo_summary', True, 'Summarize rhythm.tempo and cross-crop grid hypotheses without pooling incompatible counting families.'),
+    ('aural_cue_candidates', 'aural_drum_grid', 'audio', 'aural_cue_candidates', True, 'Rank evolving cue windows from AURAL or local audio with Beat-1 energy gates, spectral novelty, and optional harmonic fit.'),
+    ('compute_beat_locked_warps', 'aural_drum_grid', 'audio', 'compute_beat_locked_warps', True, 'Compute adaptive beat-locked Ableton warp markers from AURAL attack and tempo evidence.'),
+    ('compute_zero_phase_grid_lock', 'aural_drum_grid', 'audio', 'compute_zero_phase_grid_lock', True, 'Measure zero-phase Beat-1 downbeat origin and drift diagnostics on local audio.'),
+    ('aural_groove_feel', 'aural_drum_grid', 'audio', 'aural_groove_feel', True, 'Measure four_on_floor_score, high-band triplet_ratio, and brightness_db without automatic edits.'),
+    ('analyze_groove_feel_and_brightness', 'aural_drum_grid', 'audio', 'analyze_groove_feel_and_brightness', True, 'Measure four_on_floor_score, high-band triplet_ratio, and spectral brightness_db from audio or AURAL.'),
+    ('check_tempo_fold_sanity', 'aural_drum_grid', 'audio', 'check_tempo_fold_sanity', True, 'Check candidate BPM against 1b/2b/4b/8b percussive autocorrelation to detect 3:4 or 5:8 tempo folds.'),
+    ('detect_tempo_fold_autocorr', 'aural_drum_grid', 'audio', 'detect_tempo_fold_autocorr', True, 'Evaluate percussive autocorrelation across 0.75x, 1.0x, 1.333x, 1.5x, and 5:8 tempo fold ratios.'),
+    ('score_bar1_beat1_parity', 'aural_drum_grid', 'audio', 'score_bar1_beat1_parity', True, 'Score quarter-note rotations q in {0..3} and sub-sixteenth kick step-0 alignment.'),
+    ('verify_kick_step0_lock', 'aural_drum_grid', 'audio', 'verify_kick_step0_lock', True, 'Verify low-band (<=140 Hz) kick onset alignment at step 0 relative to Bar-1 Beat-1.'),
+    ('aural_layer_audit', 'aural_handoff', 'audio', 'aural_layer_audit', True, 'Audit host vs layer audio for sub-sixteenth phase lock, chroma clash, 300-3500 Hz crowding, and sub floor continuity.'),
+    ('aural_harmonic_compatibility', 'aural_harmony', 'audio', 'aural_harmonic_compatibility', True, 'Compare chroma pitch-class profiles and classify universal tonal-center relations between two AURAL editions.'),
+    ('aural_compare_editions', 'aural_compare', 'audio', 'aural_compare_editions', True, 'Time-aligned bar/slice comparison of two sibling AURAL editions across chord symbols, split-register chroma, spectral bands and optional melody masking.'),
+    ('aural_to_material', 'aural_bridge', 'audio', 'aural_to_material', False, 'Project verified AURAL score or layer evidence into immutable Pocket Core material, time-map, harmony progression and structure artifacts.'),
+    ('material_to_aural_score', 'aural_bridge', 'audio', 'material_to_aural_score', False, 'Attach a Pocket Core material, time-map and optional harmony progression to an unscored AURAL edition as a validated polyphonic score.'),
+    ('create_aural_record_bag', 'record_bag', 'selection', 'create_aural_bag', False, 'Create an immutable record bag enriched with verified AURAL measurements separate from listener verdicts.'),
+    ('cluster_groove_chapters', 'whisker', 'selection', 'cluster_groove_chapters', True, 'Cluster tracks into feel/brightness chapters and flag >25% subdivision_pivot transitions while preserving baseline order.'),
+    ('discover_external_tools', 'acquisition', 'acquisition', 'discover_tools', True, 'Discover optional yt-dlp, ffmpeg, ffprobe, and deno executables across PATH and standard bin directories.'),
+    ('inspect_dsp_capabilities', 'dsp_adapters', 'dsp', 'inspect_capabilities', True, 'Inspect local ffmpeg (libsoxr/librubberband), rubberband, optional pedalboard, and versioned DSP profiles.'),
+    ('discover_dsp_adapters', 'dsp_adapters', 'dsp', 'discover_adapters', True, 'Discover structured offline DSP adapter availability and versioned resampling/warping profiles.'),
+    ('list_dsp_profiles', 'dsp_adapters', 'dsp', 'list_profiles', True, 'List all versioned offline DSP profiles and current runtime availability.'),
+    ('resample_audio', 'dsp_adapters', 'dsp', 'resample_audio', False, 'Explicitly resample a local audio file to a fresh output_path using a versioned DSP profile.'),
+    ('warp_audio', 'dsp_adapters', 'dsp', 'warp_audio', False, 'Explicitly time-stretch a local audio file to a fresh output_path while preserving pitch.'),
+    ('quantized_pre_roll_beats', 'dsp_adapters', 'dsp', 'quantized_pre_roll_beats', True, 'Compute an exact integer-bar pre-roll beat offset so pre-warped slices preserve Bar-1 Beat-1 parity.'),
+    ('build_preroll_warp_markers', 'dsp_adapters', 'dsp', 'build_preroll_warp_markers', True, 'Generate dense warp markers anchored bit-exactly at pre_beats for pre-warped audio.'),
+    ('warp_slice_with_quantized_preroll', 'dsp_adapters', 'dsp', 'warp_slice_with_quantized_preroll', False, 'Pre-warp an audio slice to a fresh path with integer-bar pre-roll and dense explicit warp markers.'),
+    ('set_build_als', 'set_build_als', 'set', 'build_als', False, 'Build an offline Ableton Live .als set from a declarative spec with validated parent-anchored automation, EQ8 handoffs and breakdown-collision checks.'),
+    ('build_continuous_tempo_curve', 'set_build_als', 'set', 'build_continuous_tempo_curve', True, 'Build a piecewise-linear tempo curve with constant-BPM overlap plateaus and optional metric modulations.'),
+    ('solve_all_overlap_phases', 'set_build_als', 'set', 'solve_all_overlap_phases', True, 'Solve two-endpoint overlap phase and affine slope alignment across consecutive set slots.'),
+    ('verify_bar1_beat1_parity', 'set_build_als', 'set', 'verify_bar1_beat1_parity', True, 'Score Bar-1 Beat-1 quarter-note parity and step-0 kick lock for a set slot audio source.'),
+    ('prepare_pitch_locked_slot_media', 'set_build_als', 'set', 'prepare_pitch_locked_slot_media', False, 'Prepare pre-warped pitch-locked slot media with beat-quantized pre-roll and preserved Beat-1 warp markers.'),
+    ('set_audition_plan', 'set_audition', 'set', 'audition_plan', False, 'Extract transition audition windows from a build_manifest.json and emit a handoff batch manifest for Live exports or opt-in rough previews.'),
+    ('set_audition_review', 'set_audition', 'set', 'audition_review', False, 'Run single-hash multi-cue physical transition diagnostics and optional branch diffs while keeping human verdicts strictly separate.'),
+    ('stem_extract_eq', 'stem_isolation', 'audio', 'stem_extract_eq', False, 'Carve a clean stem via deterministic Mid/Side focus and Butterworth EQ with sealed acoustic receipts (zero-artifact default).'),
+    ('stem_model_inspect', 'stem_isolation', 'audio', 'stem_model_inspect', True, 'Inspect a local SAM Audio (strongly recommended) or custom stem-separation runtime and checkpoint offline.'),
+    ('stem_separate_sam', 'stem_isolation', 'audio', 'stem_separate_sam', False, 'Separate target and residual stems using Meta SAM Audio (recommended) or a custom local adapter with reconstruction auditing.'),
     ('audio_hypotheses', 'audio_hypotheses', 'audio', 'hypotheses', False, 'Retain exact local source frames and competing deterministic Peek evidence without transcription.'),
     ('audio_region_capture', 'audio_regions', 'audio', 'region_capture', False, 'Stream-verify a declared long PCM source and retain exact bounded crop bytes with original-frame mapping.'),
     ('audio_region_hypotheses', 'audio_region_analysis', 'audio', 'region_hypotheses', False, 'Compose explicit region capture and public analysis, retaining local evidence and exact original-frame mapping.'),
@@ -118,6 +185,60 @@ _UNAVAILABLE = (
 # These are semantic artifact families, distinct from the common handle envelope.
 # An empty return list means the operation returns ordinary versioned data only.
 _HANDLE_FAMILIES = {
+    'aural_build': (('pocket.audio-note-hypotheses/v1',), ('pocket.aural/v1',)),
+    'aural_inspect': ((), ()), 'aural_query': ((), ()), 'aural_detail': ((), ()),
+    'aural_contrast': ((), ()), 'aural_render_audit': ((), ()), 'aural_validate': ((), ()),
+    'aural_handoff': ((), ()), 'aural_handoff_batch': ((), ()), 'aural_live_read': ((), ()),
+    'aural_live_seal': ((), ('pocket.aural/v1',)),
+    'aural_score_attach': (('pocket.aural/v1', 'pocket.aural-score/v1'), ('pocket.aural/v1',)),
+    'aural_score_export': (('pocket.aural/v1',), ()),
+    'aural_passage_attach': (('pocket.aural/v1', 'pocket.aural-passages/v1'), ('pocket.aural/v1',)),
+    'aural_passage_search': (('pocket.aural/v1',), ()),
+    'aural_enrich': (('pocket.aural/v1',), ('pocket.aural/v1',)),
+    'aural_tempo_summary': ((), ()),
+    'aural_cue_candidates': ((), ()),
+    'compute_beat_locked_warps': ((), ()),
+    'compute_zero_phase_grid_lock': ((), ()),
+    'aural_groove_feel': ((), ()),
+    'analyze_groove_feel_and_brightness': ((), ()),
+    'check_tempo_fold_sanity': ((), ()),
+    'detect_tempo_fold_autocorr': ((), ()),
+    'score_bar1_beat1_parity': ((), ()),
+    'verify_kick_step0_lock': ((), ()),
+    'aural_layer_audit': ((), ()),
+    'aural_harmonic_compatibility': ((), ()),
+    'aural_compare_editions': (('pocket.aural/v1',), ()),
+    'aural_to_material': (('pocket.time-map/v1',), ('pocket.material/v1', 'pocket.time-map/v1', 'pocket.harmony-progression/v1', 'pocket.material-structure/v1')),
+    'material_to_aural_score': (('pocket.material/v1', 'pocket.time-map/v1', 'pocket.harmony-progression/v1', 'pocket.material-structure/v1'), ()),
+    'create_aural_record_bag': ([], ['pocket.record-bag-handle/v1']),
+    'cluster_groove_chapters': ((), ()),
+    'discover_external_tools': ((), ()),
+    'inspect_dsp_capabilities': ((), ()),
+    'discover_dsp_adapters': ((), ()),
+    'list_dsp_profiles': ((), ()),
+    'resample_audio': ((), ()),
+    'warp_audio': ((), ()),
+    'quantized_pre_roll_beats': ((), ()),
+    'build_preroll_warp_markers': ((), ()),
+    'warp_slice_with_quantized_preroll': ((), ()),
+    'set_build_als': ((), ('pocket.set-build/v1',)),
+    'build_continuous_tempo_curve': ((), ()),
+    'solve_all_overlap_phases': ((), ()),
+    'verify_bar1_beat1_parity': ((), ()),
+    'prepare_pitch_locked_slot_media': ((), ()),
+    'set_audition_plan': ((), ('pocket.set-audition-plan/v1',)),
+    'set_audition_review': ((), ('pocket.set-audition-review/v1',)),
+    'stem_extract_eq': ((), ('pocket.stem-extract/v1',)),
+    'stem_model_inspect': ((), ()),
+    'stem_separate_sam': ((), ('pocket.stem-separation/v1',)),
+    'sample_material_create': ([], ['pocket.sample-material/v1']),
+    'sample_material_query': (['pocket.sample-material/v1'], []),
+    'sample_material_transform': (['pocket.sample-material/v1'], ['pocket.sample-material/v1']),
+    'sample_material_replace_pattern': (['pocket.sample-material/v1'], ['pocket.sample-material/v1']),
+    'playable_export': (['pocket.sample-material/v1'], ['pocket.playable-package/v1']),
+    'performance_import': ([], ['pocket.performance-take/v1', 'pocket.material/v1']),
+    'performance_extract': (['pocket.performance-take/v1', 'pocket.sample-material/v1'],
+                            ['pocket.performance-extraction/v1', 'pocket.material/v1', 'pocket.sample-material/v1']),
     'shuttle_build_bridge': ([], []),
     'shuttle_prepare': ([], []),
     'shuttle_observe': ([], []),
@@ -127,9 +248,15 @@ _HANDLE_FAMILIES = {
     'request_status': ([], []),
     'material_import': ([], ['pocket.material/v1']),
     'material_query': (['pocket.material/v1'], []),
+    'material_spell': (['pocket.material/v1'], ['pocket.material/v1']),
     'material_sequence': (['pocket.material/v1'], ['pocket.material/v1', 'pocket.material-sequence/v1']),
     'material_structure': (['pocket.material/v1', 'pocket.material-structure/v1'], ['pocket.material-structure/v1']),
-    'midi_analyze': (['pocket.material/v1'], []),
+    'harmony_progression_create': (['pocket.time-map/v1', 'pocket.material/v1', 'pocket.material-structure/v1'], ['pocket.harmony-progression/v1']),
+    'harmony_progression_edit': (['pocket.harmony-progression/v1'], ['pocket.harmony-progression/v1']),
+    'harmony_progression_query': (['pocket.harmony-progression/v1'], []),
+    'harmony_progression_diff': (['pocket.harmony-progression/v1'], []),
+    'harmony_voicing_propose': (['pocket.harmony-progression/v1', 'pocket.material/v1'], ['pocket.harmony-voicing-proposals/v1', 'pocket.material/v1']),
+    'midi_analyze': (['pocket.material/v1', 'pocket.harmony-progression/v1'], []),
     'midi_generate': ([], ['pocket.material/v1']),
     'midi_develop': (['pocket.material/v1'], ['pocket.material/v1', 'pocket.motif-development/v1']),
     'midi_arrangement_develop': (['pocket.material-structure/v1'],
@@ -140,7 +267,9 @@ _HANDLE_FAMILIES = {
     'midi_timing_query': (['pocket.midi-timing-alternatives/v1'],
                           ['pocket.midi-timing-alternatives/v1', 'pocket.material/v1', 'pocket.edit/v1']),
     'midi_lifecycle': (['pocket.material/v1'], ['pocket.midi-lifecycle/v1']),
-    'midi_transform': (['pocket.material/v1'], ['pocket.material/v1', 'pocket.edit/v1']),
+    'midi_transform': (['pocket.material/v1', 'pocket.harmony-progression/v1'], ['pocket.material/v1', 'pocket.edit/v1']),
+    'midi_reference_render': (['pocket.material/v1', 'pocket.time-map/v1', 'pocket.audio-region-capture/v1', 'pocket.practice-render/v1'], ['pocket.midi-reference-render/v1', 'pocket.render-audio/v1']),
+    'midi_reference_compare': (['pocket.midi-reference-render/v1'], ['pocket.midi-reference-comparison/v1']),
     'midi_export': (['pocket.material/v1', 'pocket.curve/v1', 'pocket.midi-expression-plan/v1'],
                     ['pocket.smf-derivative/v1', 'pocket.midi-export/v1', 'pocket.material/v1']),
     'midi_expression_plan': (['pocket.material/v1', 'pocket.midi-lifecycle/v1'], ['pocket.midi-expression-plan/v1']),
@@ -176,10 +305,10 @@ _HANDLE_FAMILIES = {
     'practice_compare': (['pocket.practice-render/v1'], ['pocket.practice-comparison/v1']),
     'practice_envelope': (['pocket.practice-render/v1'], ['pocket.practice-envelope/v1', 'pocket.render-audio/v1']),
     'practice_compare_processed': (['pocket.practice-render/v1', 'pocket.practice-envelope/v1'], ['pocket.practice-processed-comparison/v1']),
-    'practice_feedback': (['pocket.practice-processed-comparison/v1', 'pocket.practice-envelope/v1', 'pocket.practice-comparison/v1', 'pocket.practice-revision-comparison/v1', 'pocket.practice-render/v1', 'pocket.practice-preview/v1'], ['pocket.practice-feedback/v1', 'pocket.practice-feedback/v2']),
-    'practice_query': (['pocket.practice-envelope/v1', 'pocket.practice-processed-comparison/v1', 'pocket.practice-render/v1', 'pocket.practice-comparison/v1', 'pocket.practice-revision-comparison/v1', 'pocket.practice-feedback/v1', 'pocket.practice-preview/v1', 'pocket.practice-feedback/v2'],
-                       ['pocket.practice-envelope/v1', 'pocket.practice-processed-comparison/v1', 'pocket.practice-render/v1', 'pocket.practice-comparison/v1', 'pocket.practice-revision-comparison/v1', 'pocket.practice-feedback/v1', 'pocket.practice-preview/v1', 'pocket.practice-feedback/v2']),
-    'practice_preview': (['pocket.practice-render/v1', 'pocket.practice-envelope/v1'], ['pocket.practice-preview/v1', 'pocket.practice-preview-audio/v1']),
+    'practice_feedback': (['pocket.practice-processed-comparison/v1', 'pocket.practice-envelope/v1', 'pocket.practice-comparison/v1', 'pocket.practice-revision-comparison/v1', 'pocket.midi-reference-comparison/v1', 'pocket.practice-render/v1', 'pocket.midi-reference-render/v1', 'pocket.practice-preview/v1'], ['pocket.practice-feedback/v1', 'pocket.practice-feedback/v2']),
+    'practice_query': (['pocket.practice-envelope/v1', 'pocket.practice-processed-comparison/v1', 'pocket.practice-render/v1', 'pocket.midi-reference-render/v1', 'pocket.practice-comparison/v1', 'pocket.practice-revision-comparison/v1', 'pocket.midi-reference-comparison/v1', 'pocket.practice-feedback/v1', 'pocket.practice-preview/v1', 'pocket.practice-feedback/v2'],
+                       ['pocket.practice-envelope/v1', 'pocket.practice-processed-comparison/v1', 'pocket.practice-render/v1', 'pocket.midi-reference-render/v1', 'pocket.practice-comparison/v1', 'pocket.practice-revision-comparison/v1', 'pocket.midi-reference-comparison/v1', 'pocket.practice-feedback/v1', 'pocket.practice-preview/v1', 'pocket.practice-feedback/v2']),
+    'practice_preview': (['pocket.practice-render/v1', 'pocket.practice-envelope/v1', 'pocket.midi-reference-render/v1'], ['pocket.practice-preview/v1', 'pocket.practice-preview-audio/v1']),
     'interpretation_create': (['pocket.musical-context/v1', 'pocket.musical-context/v2', 'pocket.audio-region-hypotheses/v1'], ['pocket.interpretation/v1']),
     'interpretation_query': (['pocket.interpretation/v1'], ['pocket.interpretation/v1']),
     'context_bind_interpretation': (['pocket.musical-context/v1', 'pocket.musical-context/v2', 'pocket.interpretation/v1'], ['pocket.musical-context/v2']),
@@ -247,6 +376,17 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
         prerequisites = []
         profile = None
         side_effects = [] if read_only else ['new_local_artifacts']
+        if module == 'sample_material':
+            profile = 'source-bound-sample-triggers/v1'
+            prerequisites = ['Exact local PCM WAV bytes/frame zones and declared key bindings; trigger keys do not declare musical pitch']
+            if name == 'playable_export':
+                prerequisites += ['Manual Drum Rack/Simpler setup and separate installed-host qualification; export does not load or play Live']
+        if module == 'performance':
+            profile = 'declared-midi-take/v1'
+            prerequisites = ['Supplied exact MIDI bytes, attributed evidence kind and explicit clip clock/coverage; no realtime recorder or gesture-history inference']
+        if name in ('playable_export', 'performance_import', 'performance_extract') and not mido:
+            status = 'unsupported'
+            prerequisites += ['Install the optional Pocket midi extra for SMF file I/O']
         if module in ('musical_context', 'practice_audio'):
             profile = 'authored-occurrences-exact-step/v1' if module == 'musical_context' else 'exact-pcm-occurrences/v1'
             prerequisites = ['Verified retained source regions and explicit authored coordinates; no model, instrument or DAW']
@@ -332,15 +472,156 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
             profile = 'live-12.4.5-supervised-ordinary-notes/v1'
             prerequisites = ['Exact bundled writer package, isolated prepared workspace, bound native observation, stopped 120 BPM/4/4 stock Operator fixture and explicit session supervision']
             side_effects += ['native_owned_clip_notes', 'workspace_revision_update', 'durable_host_lease']
-        if name == 'midi_export' and not mido:
+        if name == 'stem_extract_eq':
+            profile = 'deterministic-eq-ms-stem-carving/v1'
+            prerequisites = ['Local source audio file and fresh output_path; deterministic Mid/Side and Butterworth EQ carving with optional AURAL or direct-PCM transient snap']
+        if name in ('stem_model_inspect', 'stem_separate_sam'):
+            profile = 'sam_audio_v1/custom_subprocess_v1'
+            if name == 'stem_model_inspect':
+                prerequisites = ['Explicit local Python executable and checkpoint path (sam_audio_v1 runs isolated mlx_audio/PyTorch preflight probe; custom_subprocess_v1 requires custom_runner_path); offline only, no downloads or DAW']
+            else:
+                prerequisites = ['Explicit local Python executable, checkpoint path/SHA-256, fresh output_dir and source audio; isolated Metal/MLX preflight returns structured refusal on crash; optional trim_and_polish keeps raw stems untouched']
+            side_effects += ['owned_local_model_process']
+        if name == 'set_build_als':
+            profile = 'route-a-declarative-als-set/v1'
+            prerequisites = ['Existing template .als with Deck A (with template AudioClip) and Deck B AudioTracks, local audio sources, and fresh output_dir; runs offline Thread validation without overwriting']
+        elif name in ('build_continuous_tempo_curve', 'solve_all_overlap_phases', 'verify_bar1_beat1_parity', 'prepare_pitch_locked_slot_media'):
+            profile = 'route-a-declarative-als-set/v1'
+            prerequisites = (
+                ['Slot timing declarations, local source audio, and fresh output_dir; pre-warps with integer-bar pre-roll preserving Beat-1 warp markers']
+                if name == 'prepare_pitch_locked_slot_media'
+                else ['Declared slot specs or local audio sources; pure offline set-builder diagnostics without modifying templates or media']
+            )
+        if name == 'create_aural_record_bag':
+            profile = 'aural-enriched-record-bag/v1'
+            prerequisites = ['Tracks with optional verified local audio and .aural editions plus fresh output_dir; AURAL properties remain measurements separate from listening verdicts']
+        if name == 'cluster_groove_chapters':
+            profile = 'whisker-groove-chapters/v1'
+            prerequisites = ['Prepared track records with attributed profiles (four_on_floor_score, triplet_ratio, brightness_db); deterministic offline grouping preserving baseline order']
+        if name == 'discover_external_tools':
+            profile = 'local-tool-discovery/v1'
+            prerequisites = ['Scans PATH and standard macOS/Linux bin directories for yt-dlp, ffmpeg, ffprobe, and deno without executing subprocesses']
+        if module == 'dsp_adapters':
+            profile = 'versioned-offline-dsp-adapters/v1'
+            prerequisites = (
+                ['Local audio file and fresh output_path; ffmpeg (libsoxr/librubberband) or pure-NumPy catmull_rom_cubic/v1; never overwrites input']
+                if name in ('resample_audio', 'warp_audio', 'warp_slice_with_quantized_preroll')
+                else ['Inspects local ffmpeg/ffprobe/rubberband, optional pocket-music[dsp] pedalboard, or computes pure-NumPy/integer-bar pre-roll markers offline']
+            )
+        if name == 'set_audition_plan':
+            profile = 'pocket.set-build/v1'
+            prerequisites = ['Existing build_manifest.json (pocket.set-build/v1) and fresh output_dir; bind Live master/deck renders or opt into render_rough_preview (preview_only_not_live_dsp)']
+        if name == 'set_audition_review':
+            profile = 'pocket.set-audition-plan/v1'
+            prerequisites = ['Existing audition_plan.json (pocket.set-audition-plan/v1) with bound renders or rough preview and fresh output_dir; physical diagnostics never certify musical quality']
+        if name == 'aural_build':
+            profile = 'portable-aural-sqlite/v1'
+            prerequisites = ['Local audio source and fresh output_path; optional Peek JSONs, annotations, or pocket.audio-note-hypotheses/v1 handle; no downloads or DAW']
+        elif name in ('aural_inspect', 'aural_query', 'aural_detail', 'aural_contrast', 'aural_render_audit', 'aural_validate'):
+            profile = 'portable-aural-sqlite/v1'
+            prerequisites = ['Existing portable AURAL SQLite edition (.aural); read-only inspection without audio mutation']
+        elif name in ('aural_handoff', 'aural_handoff_batch'):
+            profile = 'aural-handoff-alignment/v1'
+            prerequisites = ['Aligned local master and deck WAV prints with explicit origin_frame/clock_id; aural_handoff_batch requires pocket.aural-handoff-manifest/v1; measurements remain separate from listening verdicts']
+        elif name == 'aural_live_read':
+            profile = 'aural-live-capture/v1'
+            prerequisites = ['Existing AURAL live capture journal; read-only tail on provisional capture clock']
+        elif name == 'aural_live_seal':
+            profile = 'aural-live-capture/v1'
+            prerequisites = ['Finished AURAL live journal containing captured PCM and fresh output_path; gapped streams require source_path covering the full clock']
+        elif name in ('aural_score_attach', 'aural_score_export'):
+            profile = 'pocket.aural-score/v1'
+            prerequisites = (
+                ['Existing AURAL edition, pocket.aural-score/v1 JSON matching source SHA-256, and fresh output_path']
+                if name == 'aural_score_attach'
+                else ['Existing scored AURAL edition and fresh output_dir; optional Pocket midi extra required for SMF export']
+            )
+        elif name == 'aural_passage_attach':
+            profile = 'pocket.aural-passages/v1'
+            prerequisites = ['Existing AURAL edition, pocket.aural-passages/v1 JSON matching source SHA-256, and fresh output_path']
+        elif name == 'aural_passage_search':
+            profile = 'portable-aural-sqlite/v1'
+            prerequisites = ['Existing AURAL edition with passage/annotation/feedback records; read-only text query']
+        elif name == 'aural_enrich':
+            profile = 'portable-aural-sqlite/v1'
+            prerequisites = ['Existing AURAL edition, matching source audio_path, fresh output_path, and at least one of analyze_master, stems_path, or annotations_path']
+        elif name == 'aural_tempo_summary':
+            profile = 'portable-aural-sqlite/v1'
+            prerequisites = ['Existing AURAL edition with rhythm.tempo/rhythm.drum_grid evidence; surfaces recommended_bpm and keeps counting families separate']
+        elif name == 'aural_cue_candidates':
+            profile = 'portable-aural-sqlite/v1'
+            prerequisites = ['Existing AURAL edition or local audio file; ranks evolving cue windows without authorizing automatic edits']
+        elif name in ('compute_beat_locked_warps', 'compute_zero_phase_grid_lock'):
+            profile = 'portable-aural-sqlite/v1'
+            prerequisites = ['Existing AURAL edition (compute_beat_locked_warps) or local audio with nominal_bpm; read-only warp/phase measurement']
+        elif name in ('aural_groove_feel', 'analyze_groove_feel_and_brightness', 'check_tempo_fold_sanity',
+                      'detect_tempo_fold_autocorr', 'score_bar1_beat1_parity', 'verify_kick_step0_lock'):
+            profile = 'portable-aural-sqlite/v1'
+            prerequisites = ['Local audio or AURAL edition; pure read-only groove-feel, tempo-fold, or Bar-1 Beat-1 parity measurement']
+        elif name == 'aural_layer_audit':
+            profile = 'aural-handoff-alignment/v1'
+            prerequisites = ['Matching-sample-rate local host and layer audio files; measures phase lock, chroma clash, mid crowding and sub floor without audio edits']
+        elif name == 'aural_harmonic_compatibility':
+            profile = 'portable-aural-sqlite/v1'
+            prerequisites = ['Two existing AURAL editions with harmony.chroma profiles; computes pitch-class relation hypotheses without key-label lock-in']
+        elif name == 'aural_compare_editions':
+            profile = 'portable-aural-sqlite/v1'
+            prerequisites = ['Two sibling AURAL editions sharing source geometry/time basis; optional hashed melody handle/edition; bare melody_audio_path refused']
+        elif name == 'aural_to_material':
+            profile = 'aural-core-bridge/v1'
+            prerequisites = ['Existing AURAL edition with embedded score or musical layers and store_root; projects immutable Core artifacts without editing audio']
+        elif name == 'material_to_aural_score':
+            profile = 'aural-core-bridge/v1'
+            prerequisites = ['Unscored AURAL edition, store_root, pocket.material/v1 and pocket.time-map/v1 handles, optional pocket.harmony-progression/v1, and fresh output_path']
+        if module in ('harmony_progression', 'harmony_voicing'):
+            profile = 'rational-harmony-progression/v1' if module == 'harmony_progression' else 'constraint-driven-voicing-proposals/v1'
+            prerequisites = (
+                ['Existing pocket.harmony-progression/v1 handles in store_root; read-only query/diff']
+                if read_only
+                else ['Valid arrangement_qn clock/time_map or pocket.harmony-progression/v1 parent, explicit rational spans/profiles, and attribution; voicing retains unchanged no_addition']
+            )
+        if name == 'material_spell':
+            profile = 'symbolic-enharmonic-spelling/v1'
+            prerequisites = ['Existing pocket.material/v1 handle or record, valid note_id/written_pitch spellings matching each MIDI pitch, and attribution']
+        if module == 'midi_reference_render':
+            profile = 'deterministic-reference-synth/v1'
+            prerequisites = (
+                ['Existing pocket.material/v1 and pocket.time-map/v1 handles at 22050/44100/48000 Hz; reference-timbre float64 WAV without clipping, never production audio']
+                if name == 'midi_reference_render'
+                else ['Baseline and 1..6 candidate pocket.midi-reference-render/v1 handles, question, and attribution; measurements and listening remain separate']
+            )
+        if name in ('midi_export', 'aural_score_export') and not mido:
             status, prerequisites = 'unsupported', ['Install the optional Pocket midi extra (file I/O only)']
         rows.append({'capability_id': f'pocket.{name}/v1', 'public_tool': name,
                      'provider': f'pocket_music.{module}.{name}', 'domain': area, 'operation': op,
                      'input_schema': f'pocket.{name}-input/v1',
                      'output_schema': {'validate_candidate_promotion': 'pocket.promotion-validation/v2',
-                                       'midi_timing_query': 'pocket.midi-timing-query/v1'}.get(
-                                           name, 'pocket.operation-receipt/v1'),
-                     'accepted_handles': (['pocket.artifact-handle/v1'] if _HANDLE_FAMILIES[name][0] or name == 'promote_candidate' else [])
+                                       'midi_timing_query': 'pocket.midi-timing-query/v1',
+                                       'set_build_als': 'pocket.set-build/v1',
+                                       'set_audition_plan': 'pocket.set-audition-plan/v1',
+                                       'set_audition_review': 'pocket.set-audition-review/v1',
+                                       'stem_extract_eq': 'pocket.stem-extract/v1',
+                                       'stem_model_inspect': 'pocket.stem-model-inspect/v1',
+                                       'stem_separate_sam': 'pocket.stem-separation/v1',
+                                       'aural_compare_editions': 'pocket.aural-compare/v1',
+                                       'aural_to_material': 'pocket.operation-receipt/v1',
+                                       'material_to_aural_score': 'pocket.material-to-aural-score/v1',
+                                       'analyze_groove_feel_and_brightness': 'pocket.aural-groove-feel/v1',
+                                       'check_tempo_fold_sanity': 'pocket.tempo-fold-check/v1',
+                                       'detect_tempo_fold_autocorr': 'pocket.tempo-fold-check/v1',
+                                       'score_bar1_beat1_parity': 'pocket.bar1-parity/v1',
+                                       'verify_kick_step0_lock': 'pocket.kick-step0-lock/v1',
+                                       'inspect_dsp_capabilities': 'pocket.dsp-capabilities/v1',
+                                       'discover_dsp_adapters': 'pocket.dsp-capabilities/v1',
+                                       'resample_audio': 'pocket.dsp-resample/v1',
+                                       'warp_audio': 'pocket.dsp-warp/v1',
+                                       'warp_slice_with_quantized_preroll': 'pocket.dsp-preroll-warp/v1',
+                                       'cluster_groove_chapters': 'pocket.whisker-groove-chapters/v1'}.get(
+                                           name, f"pocket.{name.replace('_', '-')}/v1" if name.startswith('aural_') else 'pocket.operation-receipt/v1'),
+                     **({'conditional_output_schemas': {'compare_manifest_path': 'pocket.aural-handoff-comparison/v1'}}
+                        if name == 'aural_handoff' else {}),
+                     'accepted_handles': (['pocket.artifact-handle/v1'] if
+                                          (_HANDLE_FAMILIES[name][0] and (not name.startswith('aural_') or name in ('aural_build', 'aural_to_material'))) or name == 'promote_candidate' else [])
                                          + (['pocket.set-handle/v1'] if name == 'material_import' else []),
                      'accepted_artifact_schemas': list(_HANDLE_FAMILIES[name][0]),
                      'returned_artifact_schemas': list(_HANDLE_FAMILIES[name][1]),
