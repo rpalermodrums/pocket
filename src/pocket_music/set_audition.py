@@ -25,6 +25,7 @@ REVIEW_SCHEMA = "pocket.set-audition-review/v1"
 HANDOFF_MANIFEST_SCHEMA = "pocket.aural-handoff-manifest/v1"
 _VALID_BAND_PROFILES = ("v1", "four_band")
 _VALID_STAGING_MODES = ("default", "open_master")
+_VALID_ENVELOPE_PROFILES = ("strict", "cohesive")
 _VALID_DSP_PROFILES = (
     "catmull_rom_cubic/v1",
     "libsoxr_28bit/v1",
@@ -823,13 +824,20 @@ def _apply_4band_slot_envelopes(
     stage_headroom: float = 0.85,
     in_has_explicit_mid: bool = False,
     out_has_explicit_mid: bool = False,
+    envelope_profile: str = "strict",
 ) -> np.ndarray:
-    """DJ-deck strict register-ownership 4-band choreography (IMP-23, IMP-28, IMP-32, IMP-34).
+    """DJ-deck register-ownership 4-band choreography (IMP-23, IMP-28, IMP-32, IMP-34).
 
-    Enforces strict single-owner Low (<150 Hz) and Mid/Lead (250-3200 Hz) at every instant:
-    non-owning deck holds Low cut and Mid attenuated (-14 dB ~ 0.20x), executing a clean
-    phrase-locked Bar-1 swap at the midpoint / swap beat.
+    - ``envelope_profile="strict"`` (default): strict zero-dry-overlap cuts on
+      ``melodic_cadence_handoff`` and ``isolator_dub_wash``, sharp dark-highs on
+      ``subdivision_pivot`` Bars 1-2.
+    - ``envelope_profile="cohesive"``: zero-hole equal-power (sin/cos) crossfades across all
+      overlap styles so Track A never drops out before Track B (or wet exhale tail) holds the floor.
     """
+    if envelope_profile not in _VALID_ENVELOPE_PROFILES:
+        raise PocketError(
+            f"Unsupported envelope_profile {envelope_profile!r}; expected one of {_VALID_ENVELOPE_PROFILES}"
+        )
     n = len(b_sub)
     if n == 0:
         return pcm
@@ -838,9 +846,11 @@ def _apply_4band_slot_envelopes(
     g_harm = np.ones(n, dtype=np.float64)
     g_tops = np.ones(n, dtype=np.float64)
 
-    # Non-owner mid gain (-14 dB = 0.20, or 0.56 if explicit -9 dB mid_gain_db already applied)
-    in_tuck = 0.56 if in_has_explicit_mid else 0.20
-    out_tuck = 0.56 if out_has_explicit_mid else 0.20
+    cohesive = envelope_profile == "cohesive"
+    # Non-owner mid gain (-14 dB = 0.20 strict / -10.5 dB = 0.30 cohesive, or 0.56 if explicit mid_gain_db applied)
+    base_tuck = 0.30 if cohesive else 0.20
+    in_tuck = 0.56 if in_has_explicit_mid else base_tuck
+    out_tuck = 0.56 if out_has_explicit_mid else base_tuck
 
     if _uses_4band_overlap(in_style, in_ov):
         m = b_sub < (s_start + in_ov)
@@ -848,44 +858,74 @@ def _apply_4band_slot_envelopes(
             p = np.clip((b_sub[m] - s_start) / max(in_ov, 1e-6), 0.0, 1.0)
             p_sw = float(np.clip(in_sw_rel / max(in_ov, 1e-6), 0.15, 0.90))
             if in_style in ("harmonic_weave", "rotary_groove_blend"):
-                # Incoming enters with Low cut & Mid tucked (-14 dB), Bar-1 swap at p_sw
-                g_tops[m] = _cos_fade_in(p, 0.0, min(0.28, p_sw * 0.6))
-                g_body[m] = _cos_fade_in(p, max(0.0, p_sw - 0.16), min(1.0, p_sw + 0.08))
-                g_sub[m] = _cos_fade_in(p, max(0.0, p_sw - 0.06), min(1.0, p_sw + 0.06))
-                g_harm[m] = in_tuck * _cos_fade_in(p, 0.0, 0.15) + (1.0 - in_tuck) * _cos_fade_in(
-                    p, max(0.0, p_sw - 0.06), min(1.0, p_sw + 0.06)
-                )
+                if cohesive:
+                    g_tops[m] = _cos_fade_in(p, 0.0, min(0.30, p_sw * 0.65))
+                    g_body[m] = _cos_fade_in(p, max(0.0, p_sw - 0.14), min(1.0, p_sw + 0.12))
+                    g_sub[m] = _cos_fade_in(p, max(0.0, p_sw - 0.07), min(1.0, p_sw + 0.07))
+                    g_harm[m] = in_tuck * _cos_fade_in(p, 0.0, 0.15) + (1.0 - in_tuck) * _cos_fade_in(
+                        p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.08)
+                    )
+                else:
+                    g_tops[m] = _cos_fade_in(p, 0.0, min(0.28, p_sw * 0.6))
+                    g_body[m] = _cos_fade_in(p, max(0.0, p_sw - 0.16), min(1.0, p_sw + 0.08))
+                    g_sub[m] = _cos_fade_in(p, max(0.0, p_sw - 0.06), min(1.0, p_sw + 0.06))
+                    g_harm[m] = in_tuck * _cos_fade_in(p, 0.0, 0.15) + (1.0 - in_tuck) * _cos_fade_in(
+                        p, max(0.0, p_sw - 0.06), min(1.0, p_sw + 0.06)
+                    )
             elif in_style == "stem_handoff":
-                g_tops[m] = _cos_fade_in(p, 0.0, min(0.25, p_sw * 0.5))
-                g_body[m] = _cos_fade_in(p, max(0.0, p_sw - 0.14), min(1.0, p_sw + 0.06))
-                g_sub[m] = _cos_fade_in(p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05))
-                g_harm[m] = in_tuck * _cos_fade_in(p, 0.0, 0.12) + (1.0 - in_tuck) * _cos_fade_in(
-                    p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05)
-                )
+                if cohesive:
+                    g_tops[m] = _cos_fade_in(p, 0.0, min(0.30, p_sw * 0.65))
+                    g_body[m] = _cos_fade_in(p, max(0.0, p_sw - 0.14), min(1.0, p_sw + 0.12))
+                    g_sub[m] = _cos_fade_in(p, max(0.0, p_sw - 0.07), min(1.0, p_sw + 0.07))
+                    g_harm[m] = in_tuck * _cos_fade_in(p, 0.0, 0.15) + (1.0 - in_tuck) * _cos_fade_in(
+                        p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.08)
+                    )
+                else:
+                    g_tops[m] = _cos_fade_in(p, 0.0, min(0.25, p_sw * 0.5))
+                    g_body[m] = _cos_fade_in(p, max(0.0, p_sw - 0.14), min(1.0, p_sw + 0.06))
+                    g_sub[m] = _cos_fade_in(p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05))
+                    g_harm[m] = in_tuck * _cos_fade_in(p, 0.0, 0.12) + (1.0 - in_tuck) * _cos_fade_in(
+                        p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05)
+                    )
             elif in_style == "subdivision_pivot":
-                # Bars 1-2 silent; Bars 3-4 Mid/Triplet only (Low=0); Bar 5 Beat 1 bass swap & full open
-                p_b3 = min(0.45, 8.0 / max(in_ov, 1.0)) if in_ov >= 16.0 else 0.40
-                p_exit = max(p_b3 + 0.15, p_sw)
-                w_b3 = _cos_fade_in(p, p_b3 - 0.03, p_b3 + 0.05)
-                w_sw = _cos_fade_in(p, p_exit - 0.04, min(1.0, p_exit + 0.03))
-                g_tops[m] = w_b3
-                g_harm[m] = w_b3
-                g_body[m] = 0.55 * w_b3 + 0.45 * w_sw
-                g_sub[m] = w_sw
+                if cohesive:
+                    p_b3 = min(0.45, 8.0 / max(in_ov, 1.0)) if in_ov >= 16.0 else 0.38
+                    w_b3 = _cos_fade_in(p, max(0.0, p_b3 - 0.06), min(1.0, p_b3 + 0.08))
+                    w_sw = _cos_fade_in(p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.08))
+                    g_tops[m] = w_b3
+                    g_harm[m] = 0.70 * w_b3 + 0.30 * w_sw
+                    g_body[m] = 0.60 * w_b3 + 0.40 * w_sw
+                    g_sub[m] = w_sw
+                else:
+                    p_b3 = min(0.45, 8.0 / max(in_ov, 1.0)) if in_ov >= 16.0 else 0.40
+                    p_exit = max(p_b3 + 0.15, p_sw)
+                    w_b3 = _cos_fade_in(p, p_b3 - 0.03, p_b3 + 0.05)
+                    w_sw = _cos_fade_in(p, p_exit - 0.04, min(1.0, p_exit + 0.03))
+                    g_tops[m] = w_b3
+                    g_harm[m] = w_b3
+                    g_body[m] = 0.55 * w_b3 + 0.45 * w_sw
+                    g_sub[m] = w_sw
             elif in_style == "melodic_cadence_handoff":
-                # Zero clashing pitched overlap across Sub/Body/Harm/Tops for slow/melodic distant-key pairs.
-                # Track B enters bit-pure on Beat 1 (p_sw) with a brief 0.5-beat micro-attack.
-                micro = min(0.04, 0.5 / max(in_ov, 1.0))
-                w_in = _cos_fade_in(p, max(0.0, p_sw - micro), min(1.0, p_sw + micro))
-                g_sub[m], g_body[m], g_harm[m], g_tops[m] = w_in, w_in, w_in, w_in
+                if cohesive:
+                    g_tops[m] = _cos_fade_in(p, max(0.0, p_sw - 0.16), min(1.0, p_sw + 0.04))
+                    g_harm[m] = _cos_fade_in(p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.08))
+                    g_body[m] = _cos_fade_in(p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.08))
+                    g_sub[m] = _cos_fade_in(p, max(0.0, p_sw - 0.04), min(1.0, p_sw + 0.04))
+                else:
+                    micro = min(0.04, 0.5 / max(in_ov, 1.0))
+                    w_in = _cos_fade_in(p, max(0.0, p_sw - micro), min(1.0, p_sw + micro))
+                    g_sub[m], g_body[m], g_harm[m], g_tops[m] = w_in, w_in, w_in, w_in
             elif in_style == "isolator_dub_wash":
-                # Track B stays silent while Track A's isolator wash builds, then blooms cleanly on p_sw
-                # underneath Track A's fading wet dub cloud (zero dry harmonic clash).
-                bloom = min(0.12, 1.5 / max(in_ov, 1.0))
-                w_in = _cos_fade_in(p, p_sw, min(1.0, p_sw + bloom))
-                g_sub[m], g_body[m], g_harm[m], g_tops[m] = w_in, w_in, w_in, w_in
+                if cohesive:
+                    g_tops[m] = _cos_fade_in(p, max(0.0, p_sw - 0.18), min(1.0, p_sw + 0.06))
+                    g_harm[m] = _cos_fade_in(p, max(0.0, p_sw - 0.14), min(1.0, p_sw + 0.08))
+                    g_body[m] = _cos_fade_in(p, max(0.0, p_sw - 0.10), min(1.0, p_sw + 0.08))
+                    g_sub[m] = _cos_fade_in(p, max(0.0, p_sw - 0.04), min(1.0, p_sw + 0.04))
+                else:
+                    bloom = min(0.12, 1.5 / max(in_ov, 1.0))
+                    w_in = _cos_fade_in(p, p_sw, min(1.0, p_sw + bloom))
+                    g_sub[m], g_body[m], g_harm[m], g_tops[m] = w_in, w_in, w_in, w_in
             elif in_style == "tight_hat_breakbeat":
-                # Bars 1-2 highs muffled (<=0.02); Bars 3-4 gentle preview (<=0.28); after swap opens to 1.0
                 p_b3 = min(0.45, 8.0 / max(in_ov, 1.0)) if in_ov >= 16.0 else 0.40
                 w_sw = _cos_fade_in(p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05))
                 g_tops[m] = 0.02 + 0.26 * _cos_fade_in(p, p_b3 - 0.04, p_b3 + 0.08) + 0.72 * w_sw
@@ -893,12 +933,21 @@ def _apply_4band_slot_envelopes(
                 g_sub[m] = w_sw
                 g_harm[m] = in_tuck * _cos_fade_in(p, 0.0, 0.15) + (1.0 - in_tuck) * w_sw
             else:  # chapter_breath / breakbeat_quick_blend
-                w = _cos_fade_in(p, 0.0, 0.30)
-                g_sub[m], g_body[m], g_harm[m], g_tops[m] = w, w, w, w
+                if cohesive:
+                    g_tops[m] = _cos_fade_in(p, 0.0, 0.28)
+                    g_body[m] = _cos_fade_in(p, max(0.0, p_sw - 0.12), min(1.0, p_sw + 0.08))
+                    g_sub[m] = _cos_fade_in(p, max(0.0, p_sw - 0.06), min(1.0, p_sw + 0.06))
+                    g_harm[m] = in_tuck * _cos_fade_in(p, 0.0, 0.15) + (1.0 - in_tuck) * _cos_fade_in(
+                        p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.08)
+                    )
+                else:
+                    w = _cos_fade_in(p, 0.0, 0.30)
+                    g_sub[m], g_body[m], g_harm[m], g_tops[m] = w, w, w, w
     elif in_style == "chapter_breath":
-        m = b_sub < (s_start + 0.5)
+        att_b = 0.25 if cohesive else 0.5
+        m = b_sub < (s_start + att_b)
         if np.any(m):
-            w = _cos_fade_in(b_sub[m] - s_start, 0.0, 0.5)
+            w = _cos_fade_in(b_sub[m] - s_start, 0.0, att_b)
             g_sub[m], g_body[m], g_harm[m], g_tops[m] = w, w, w, w
 
     if _uses_4band_overlap(out_style, out_ov):
@@ -908,51 +957,82 @@ def _apply_4band_slot_envelopes(
             p = np.clip((b_sub[m] - b_out0) / max(out_ov, 1e-6), 0.0, 1.0)
             p_sw = float(np.clip(out_sw_rel / max(out_ov, 1e-6), 0.15, 0.90))
             if out_style in ("harmonic_weave", "rotary_groove_blend"):
-                g_sub[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.06), min(1.0, p_sw + 0.06))
-                g_body[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.10), min(1.0, p_sw + 0.18))
-                # Pull Mid down cleanly at swap so incoming deck owns Mid, then fade out
-                g_harm[m] *= (
-                    out_tuck + (1.0 - out_tuck) * _cos_fade_out(p, max(0.0, p_sw - 0.06), min(1.0, p_sw + 0.06))
-                ) * _cos_fade_out(p, min(0.95, p_sw + 0.12), 1.0)
-                g_tops[m] *= _cos_fade_out(p, min(0.95, p_sw + 0.08), 1.0)
-            elif out_style == "stem_handoff":
-                g_sub[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05))
-                g_body[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.14))
-                g_harm[m] *= (
-                    out_tuck + (1.0 - out_tuck) * _cos_fade_out(p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05))
-                ) * _cos_fade_out(p, min(0.95, p_sw + 0.10), 1.0)
-                g_tops[m] *= _cos_fade_out(p, min(0.95, p_sw + 0.08), 1.0)
-            elif out_style == "subdivision_pivot":
-                # Bars 1-2: immediately darken highs (>2.8 kHz -> 0); Bar 5 Beat 1: complete exit across all bands.
-                # When mid-carve / harmonic clash is present, clear Track A harmonics before Track B enters Bars 3-4!
-                p_exit = max(0.55, p_sw)
-                p_b3 = min(0.45, 8.0 / max(out_ov, 1.0)) if out_ov >= 16.0 else 0.40
-                g_tops[m] *= 0.0
-                if out_has_explicit_mid:
-                    g_harm[m] *= _cos_fade_out(p, max(0.0, p_b3 - 0.12), max(0.05, p_b3))
+                if cohesive:
+                    g_sub[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.07), min(1.0, p_sw + 0.07))
+                    g_body[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.12), min(1.0, p_sw + 0.16))
+                    g_harm[m] *= (
+                        out_tuck + (1.0 - out_tuck) * _cos_fade_out(p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.08))
+                    ) * _cos_fade_out(p, min(0.95, p_sw + 0.12), 1.0)
+                    g_tops[m] *= _cos_fade_out(p, min(0.95, p_sw + 0.08), 1.0)
                 else:
-                    g_harm[m] *= 0.25 * _cos_fade_out(p, max(0.0, p_exit - 0.05), min(1.0, p_exit + 0.02))
-                w_exit = _cos_fade_out(p, max(0.0, p_exit - 0.04), min(1.0, p_exit + 0.02))
-                g_body[m] *= w_exit
-                g_sub[m] *= w_exit
+                    g_sub[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.06), min(1.0, p_sw + 0.06))
+                    g_body[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.10), min(1.0, p_sw + 0.18))
+                    g_harm[m] *= (
+                        out_tuck + (1.0 - out_tuck) * _cos_fade_out(p, max(0.0, p_sw - 0.06), min(1.0, p_sw + 0.06))
+                    ) * _cos_fade_out(p, min(0.95, p_sw + 0.12), 1.0)
+                    g_tops[m] *= _cos_fade_out(p, min(0.95, p_sw + 0.08), 1.0)
+            elif out_style == "stem_handoff":
+                if cohesive:
+                    g_sub[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.07), min(1.0, p_sw + 0.07))
+                    g_body[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.12), min(1.0, p_sw + 0.16))
+                    g_harm[m] *= (
+                        out_tuck + (1.0 - out_tuck) * _cos_fade_out(p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.08))
+                    ) * _cos_fade_out(p, min(0.95, p_sw + 0.12), 1.0)
+                    g_tops[m] *= _cos_fade_out(p, min(0.95, p_sw + 0.08), 1.0)
+                else:
+                    g_sub[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05))
+                    g_body[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.14))
+                    g_harm[m] *= (
+                        out_tuck + (1.0 - out_tuck) * _cos_fade_out(p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05))
+                    ) * _cos_fade_out(p, min(0.95, p_sw + 0.10), 1.0)
+                    g_tops[m] *= _cos_fade_out(p, min(0.95, p_sw + 0.08), 1.0)
+            elif out_style == "subdivision_pivot":
+                if cohesive:
+                    p_b3 = min(0.45, 8.0 / max(out_ov, 1.0)) if out_ov >= 16.0 else 0.38
+                    w_sw = _cos_fade_out(p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.10))
+                    g_tops[m] *= (0.45 + 0.55 * _cos_fade_out(p, 0.0, p_b3)) * _cos_fade_out(
+                        p, max(0.0, p_sw - 0.06), min(1.0, p_sw + 0.14)
+                    )
+                    g_harm[m] *= (0.40 + 0.60 * _cos_fade_out(p, max(0.0, p_b3 - 0.06), min(1.0, p_b3 + 0.06))) * w_sw
+                    g_body[m] *= w_sw
+                    g_sub[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.08))
+                else:
+                    p_exit = max(0.55, p_sw)
+                    p_b3 = min(0.45, 8.0 / max(out_ov, 1.0)) if out_ov >= 16.0 else 0.40
+                    g_tops[m] *= 0.0
+                    if out_has_explicit_mid:
+                        g_harm[m] *= _cos_fade_out(p, max(0.0, p_b3 - 0.12), max(0.05, p_b3))
+                    else:
+                        g_harm[m] *= 0.25 * _cos_fade_out(p, max(0.0, p_exit - 0.05), min(1.0, p_exit + 0.02))
+                    w_exit = _cos_fade_out(p, max(0.0, p_exit - 0.04), min(1.0, p_exit + 0.02))
+                    g_body[m] *= w_exit
+                    g_sub[m] *= w_exit
             elif out_style == "melodic_cadence_handoff":
-                # Track A holds 100% clean ownership through the end of its phrase, then exits all 4 bands
-                # smoothly over a tight cadence breath right into Beat 1 (p_sw) — zero polytonal overlap!
-                breath = min(0.14, 2.0 / max(out_ov, 1.0))
-                w_out = _cos_fade_out(p, max(0.0, p_sw - breath), min(1.0, p_sw + 0.01))
-                g_sub[m] *= w_out
-                g_body[m] *= w_out
-                g_harm[m] *= w_out
-                g_tops[m] *= w_out
+                if cohesive:
+                    g_sub[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.04), min(1.0, p_sw + 0.04))
+                    g_body[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.14))
+                    g_harm[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.16))
+                    g_tops[m] *= _cos_fade_out(p, max(0.0, p_sw), min(1.0, p_sw + 0.20))
+                else:
+                    breath = min(0.14, 2.0 / max(out_ov, 1.0))
+                    w_out = _cos_fade_out(p, max(0.0, p_sw - breath), min(1.0, p_sw + 0.01))
+                    g_sub[m] *= w_out
+                    g_body[m] *= w_out
+                    g_harm[m] *= w_out
+                    g_tops[m] *= w_out
             elif out_style == "isolator_dub_wash":
-                # Rotary isolator bass strip before p_sw: Sub pulls cleanly out early, Body thins progressively,
-                # while Harm/Tops feed the wet dub-wash send up to a crisp dry cut on Beat 1 (p_sw).
-                breath = min(0.14, 1.5 / max(out_ov, 1.0))
-                w_dry = _cos_fade_out(p, max(0.0, p_sw - breath), min(1.0, p_sw + 0.01))
-                g_sub[m] *= _cos_fade_out(p, 0.0, max(0.08, 0.45 * p_sw))
-                g_body[m] *= _cos_fade_out(p, max(0.0, 0.15 * p_sw), max(0.20, 0.85 * p_sw))
-                g_harm[m] *= w_dry
-                g_tops[m] *= w_dry
+                if cohesive:
+                    g_sub[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.28), min(1.0, p_sw + 0.02))
+                    g_body[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.14))
+                    g_harm[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.04), min(1.0, p_sw + 0.18))
+                    g_tops[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.04), min(1.0, p_sw + 0.18))
+                else:
+                    breath = min(0.14, 1.5 / max(out_ov, 1.0))
+                    w_dry = _cos_fade_out(p, max(0.0, p_sw - breath), min(1.0, p_sw + 0.01))
+                    g_sub[m] *= _cos_fade_out(p, 0.0, max(0.08, 0.45 * p_sw))
+                    g_body[m] *= _cos_fade_out(p, max(0.0, 0.15 * p_sw), max(0.20, 0.85 * p_sw))
+                    g_harm[m] *= w_dry
+                    g_tops[m] *= w_dry
             elif out_style == "tight_hat_breakbeat":
                 w_sw = _cos_fade_out(p, max(0.0, p_sw - 0.05), min(1.0, p_sw + 0.05))
                 g_sub[m] *= w_sw
@@ -960,11 +1040,27 @@ def _apply_4band_slot_envelopes(
                 g_harm[m] *= (out_tuck + (1.0 - out_tuck) * w_sw) * _cos_fade_out(p, min(0.95, p_sw + 0.10), 1.0)
                 g_tops[m] *= _cos_fade_out(p, min(0.95, p_sw + 0.05), 1.0)
             else:
-                w = _cos_fade_out(p, 0.20, 1.0)
-                g_sub[m] *= w
-                g_body[m] *= w
-                g_harm[m] *= w
-                g_tops[m] *= w
+                if cohesive:
+                    g_sub[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.06), min(1.0, p_sw + 0.06))
+                    g_body[m] *= _cos_fade_out(p, max(0.0, p_sw - 0.10), min(1.0, p_sw + 0.14))
+                    g_harm[m] *= (
+                        out_tuck + (1.0 - out_tuck) * _cos_fade_out(p, max(0.0, p_sw - 0.08), min(1.0, p_sw + 0.08))
+                    ) * _cos_fade_out(p, min(0.95, p_sw + 0.10), 1.0)
+                    g_tops[m] *= _cos_fade_out(p, min(0.95, p_sw + 0.08), 1.0)
+                else:
+                    w = _cos_fade_out(p, 0.20, 1.0)
+                    g_sub[m] *= w
+                    g_body[m] *= w
+                    g_harm[m] *= w
+                    g_tops[m] *= w
+    elif cohesive and out_style == "chapter_breath":
+        m = b_sub >= (s_end - 0.15)
+        if np.any(m):
+            w = _cos_fade_out(b_sub[m] - (s_end - 0.15), 0.0, 0.15)
+            g_sub[m] *= w
+            g_body[m] *= w
+            g_harm[m] *= w
+            g_tops[m] *= w
     elif fout_beats > 0.0:
         m = b_sub > (s_end - fout_beats)
         if np.any(m):
@@ -975,7 +1071,7 @@ def _apply_4band_slot_envelopes(
             g_tops[m] *= w
 
     in_end_b = s_start + (in_ov if _uses_4band_overlap(in_style, in_ov) else 1.0)
-    out_start_b = s_end - max(out_ov if _uses_4band_overlap(out_style, out_ov) else 0.0, fout_beats) - 1.0
+    out_start_b = s_end - max(out_ov if _uses_4band_overlap(out_style, out_ov) else (2.0 if cohesive else 0.0), fout_beats) - 1.0
 
     if in_end_b >= out_start_b:
         sub, body, harm, tops = _split_4bands(pcm, sr)
@@ -1295,13 +1391,20 @@ def _render_rough_preview_prints(
     sample_rate: int,
     *,
     dsp_profile: str | None = None,
+    envelope_profile: str | None = None,
 ) -> tuple[Path, dict[str, Path], list[dict]]:
     """Render warp-, cue-, and EQ-automation-accurate transition preview prints."""
     preview_dir.mkdir(parents=True, exist_ok=True)
+    eff_profile = str(envelope_profile or manifest.get("envelope_profile") or "strict")
+    if eff_profile not in _VALID_ENVELOPE_PROFILES:
+        raise PocketError(
+            f"Unsupported envelope_profile {eff_profile!r}; expected one of {_VALID_ENVELOPE_PROFILES}"
+        )
     pad_sec = 1.0
     pad_frames = round(pad_sec * sample_rate)
     base_bpm = float(manifest.get("tempo_bpm", 124.0))
     tempo_curve = manifest.get("tempo_curve")
+    opener_bloom_beats = float(manifest.get("opener_filter_bloom_beats", 0.0) or 0.0)
     slots = manifest.get("slots") or []
     aux_clips = manifest.get("aux_clips") or []
 
@@ -1354,7 +1457,12 @@ def _render_rough_preview_prints(
 
             aux_duck_specs = _aux_ducking_specs_for_slot(s_obj, aux_clips)
             pcm_pre_env = pcm_sub
-            if _uses_4band_overlap(mode if s_idx > 0 else None, in_ov) or _uses_4band_overlap(next_mode, out_ov):
+            use_4b = (
+                _uses_4band_overlap(mode if s_idx > 0 else None, in_ov)
+                or _uses_4band_overlap(next_mode, out_ov)
+                or (eff_profile == "cohesive" and (mode == "chapter_breath" or next_mode == "chapter_breath"))
+            )
+            if use_4b:
                 in_style = mode if (s_idx > 0 and mode in _FOUR_BAND_MODES) else None
                 out_style = next_mode if (next_slot is not None and next_mode in _FOUR_BAND_MODES) else None
                 pcm_sub = _apply_mid_carve(pcm_sub, b_sub, s_start, s_end, s_obj.get("mid_gain_db"), sample_rate)
@@ -1377,6 +1485,7 @@ def _render_rough_preview_prints(
                     stage_headroom=0.85,
                     in_has_explicit_mid=(s_obj.get("mid_gain_db") is not None),
                     out_has_explicit_mid=(s_obj.get("mid_gain_db") is not None),
+                    envelope_profile=eff_profile,
                 )
             else:
                 vol = np.full(len(b_sub), 0.85, dtype=np.float64)
@@ -1428,13 +1537,28 @@ def _render_rough_preview_prints(
                     pcm_sub = _apply_mid_carve(pcm_sub, b_sub, s_start, s_end, aux_duck_specs, sample_rate)
                 pcm_sub *= vol[:, None]
 
+            if s_idx == 0 and opener_bloom_beats > 0.5:
+                bm = b_sub < (s_start + opener_bloom_beats)
+                if int(np.sum(bm)) > 64:
+                    p_bl = np.clip((b_sub[bm] - s_start) / opener_bloom_beats, 0.0, 1.0)
+                    w_sub = 0.5 - 0.5 * np.cos(np.pi * np.clip((p_bl - 0.35) / 0.65, 0.0, 1.0))
+                    w_gain = (0.72 + 0.28 * (0.5 - 0.5 * np.cos(np.pi * p_bl))) * np.minimum(1.0, p_bl / 0.03)
+                    seg_op = pcm_sub[bm].astype(np.float64)
+                    low_op = sosfiltfilt(
+                        butter(3, min(180.0, sample_rate * 0.4), btype="lowpass", fs=sample_rate, output="sos"),
+                        seg_op,
+                        axis=0,
+                    )
+                    hi_op = seg_op - low_op
+                    pcm_sub[bm] = ((low_op * w_sub[:, None] + hi_op) * w_gain[:, None]).astype(pcm_sub.dtype)
+
             win_view = seg_map[deck][pad_frames : pad_frames + win_frames]
             win_view[mask] += pcm_sub
 
-            # Automatic rotary-isolator dub-wash wet cloud for isolator_dub_wash outgoing transitions
+            # Automatic outgoing wet clouds: isolator_dub_wash (always) plus cohesive cadence & chapter_breath tails
             if next_slot is not None and next_mode == "isolator_dub_wash" and out_ov > 0.0:
                 sw_out_b = float(next_slot.get("swap_arr_beat", float(next_slot["arr_start_beat"]) + out_sw_rel))
-                wash_b0 = max(s_start, sw_out_b - min(16.0, max(4.0, out_ov)))
+                wash_b0 = max(s_start, sw_out_b - min(12.0 if eff_profile == "cohesive" else 16.0, max(4.0, out_ov)))
                 w_mask = (b_sub >= wash_b0) & (b_sub <= sw_out_b)
                 if int(np.sum(w_mask)) > 64:
                     wi0_local = int(np.argmax(w_mask))
@@ -1443,11 +1567,49 @@ def _render_rough_preview_prints(
                     t_span_w = max(0.1, len(seg_wash) / float(sample_rate))
                     local_bpm_w = ((b_sub[wi1_local - 1] - b_sub[wi0_local]) / t_span_w) * 60.0
                     cym_lvl = float(next_slot.get("dub_wash_cymbal_swell", 0.0))
+                    is_amb = eff_profile == "cohesive" and bool(next_slot.get("free_time_unwarped"))
                     wash_wet = render_isolator_dub_wash_tail(
                         seg_wash,
                         local_bpm_w,
                         sample_rate,
+                        rev_lvl=0.52 if is_amb else (0.40 if eff_profile == "cohesive" else 0.36),
+                        dly_lvl=0.38 if is_amb else (0.34 if eff_profile == "cohesive" else 0.30),
+                        feedback=0.64 if is_amb else (0.56 if eff_profile == "cohesive" else 0.54),
+                        tail_sec=9.5 if is_amb else (7.2 if eff_profile == "cohesive" else 6.0),
                         cymbal_swell_lvl=cym_lvl,
+                    )
+                    global_indices = np.flatnonzero(mask)
+                    dst0 = pad_frames + int(global_indices[wi0_local])
+                    take = min(len(wash_wet), len(seg_map[deck]) - dst0)
+                    if take > 0:
+                        seg_map[deck][dst0 : dst0 + take] += wash_wet[:take]
+            elif eff_profile == "cohesive" and next_slot is not None and next_mode == "melodic_cadence_handoff" and out_ov >= 4.0:
+                sw_out_b = float(next_slot.get("swap_arr_beat", float(next_slot["arr_start_beat"]) + out_sw_rel))
+                wash_b0 = max(s_start, sw_out_b - 6.0)
+                w_mask = (b_sub >= wash_b0) & (b_sub <= sw_out_b)
+                if int(np.sum(w_mask)) > 64:
+                    wi0_local = int(np.argmax(w_mask))
+                    wi1_local = int(len(w_mask) - np.argmax(w_mask[::-1]))
+                    seg_wash = pcm_pre_env[wi0_local:wi1_local] * 0.65
+                    local_bpm_w = ((b_sub[wi1_local - 1] - b_sub[wi0_local]) / max(0.1, len(seg_wash) / float(sample_rate))) * 60.0
+                    wash_wet = render_isolator_dub_wash_tail(
+                        seg_wash, local_bpm_w, sample_rate, rev_lvl=0.28, dly_lvl=0.22, feedback=0.46, tail_sec=4.2
+                    )
+                    global_indices = np.flatnonzero(mask)
+                    dst0 = pad_frames + int(global_indices[wi0_local])
+                    take = min(len(wash_wet), len(seg_map[deck]) - dst0)
+                    if take > 0:
+                        seg_map[deck][dst0 : dst0 + take] += wash_wet[:take]
+            elif eff_profile == "cohesive" and next_slot is not None and next_mode == "chapter_breath":
+                wash_b0 = max(s_start, s_end - 6.0)
+                w_mask = (b_sub >= wash_b0) & (b_sub <= s_end)
+                if int(np.sum(w_mask)) > 64:
+                    wi0_local = int(np.argmax(w_mask))
+                    wi1_local = int(len(w_mask) - np.argmax(w_mask[::-1]))
+                    seg_wash = pcm_pre_env[wi0_local:wi1_local] * 0.78
+                    local_bpm_w = ((b_sub[wi1_local - 1] - b_sub[wi0_local]) / max(0.1, len(seg_wash) / float(sample_rate))) * 60.0
+                    wash_wet = render_isolator_dub_wash_tail(
+                        seg_wash, local_bpm_w, sample_rate, rev_lvl=0.42, dly_lvl=0.32, feedback=0.56, tail_sec=6.8
                     )
                     global_indices = np.flatnonzero(mask)
                     dst0 = pad_frames + int(global_indices[wi0_local])
@@ -1572,9 +1734,16 @@ def _render_full_set_print(
     *,
     staging_mode: str = "default",
     dsp_profile: str | None = None,
+    envelope_profile: str | None = None,
 ) -> dict:
     """IMP-24 & IMP-26: Render continuous full-set offline audition WAV with local-BPM send FX & open staging."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    eff_profile = str(envelope_profile or manifest.get("envelope_profile") or "strict")
+    if eff_profile not in _VALID_ENVELOPE_PROFILES:
+        raise PocketError(
+            f"Unsupported envelope_profile {eff_profile!r}; expected one of {_VALID_ENVELOPE_PROFILES}"
+        )
+    opener_bloom_beats = float(manifest.get("opener_filter_bloom_beats", 0.0) or 0.0)
     base_bpm = float(manifest.get("tempo_bpm", 124.0))
     tempo_curve = manifest.get("tempo_curve")
     total_beats = float(manifest["total_beats"])
@@ -1649,7 +1818,12 @@ def _render_full_set_print(
         aux_duck_specs = _aux_ducking_specs_for_slot(s_obj, aux_clips)
         if aux_duck_specs:
             pcm = _apply_mid_carve(pcm, b_sub, s_start, s_end, aux_duck_specs, sample_rate)
-        if _uses_4band_overlap(mode if idx > 0 else None, in_ov) or _uses_4band_overlap(next_mode, out_ov):
+        use_4b_full = (
+            _uses_4band_overlap(mode if idx > 0 else None, in_ov)
+            or _uses_4band_overlap(next_mode, out_ov)
+            or (eff_profile == "cohesive" and (mode == "chapter_breath" or next_mode == "chapter_breath"))
+        )
+        if use_4b_full:
             in_style = mode if (idx > 0 and mode in _FOUR_BAND_MODES) else None
             out_style = next_mode if (next_slot is not None and next_mode in _FOUR_BAND_MODES) else None
             shaped = _apply_4band_slot_envelopes(
@@ -1668,6 +1842,7 @@ def _render_full_set_print(
                 stage_headroom=0.72 if staging_mode == "open_master" else 0.85,
                 in_has_explicit_mid=(s_obj.get("mid_gain_db") is not None),
                 out_has_explicit_mid=(s_obj.get("mid_gain_db") is not None),
+                envelope_profile=eff_profile,
             )
         else:
             vol = np.full(len(b_sub), 0.72 if staging_mode == "open_master" else 0.85, dtype=np.float64)
@@ -1692,12 +1867,23 @@ def _render_full_set_print(
                 hpf_vec[b_sub >= sw_out] = _HANDOFF_HPF_HZ
             shaped = _apply_piecewise_hpf(pcm, hpf_vec, sample_rate) * vol[:, None]
 
+        if idx == 0 and opener_bloom_beats > 0.5:
+            bm = b_sub < (s_start + opener_bloom_beats)
+            if int(np.sum(bm)) > 64:
+                p_bl = np.clip((b_sub[bm] - s_start) / opener_bloom_beats, 0.0, 1.0)
+                w_sub = 0.5 - 0.5 * np.cos(np.pi * np.clip((p_bl - 0.35) / 0.65, 0.0, 1.0))
+                w_gain = (0.72 + 0.28 * (0.5 - 0.5 * np.cos(np.pi * p_bl))) * np.minimum(1.0, p_bl / 0.03)
+                seg_op = shaped[bm].astype(np.float64)
+                low_op = sosfiltfilt(butter(3, min(180.0, sample_rate * 0.4), btype="lowpass", fs=sample_rate, output="sos"), seg_op, axis=0)
+                hi_op = seg_op - low_op
+                shaped[bm] = ((low_op * w_sub[:, None] + hi_op) * w_gain[:, None]).astype(shaped.dtype)
+
         master[i0:i1] += shaped
 
-        # Automatic rotary-isolator dub-wash wet cloud for isolator_dub_wash outgoing transitions
+        # Automatic outgoing wet clouds: isolator_dub_wash (always) plus cohesive cadence & chapter_breath tails
         if next_slot is not None and next_mode == "isolator_dub_wash" and out_ov > 0.0:
             sw_out_b = float(next_slot.get("swap_arr_beat", float(next_slot["arr_start_beat"]) + out_sw_rel))
-            wash_b0 = max(s_start, sw_out_b - min(16.0, max(4.0, out_ov)))
+            wash_b0 = max(s_start, sw_out_b - min(12.0 if eff_profile == "cohesive" else 16.0, max(4.0, out_ov)))
             wi0 = int(np.searchsorted(b_vec, wash_b0, side="left"))
             wi1 = int(np.searchsorted(b_vec, sw_out_b, side="left"))
             if wi1 > wi0 + 64:
@@ -1708,10 +1894,15 @@ def _render_full_set_print(
                     t_span_w = max(0.1, len(seg_wash) / float(sample_rate))
                     local_bpm_w = ((sw_out_b - wash_b0) / t_span_w) * 60.0
                     cym_lvl = float(next_slot.get("dub_wash_cymbal_swell", 0.0))
+                    is_amb = eff_profile == "cohesive" and bool(next_slot.get("free_time_unwarped"))
                     wash_wet = render_isolator_dub_wash_tail(
                         seg_wash,
                         local_bpm_w,
                         sample_rate,
+                        rev_lvl=0.52 if is_amb else (0.40 if eff_profile == "cohesive" else 0.36),
+                        dly_lvl=0.38 if is_amb else (0.34 if eff_profile == "cohesive" else 0.30),
+                        feedback=0.64 if is_amb else (0.56 if eff_profile == "cohesive" else 0.54),
+                        tail_sec=9.5 if is_amb else (7.2 if eff_profile == "cohesive" else 6.0),
                         cymbal_swell_lvl=cym_lvl,
                     )
                     take = min(len(wash_wet), total_frames - wi0)
@@ -1726,6 +1917,53 @@ def _render_full_set_print(
                                 "local_bpm": round(local_bpm_w, 3),
                                 "delay_ms": round(0.75 * 60000.0 / max(local_bpm_w, 1.0), 3),
                                 "cymbal_swell_lvl": cym_lvl,
+                            }
+                        )
+        elif eff_profile == "cohesive" and next_slot is not None and next_mode == "melodic_cadence_handoff" and out_ov >= 4.0:
+            sw_out_b = float(next_slot.get("swap_arr_beat", float(next_slot["arr_start_beat"]) + out_sw_rel))
+            wash_b0 = max(s_start, sw_out_b - 6.0)
+            wi0 = int(np.searchsorted(b_vec, wash_b0, side="left"))
+            wi1 = int(np.searchsorted(b_vec, sw_out_b, side="left"))
+            if wi1 > wi0 + 64:
+                seg_wash = pcm[max(0, wi0 - i0) : max(0, wi1 - i0)] * 0.65
+                if len(seg_wash) > 64:
+                    local_bpm_w = ((sw_out_b - wash_b0) / max(0.1, len(seg_wash) / float(sample_rate))) * 60.0
+                    wash_wet = render_isolator_dub_wash_tail(
+                        seg_wash, local_bpm_w, sample_rate, rev_lvl=0.28, dly_lvl=0.22, feedback=0.46, tail_sec=4.2
+                    )
+                    take = min(len(wash_wet), total_frames - wi0)
+                    if take > 0:
+                        master[wi0 : wi0 + take] += wash_wet[:take]
+                        dub_fx_events.append(
+                            {
+                                "slot_index": idx + 1,
+                                "kind": "cohesive_cadence_tail",
+                                "arr_start_beat": round(wash_b0, 4),
+                                "arr_end_beat": round(sw_out_b, 4),
+                                "local_bpm": round(local_bpm_w, 3),
+                            }
+                        )
+        elif eff_profile == "cohesive" and next_slot is not None and next_mode == "chapter_breath":
+            wash_b0 = max(s_start, s_end - 6.0)
+            wi0 = int(np.searchsorted(b_vec, wash_b0, side="left"))
+            wi1 = i1
+            if wi1 > wi0 + 64:
+                seg_wash = pcm[max(0, wi0 - i0) : max(0, wi1 - i0)] * 0.78
+                if len(seg_wash) > 64:
+                    local_bpm_w = ((s_end - wash_b0) / max(0.1, len(seg_wash) / float(sample_rate))) * 60.0
+                    wash_wet = render_isolator_dub_wash_tail(
+                        seg_wash, local_bpm_w, sample_rate, rev_lvl=0.42, dly_lvl=0.32, feedback=0.56, tail_sec=6.8
+                    )
+                    take = min(len(wash_wet), total_frames - wi0)
+                    if take > 0:
+                        master[wi0 : wi0 + take] += wash_wet[:take]
+                        dub_fx_events.append(
+                            {
+                                "slot_index": idx + 1,
+                                "kind": "cohesive_chapter_breath_tail",
+                                "arr_start_beat": round(wash_b0, 4),
+                                "arr_end_beat": round(s_end, 4),
+                                "local_bpm": round(local_bpm_w, 3),
                             }
                         )
 
@@ -1871,6 +2109,7 @@ def set_audition_plan(
     render_full_set: bool = False,
     staging_mode: str = "default",
     dsp_profile: str | None = None,
+    envelope_profile: str | None = None,
 ) -> dict:
     """Extract transition audition windows from a set_build_als manifest and emit a handoff batch plan."""
     m_path = Path(_text(build_manifest_path, "build_manifest_path")).expanduser().resolve()
@@ -1887,6 +2126,10 @@ def set_audition_plan(
         raise PocketError(f"Unsupported staging_mode {staging_mode!r}; expected one of {_VALID_STAGING_MODES}")
     if dsp_profile is not None and dsp_profile not in _VALID_DSP_PROFILES:
         raise PocketError(f"Unsupported dsp_profile {dsp_profile!r}; expected one of {_VALID_DSP_PROFILES}")
+    if envelope_profile is not None and envelope_profile not in _VALID_ENVELOPE_PROFILES:
+        raise PocketError(
+            f"Unsupported envelope_profile {envelope_profile!r}; expected one of {_VALID_ENVELOPE_PROFILES}"
+        )
     if type(pre_roll_beats) not in (int, float) or pre_roll_beats < 0.0:
         raise PocketError("pre_roll_beats must be >= 0")
     if type(post_roll_beats) not in (int, float) or post_roll_beats < 0.0:
@@ -2034,7 +2277,13 @@ def set_audition_plan(
         dsp_fidelity = "live_exported_prints"
     elif render_rough_preview:
         m_file, d_files, cues = _render_rough_preview_prints(
-            manifest, m_path.parent, transitions, out_dir / "rough_preview", sample_rate, dsp_profile=dsp_profile
+            manifest,
+            m_path.parent,
+            transitions,
+            out_dir / "rough_preview",
+            sample_rate,
+            dsp_profile=dsp_profile,
+            envelope_profile=envelope_profile,
         )
         handoff_doc = {
             "schema": HANDOFF_MANIFEST_SCHEMA,
@@ -2077,12 +2326,14 @@ def set_audition_plan(
             sample_rate,
             staging_mode=staging_mode,
             dsp_profile=dsp_profile,
+            envelope_profile=envelope_profile,
         )
         if full_set_info.get("pitch_preserved"):
             dsp_fidelity = "offline_dsp_librubberband_v1"
         elif dsp_profile is not None:
             dsp_fidelity = f"offline_dsp_{dsp_profile}"
 
+    eff_env_profile = str(envelope_profile or manifest.get("envelope_profile") or "strict")
     plan = {
         "schema": PLAN_SCHEMA,
         "build_manifest_path": str(m_path),
@@ -2093,6 +2344,7 @@ def set_audition_plan(
         "dsp_fidelity": dsp_fidelity,
         "dsp_profile": dsp_profile,
         "staging_mode": staging_mode,
+        "envelope_profile": eff_env_profile,
         "pre_roll_beats": float(pre_roll_beats),
         "post_roll_beats": float(post_roll_beats),
         "transition_count": len(transitions),
