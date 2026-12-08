@@ -20,13 +20,16 @@ from .record_bag import (
     _write_manifest,
     load_record_bag,
 )
-from .selection_types import BagHandle, PlanHandle, SetBrief
+from .selection_types import BagHandle, ChapterWaypoint, PlanHandle, SetBrief
 
 WORKSHOP_VERSION = '1.1.1'
 SETTINGS = frozenset({'warm_up', 'peak_time', 'after_hours', 'open'})
 DIRECTIONS = frozenset({'hold', 'lift', 'left_turn', 'explore'})
+HARMONIC_CHARACTERS = frozenset({'consonant', 'modal_jazz', 'monk_tension'})
+TEMPO_ARCS = frozenset({'climb', 'arch', 'monotonic_descent'})
 INTENT_KEYS = frozenset({'setting', 'direction', 'target_energy', 'tags', 'creativity',
-                         'max_stretch_percent', 'require_local_audio', 'avoid_track_ids', 'avoid_pairs'})
+                         'max_stretch_percent', 'require_local_audio', 'avoid_track_ids', 'avoid_pairs',
+                         'harmonic_character', 'target_bpm'})
 MAX_SEARCH_NODES = 2500
 
 
@@ -56,6 +59,59 @@ def _known_ids(value, ids, label):
     return list(value)
 
 
+def _attributed_bpm(track) -> float | None:
+    profile = track.get('profile') or {}
+    if profile.get('provenance') in ('user', 'agent_hypothesis', 'measured') and profile.get('bpm') is not None:
+        return float(profile['bpm'])
+    return None
+
+
+def _is_tempo_arc_valid(bpms: list[float | None], arc: str | None) -> bool:
+    if not arc:
+        return True
+    known = [b for b in bpms if b is not None]
+    if len(known) < 2:
+        return True
+    if arc == 'climb':
+        return all(a <= b + 1e-6 for a, b in pairwise(known))
+    if arc == 'monotonic_descent':
+        return all(a >= b - 1e-6 for a, b in pairwise(known))
+    if arc == 'arch':
+        descended = False
+        for a, b in pairwise(known):
+            if b < a - 1e-6:
+                descended = True
+            elif descended and b > a + 1e-6:
+                return False
+        return True
+    return False
+
+
+def _resolved_pins(brief: dict) -> tuple[dict[int, str], set[str], dict[str, str]]:
+    count = brief['track_count']
+    pinned: dict[int, str] = {}
+    unpinned_waypoints: set[str] = set()
+    waypoint_labels: dict[str, str] = {}
+    if brief.get('opener_track_id'):
+        pinned[0] = brief['opener_track_id']
+    if brief.get('closer_track_id'):
+        pinned[count - 1] = brief['closer_track_id']
+    for item in brief.get('chapter_waypoints') or []:
+        wp = {'track_id': item} if isinstance(item, str) else item
+        tid = wp['track_id']
+        if wp.get('label'):
+            waypoint_labels[tid] = wp['label']
+        if wp.get('position') is not None:
+            pinned[wp['position'] - 1] = tid
+        elif wp.get('route_progress') is not None:
+            slot = round(wp['route_progress'] * (count - 1)) if count > 1 else 0
+            pinned[slot] = tid
+        else:
+            unpinned_waypoints.add(tid)
+    unpinned_waypoints -= set(pinned.values())
+    return pinned, unpinned_waypoints, waypoint_labels
+
+
 def _brief(brief, tracks):
     if not isinstance(brief, dict) or set(brief) - set(SetBrief.__annotations__):
         raise PocketError('Brief must use the shared SetBrief fields')
@@ -71,21 +127,34 @@ def _brief(brief, tracks):
         raise PocketError('Unsupported set setting')
     if intent.get('setting') is not None and intent['setting'] != result['setting']:
         raise PocketError('Brief and intent settings conflict')
+    if result.get('harmonic_character') is not None and result['harmonic_character'] not in HARMONIC_CHARACTERS:
+        raise PocketError('Unsupported harmonic_character')
+    if intent.get('harmonic_character') is not None and intent['harmonic_character'] not in HARMONIC_CHARACTERS:
+        raise PocketError('Unsupported intent harmonic_character')
+    if (result.get('harmonic_character') is not None and intent.get('harmonic_character') is not None
+            and result['harmonic_character'] != intent['harmonic_character']):
+        raise PocketError('Brief and intent harmonic_character conflict')
     intent = {key: value for key, value in intent.items() if value is not None}
     result['intent'] = intent
     intent['setting'] = result['setting']
+    if result.get('harmonic_character') is not None:
+        intent['harmonic_character'] = result['harmonic_character']
     intent.setdefault('direction', 'explore')
     if intent['direction'] not in DIRECTIONS:
         raise PocketError('Unsupported intent direction')
     for key in ('target_energy', 'creativity'):
         if intent.get(key) is not None:
             _number(intent[key], key, 0, 1)
+    if intent.get('target_bpm') is not None:
+        _number(intent['target_bpm'], 'target_bpm', 20, 400)
     if intent.get('max_stretch_percent') is not None:
         _number(intent['max_stretch_percent'], 'max_stretch_percent', 0, 50)
     if intent.get('tags') is not None:
         _strings(intent['tags'], 'intent tags', maximum=100)
     if intent.get('require_local_audio') is not None and not isinstance(intent['require_local_audio'], bool):
         raise PocketError('require_local_audio must be a boolean')
+    if result.get('tempo_arc') is not None and result['tempo_arc'] not in TEMPO_ARCS:
+        raise PocketError('Unsupported tempo_arc')
     anchors = _known_ids(result.setdefault('anchor_track_ids', []), ids, 'anchor_track_ids')
     excluded = _known_ids(result.setdefault('excluded_track_ids', []), ids, 'excluded_track_ids')
     avoided = _known_ids(intent.setdefault('avoid_track_ids', []), ids, 'avoid_track_ids')
@@ -94,6 +163,52 @@ def _brief(brief, tracks):
     blocked = set(excluded) | set(avoided) | unavailable
     if set(anchors) & blocked:
         raise PocketError('An anchor is excluded, unavailable or lacks required local audio')
+
+    opener = result.get('opener_track_id')
+    closer = result.get('closer_track_id')
+    for label, tid in (('opener_track_id', opener), ('closer_track_id', closer)):
+        if tid is not None:
+            _text(tid, label, 200)
+            if tid not in ids:
+                raise PocketError(f'Unknown {label}: {tid}')
+            if tid in blocked:
+                raise PocketError(f'{label} is excluded, unavailable or lacks required local audio')
+    if opener is not None and closer is not None and opener == closer:
+        raise PocketError('opener_track_id and closer_track_id must be distinct')
+
+    waypoints_norm: list[dict] = []
+    if result.get('chapter_waypoints') is not None:
+        raw_wps = result['chapter_waypoints']
+        if not isinstance(raw_wps, list) or len(raw_wps) > 100:
+            raise PocketError('chapter_waypoints must be a list of at most 100 entries')
+        seen_wp: set[str] = set()
+        for item in raw_wps:
+            if isinstance(item, str):
+                wp = {'track_id': item}
+            elif isinstance(item, dict):
+                if set(item) - set(ChapterWaypoint.__annotations__):
+                    raise PocketError('Unsupported chapter_waypoints fields')
+                wp = deepcopy(item)
+            else:
+                raise PocketError('chapter_waypoints entries must be dictionaries or track IDs')
+            wtid = _text(wp.get('track_id'), 'chapter_waypoint track_id', 200)
+            if wtid not in ids:
+                raise PocketError(f'Unknown chapter_waypoint track_id: {wtid}')
+            if wtid in blocked:
+                raise PocketError(f'chapter_waypoint {wtid} is excluded, unavailable or lacks required local audio')
+            if wtid in seen_wp:
+                raise PocketError(f'Duplicate chapter_waypoint track_id: {wtid}')
+            seen_wp.add(wtid)
+            if wp.get('position') is not None and wp.get('route_progress') is not None:
+                raise PocketError('chapter_waypoint cannot specify both position and route_progress')
+            if wp.get('position') is not None:
+                _integer(wp['position'], 'chapter_waypoint position', 1, 100)
+            if wp.get('route_progress') is not None:
+                _number(wp['route_progress'], 'chapter_waypoint route_progress', 0, 1)
+            if wp.get('label') is not None:
+                _text(wp['label'], 'chapter_waypoint label', 200)
+            waypoints_norm.append(wp)
+
     eligible = [t for t in tracks if t['track_id'] not in blocked]
     if not eligible:
         raise PocketError('No eligible tracks remain')
@@ -108,19 +223,90 @@ def _brief(brief, tracks):
     _number(result['overlap_seconds'], 'overlap_seconds', 0, 300)
     if result.get('target_minutes') is not None:
         _number(result['target_minutes'], 'target_minutes', .1, 1440)
+
+    mandatory_ids = set(anchors) | ({opener} if opener else set()) | ({closer} if closer else set()) | {w['track_id'] for w in waypoints_norm}
+    min_count = max(len(mandatory_ids), 2 if (opener and closer) else 1)
     if 'track_count' in result:
         count = _integer(result['track_count'], 'track_count', 1, 100)
     elif result.get('target_minutes') is not None:
         durations = [d for t in eligible if (d := _full_duration(t)[0]) is not None]
         typical = median(durations) * result['performance_fraction'] if durations else 240.0
-        count = min(len(eligible), 100, max(len(anchors), 1,
+        count = min(len(eligible), 100, max(min_count,
                     math.ceil(result['target_minutes'] * 60 / max(30, typical - result['overlap_seconds']))))
     else:
-        count = min(len(eligible), max(12, len(anchors)))
+        count = min(len(eligible), max(12, min_count))
     _integer(count, 'track_count', 1, 100)
-    if count < len(anchors) or count > len(eligible):
-        raise PocketError('track_count cannot omit mandatory anchors or exceed eligible unique tracks')
+    if count < min_count or count > len(eligible):
+        raise PocketError('track_count cannot omit mandatory anchors/pins or exceed eligible unique tracks')
     result['track_count'] = count
+
+    # Resolve slot pins and validate all positional / anchor / tempo_arc conflicts before search.
+    pinned: dict[int, str] = {}
+    if opener is not None:
+        pinned[0] = opener
+    if closer is not None:
+        if (count - 1) in pinned and pinned[count - 1] != closer:
+            raise PocketError('opener_track_id and closer_track_id collide on the same slot')
+        pinned[count - 1] = closer
+    for wp in waypoints_norm:
+        slot = None
+        if wp.get('position') is not None:
+            if wp['position'] > count:
+                raise PocketError('chapter_waypoint position exceeds track_count')
+            slot = wp['position'] - 1
+        elif wp.get('route_progress') is not None:
+            slot = round(wp['route_progress'] * (count - 1)) if count > 1 else 0
+        if slot is not None:
+            existing = pinned.get(slot)
+            if existing is not None and existing != wp['track_id']:
+                raise PocketError(f'Conflicting pinned tracks at slot {slot + 1}')
+            if wp['track_id'] in pinned.values() and pinned.get(slot) != wp['track_id']:
+                raise PocketError(f'Track {wp["track_id"]} is pinned to multiple distinct slots')
+            pinned[slot] = wp['track_id']
+
+    # Validate anchor relative ordering against pinned slots and slot capacity.
+    pinned_anchor_slots = [(slot, anchors.index(tid)) for slot, tid in sorted(pinned.items()) if tid in anchors]
+    for (s1, a1), (s2, a2) in pairwise(pinned_anchor_slots):
+        if a1 > a2:
+            raise PocketError('Pinned opener/closer/chapter_waypoints conflict with anchor_track_ids ordering')
+        unpinned_between = [k for k in anchors[a1 + 1:a2] if k not in pinned.values()]
+        free_slots_between = sum(1 for s in range(s1 + 1, s2) if s not in pinned)
+        if len(unpinned_between) > free_slots_between:
+            raise PocketError('Insufficient unpinned slots between pinned anchors for anchor_track_ids')
+    if pinned_anchor_slots:
+        first_slot, first_a = pinned_anchor_slots[0]
+        if len([k for k in anchors[:first_a] if k not in pinned.values()]) > sum(1 for s in range(first_slot) if s not in pinned):
+            raise PocketError('Insufficient unpinned slots before first pinned anchor')
+        last_slot, last_a = pinned_anchor_slots[-1]
+        if len([k for k in anchors[last_a + 1:] if k not in pinned.values()]) > sum(1 for s in range(last_slot + 1, count) if s not in pinned):
+            raise PocketError('Insufficient unpinned slots after last pinned anchor')
+
+    by_id = {t['track_id']: t for t in eligible}
+    tempo_arc = result.get('tempo_arc')
+    if tempo_arc is not None:
+        pinned_bpms = [_attributed_bpm(by_id[pinned[idx]]) for idx in sorted(pinned)]
+        if not _is_tempo_arc_valid(pinned_bpms, tempo_arc):
+            raise PocketError(f'tempo_arc {tempo_arc!r} conflicts with pinned opener/closer/waypoint BPMs')
+        if count >= 2:
+            if tempo_arc == 'climb':
+                if opener is not None and (b_open := _attributed_bpm(by_id[opener])) is not None:
+                    after_ok = [t for t in eligible if t['track_id'] != opener and (_attributed_bpm(t) is None or _attributed_bpm(t) >= b_open - 1e-6)]
+                    if len(after_ok) < count - 1:
+                        raise PocketError('tempo_arc climb conflicts with opener BPM')
+                if closer is not None and (b_close := _attributed_bpm(by_id[closer])) is not None:
+                    before_ok = [t for t in eligible if t['track_id'] != closer and (_attributed_bpm(t) is None or _attributed_bpm(t) <= b_close + 1e-6)]
+                    if len(before_ok) < count - 1:
+                        raise PocketError('tempo_arc climb conflicts with closer BPM')
+            elif tempo_arc == 'monotonic_descent':
+                if opener is not None and (b_open := _attributed_bpm(by_id[opener])) is not None:
+                    after_ok = [t for t in eligible if t['track_id'] != opener and (_attributed_bpm(t) is None or _attributed_bpm(t) <= b_open + 1e-6)]
+                    if len(after_ok) < count - 1:
+                        raise PocketError('tempo_arc monotonic_descent conflicts with opener BPM')
+                if closer is not None and (b_close := _attributed_bpm(by_id[closer])) is not None:
+                    before_ok = [t for t in eligible if t['track_id'] != closer and (_attributed_bpm(t) is None or _attributed_bpm(t) >= b_close - 1e-6)]
+                    if len(before_ok) < count - 1:
+                        raise PocketError('tempo_arc monotonic_descent conflicts with closer BPM')
+
     return _canonical_brief_numbers(result), eligible
 
 
@@ -132,7 +318,22 @@ _ENERGY_CONTOURS = {
 }
 
 
-def _position_intent(intent, brief, position):
+def _arc_target_bpm(arc: str | None, progress: float, eligible_bpms: list[float] | None) -> float | None:
+    if not arc or not eligible_bpms:
+        return None
+    lo, hi = min(eligible_bpms), max(eligible_bpms)
+    if hi <= lo:
+        return None
+    if arc == 'climb':
+        return round(lo + progress * (hi - lo), 3)
+    if arc == 'monotonic_descent':
+        return round(hi - progress * (hi - lo), 3)
+    if arc == 'arch':
+        return round(lo + (1.0 - abs(2.0 * progress - 1.0)) * (hi - lo), 3)
+    return None
+
+
+def _position_intent(intent, brief, position, *, eligible_bpms: list[float] | None = None):
     resolved = deepcopy(intent)
     progress = position / (brief['track_count'] - 1) if brief['track_count'] > 1 else .5
     target = intent.get('target_energy')
@@ -146,9 +347,16 @@ def _position_intent(intent, brief, position):
         basis = 'pocket_slot_planning_preset'
     if target is not None:
         resolved['target_energy'] = target
-    return resolved, {'position': position + 1, 'route_progress': progress,
-                      'target_energy': target, 'basis': basis, 'setting': brief['setting'],
-                      'status': 'planning_intent_not_recording_measurement'}
+    target_bpm = _arc_target_bpm(brief.get('tempo_arc'), progress, eligible_bpms)
+    if target_bpm is not None and 'target_bpm' not in resolved:
+        resolved['target_bpm'] = target_bpm
+    target_evidence = {'position': position + 1, 'route_progress': progress,
+                       'target_energy': target, 'basis': basis, 'setting': brief['setting'],
+                       'status': 'planning_intent_not_recording_measurement'}
+    if target_bpm is not None:
+        target_evidence['target_bpm'] = target_bpm
+        target_evidence['tempo_arc'] = brief['tempo_arc']
+    return resolved, target_evidence
 
 
 def _ranking_provider():
@@ -163,6 +371,9 @@ def _full_duration(track):
     audio = track.get('audio', {}).get('identity')
     if audio:
         return audio['frames'] / audio['sample_rate'], 'identified_local_recording'
+    aural_src = (track.get('aural') or {}).get('source') or {}
+    if aural_src.get('frames') and aural_src.get('sample_rate'):
+        return aural_src['frames'] / aural_src['sample_rate'], 'identified_local_recording'
     return track.get('duration_seconds'), 'catalog_metadata' if track.get('duration_seconds') is not None else 'unknown'
 
 
@@ -203,11 +414,15 @@ def _canonical_brief_numbers(brief):
     """Normalize declared float fields in a copy; never rewrite sealed history."""
     result = deepcopy(brief)
     for record, keys in ((result, ('target_minutes', 'performance_fraction', 'overlap_seconds')),
-                         (result.get('intent', {}), ('target_energy', 'creativity', 'max_stretch_percent'))):
+                         (result.get('intent', {}), ('target_energy', 'creativity', 'max_stretch_percent', 'target_bpm'))):
         for key in keys:
             value = record.get(key)
             if type(value) in (int, float):
                 record[key] = float(value) if value else 0.0
+    if isinstance(result.get('chapter_waypoints'), list):
+        for wp in result['chapter_waypoints']:
+            if isinstance(wp, dict) and type(wp.get('route_progress')) in (int, float):
+                wp['route_progress'] = float(wp['route_progress']) if wp['route_progress'] else 0.0
     return result
 
 
@@ -268,15 +483,29 @@ def _feedback_effects(parent, bag_handle, brief):
 
 
 def _sequence_valid(sequence, eligible, brief, forbidden):
-    return (len(sequence) == brief['track_count'] and len(set(sequence)) == len(sequence)
+    if not (len(sequence) == brief['track_count'] and len(set(sequence)) == len(sequence)
             and set(sequence) <= set(eligible)
             and [key for key in sequence if key in brief['anchor_track_ids']] == brief['anchor_track_ids']
-            and not any((a, b) in forbidden for a, b in pairwise(sequence)))
+            and not any((a, b) in forbidden for a, b in pairwise(sequence))):
+        return False
+    pinned, unpinned_waypoints, _ = _resolved_pins(brief)
+    if any(sequence[idx] != tid for idx, tid in pinned.items()):
+        return False
+    if not unpinned_waypoints <= set(sequence):
+        return False
+    tempo_arc = brief.get('tempo_arc')
+    return not (tempo_arc and not _is_tempo_arc_valid([_attributed_bpm(eligible[k]) for k in sequence], tempo_arc))
 
 
 def _search(tracks, brief, intent, rng, forbidden, preferred_pairs, blocked_routes, rank, *, explore=True):
     ids = {t['track_id'] for t in tracks}
+    by_id = {t['track_id']: t for t in tracks}
     anchors, count = brief['anchor_track_ids'], brief['track_count']
+    pinned, unpinned_waypoints, _ = _resolved_pins(brief)
+    pinned_ids = set(pinned.values())
+    tempo_arc = brief.get('tempo_arc')
+    eligible_bpms = [b for t in tracks if (b := _attributed_bpm(t)) is not None]
+    bpm_span = (max(eligible_bpms) - min(eligible_bpms)) if len(eligible_bpms) >= 2 else 0.0
     nodes = 0
 
     def search(prefix):
@@ -284,41 +513,112 @@ def _search(tracks, brief, intent, rng, forbidden, preferred_pairs, blocked_rout
         nodes += 1
         if nodes > MAX_SEARCH_NODES:
             return None
-        if len(prefix) == count:
+        idx = len(prefix)
+        if idx == count:
             return tuple(prefix) if tuple(prefix) not in blocked_routes else None
         remaining_anchors = [key for key in anchors if key not in prefix]
-        remaining = count - len(prefix)
-        allowed = ids - set(prefix) - set(remaining_anchors[1:])
-        if remaining == len(remaining_anchors):
-            allowed &= {remaining_anchors[0]}
+        remaining = count - idx
         current = prefix[-1] if prefix else None
-        allowed = {key for key in allowed if (current, key) not in forbidden}
+
+        if idx in pinned:
+            pin_tid = pinned[idx]
+            if pin_tid in prefix or (current, pin_tid) in forbidden:
+                return None
+            if pin_tid in anchors and remaining_anchors and remaining_anchors[0] != pin_tid:
+                return None
+            allowed = {pin_tid}
+        else:
+            allowed = ids - set(prefix) - pinned_ids - set(remaining_anchors[1:])
+            if remaining_anchors and remaining_anchors[0] in pinned_ids:
+                allowed.discard(remaining_anchors[0])
+            unpinned_slots_left = sum(1 for s in range(idx, count) if s not in pinned)
+            unpinned_mandatory_left = {k for k in remaining_anchors if k not in pinned_ids} | (
+                unpinned_waypoints - set(prefix) - pinned_ids
+            )
+            if unpinned_slots_left < len(unpinned_mandatory_left):
+                return None
+            if unpinned_slots_left == len(unpinned_mandatory_left):
+                allowed &= unpinned_mandatory_left
+                if remaining_anchors and remaining_anchors[0] in allowed:
+                    # Preserve anchor relative ordering if it must be placed now vs non-anchor waypoint
+                    pass
+            # If a future pinned slot holds an anchor, ensure unpinned anchors before it have room and get placed.
+            next_pinned_anchor = next(
+                ((s, pinned[s]) for s in sorted(pinned) if s > idx and pinned[s] in anchors),
+                None,
+            )
+            if next_pinned_anchor is not None:
+                s_pin, pin_anchor = next_pinned_anchor
+                anchor_pos = remaining_anchors.index(pin_anchor)
+                unpinned_before_pin = [k for k in remaining_anchors[:anchor_pos] if k not in pinned_ids]
+                free_before_pin = sum(1 for s in range(idx, s_pin) if s not in pinned)
+                if free_before_pin < len(unpinned_before_pin):
+                    return None
+                if free_before_pin == len(unpinned_before_pin) and unpinned_before_pin:
+                    allowed &= {unpinned_before_pin[0]}
+            allowed = {key for key in allowed if (current, key) not in forbidden}
+
+        if tempo_arc:
+            prefix_bpms = [_attributed_bpm(by_id[k]) for k in prefix]
+            future_pinned_bpms = [
+                _attributed_bpm(by_id[pinned[s]])
+                for s in sorted(pinned)
+                if s > idx and _attributed_bpm(by_id[pinned[s]]) is not None
+            ]
+            arc_allowed = set()
+            for key in allowed:
+                cand_bpm = _attributed_bpm(by_id[key])
+                if not _is_tempo_arc_valid([*prefix_bpms, cand_bpm], tempo_arc):
+                    continue
+                if cand_bpm is not None and future_pinned_bpms:
+                    if tempo_arc == 'climb' and any(cand_bpm > fb + 1e-6 for fb in future_pinned_bpms):
+                        continue
+                    if tempo_arc == 'monotonic_descent' and any(cand_bpm < fb - 1e-6 for fb in future_pinned_bpms):
+                        continue
+                arc_allowed.add(key)
+            allowed = arc_allowed
+
         if not allowed:
             return None
         ranking_tracks = [t for t in tracks if t['track_id'] in allowed or t['track_id'] == current]
-        position_intent, _ = _position_intent(intent, brief, len(prefix))
+        position_intent, _ = _position_intent(intent, brief, idx, eligible_bpms=eligible_bpms)
         options = rank(ranking_tracks, current, played_ids=prefix, intent=position_intent, limit=min(128, len(allowed)))
         options = [o for o in options if o['track_id'] in allowed]
-        # Keep a mandatory next anchor in the frontier even if the normal top-K
-        # list omitted it. The provider still supplies its reasons and unknowns.
+        # Keep a mandatory next anchor or unpinned mandatory track in the frontier.
         if remaining_anchors and remaining_anchors[0] in allowed and not any(o['track_id'] == remaining_anchors[0] for o in options):
             anchor_tracks = [t for t in ranking_tracks if t['track_id'] in {current, remaining_anchors[0]}]
             options += rank(anchor_tracks, current, played_ids=prefix, intent=position_intent, limit=1)
+        for missing_id in sorted(allowed - {o['track_id'] for o in options}):
+            if missing_id in pinned_ids or missing_id in unpinned_waypoints:
+                extra_tracks = [t for t in ranking_tracks if t['track_id'] in {current, missing_id}]
+                options += rank(extra_tracks, current, played_ids=prefix, intent=position_intent, limit=1)
         # Preserve score differences. Variant one is a deterministic baseline;
         # later variants perturb only on the provider's small score scale.
         creativity = intent.get('creativity') if intent.get('creativity') is not None else .5
         score_scale = .004 + .035 * creativity ** 2 if explore and creativity > 0 else 0
+        prev_bpm = _attributed_bpm(by_id[current]) if current is not None else None
+        target_bpm = position_intent.get('target_bpm')
         ordered = []
         for option in options:
             score = option.get('score', 0)
             if not isinstance(score, (int, float)) or not math.isfinite(score):
                 raise PocketError('Ranking provider returned a nonfinite score')
-            bonus = .35 if (current, option['track_id']) in preferred_pairs else 0
-            if remaining_anchors and option['track_id'] == remaining_anchors[0] and remaining <= len(remaining_anchors) * 3:
+            tid = option['track_id']
+            bonus = .35 if (current, tid) in preferred_pairs else 0
+            if remaining_anchors and tid == remaining_anchors[0] and remaining <= len(remaining_anchors) * 3:
                 bonus += .2
+            if tempo_arc:
+                cand_bpm = _attributed_bpm(by_id[tid])
+                if cand_bpm is not None and target_bpm is not None and bpm_span > 0:
+                    bonus += 0.15 * max(0.0, 1.0 - abs(cand_bpm - target_bpm) / max(bpm_span, 10.0))
+                if (
+                    (tempo_arc == 'climb' and prev_bpm is not None and cand_bpm is not None and cand_bpm > prev_bpm + 1e-6)
+                    or (tempo_arc == 'monotonic_descent' and prev_bpm is not None and cand_bpm is not None and cand_bpm < prev_bpm - 1e-6)
+                ):
+                    bonus += 0.05
             perturbation = -math.log(-math.log(max(1e-12, min(1 - 1e-12, rng.random())))) * score_scale if score_scale else 0
             key = score + bonus + perturbation
-            ordered.append((key, option['track_id']))
+            ordered.append((key, tid))
         for _, key in sorted(ordered, key=lambda item: (-item[0], item[1])):
             if nodes >= MAX_SEARCH_NODES:
                 break
@@ -330,11 +630,12 @@ def _search(tracks, brief, intent, rng, forbidden, preferred_pairs, blocked_rout
     return search([]), nodes
 
 
-def _route(sequence, lookup, bag_handle, brief, intent, rank, index, seed, from_preference):
+def _route(sequence, lookup, bag_handle, brief, intent, rank, index, seed, from_preference, *, eligible_bpms=None):
+    _, _, waypoint_labels = _resolved_pins(brief)
     transitions, played = [], []
     for position, (a, b) in enumerate(pairwise(sequence), 1):
         played.append(a)
-        position_intent, target_evidence = _position_intent(intent, brief, position)
+        position_intent, target_evidence = _position_intent(intent, brief, position, eligible_bpms=eligible_bpms)
         options = rank([lookup[a], lookup[b]], a, played_ids=played, intent=position_intent, limit=1)
         option = next((o for o in options if o['track_id'] == b), None)
         if option is None:
@@ -346,12 +647,17 @@ def _route(sequence, lookup, bag_handle, brief, intent, rank, index, seed, from_
                             'tempo_options': deepcopy(option.get('tempo_options', [])),
                             'proposal': deepcopy(option.get('proposed_transition')),
                             'evidence': deepcopy(option.get('evidence')), 'status': 'proposal_not_auditioned'})
+    position_targets = []
+    for p, key in enumerate(sequence):
+        pt = dict(_position_intent(intent, brief, p, eligible_bpms=eligible_bpms)[1], track_id=key)
+        if key in waypoint_labels:
+            pt['chapter_label'] = waypoint_labels[key]
+        position_targets.append(pt)
     route = {'variant_index': index, 'track_ids': list(sequence), 'intent': intent,
              'tracks': [{'track_id': key, 'title': lookup[key]['title'], 'artists': lookup[key]['artists'],
                          'spotify_uri': lookup[key].get('spotify_uri')} for key in sequence],
              'transitions': transitions, 'duration': _durations(sequence, lookup, brief),
-             'position_targets': [dict(_position_intent(intent, brief, p)[1], track_id=key)
-                                  for p, key in enumerate(sequence)],
+             'position_targets': position_targets,
              'origin': ('preferred_ordering_retained' if from_preference else
                         'annotation_baseline' if index == 0 else 'seeded_exploration'),
              'seed': seed, 'status': 'musical_hypothesis_not_performance',
@@ -377,6 +683,7 @@ def plan_set_routes(bag_handle: BagHandle, brief: SetBrief, output_dir: str, *, 
     forbidden = {tuple(pair) for pair in normalized['avoid_pairs']} | avoided
     rank, ranking_version = _ranking_provider()
     lookup = {t['track_id']: t for t in eligible_tracks}
+    eligible_bpms = [b for t in eligible_tracks if (b := _attributed_bpm(t)) is not None]
     routes, used, searches = [], set(rejected), []
     preferred_routes = [s for s in preferred_routes if _sequence_valid(s, lookup, normalized, forbidden) and s not in rejected]
     for index in range(route_count):
@@ -400,7 +707,8 @@ def plan_set_routes(bag_handle: BagHandle, brief: SetBrief, output_dir: str, *, 
             continue
         if not _sequence_valid(sequence, lookup, normalized, forbidden) or sequence in used:
             raise PocketError('Internal route constraint failure; no plan published')
-        routes.append(_route(sequence, lookup, bag_handle, normalized, intent, rank, index, seed, from_preference))
+        routes.append(_route(sequence, lookup, bag_handle, normalized, intent, rank, index, seed, from_preference,
+                             eligible_bpms=eligible_bpms))
         used.add(sequence)
     if not routes:
         raise PocketError('Bounded search found no route meeting all constraints; reduce count or revise anchors/pairs')
