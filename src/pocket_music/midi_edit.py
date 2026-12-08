@@ -34,6 +34,11 @@ from .midi_groove import GROOVE_FIELDS, apply_groove
 _NEW_OPERATIONS = {
     'groove': GROOVE_FIELDS,
     'revoice': {'op', 'destinations', 'hypothesis', 'controller_timeline', 'pitch_expression'},
+    'replace_voicing': {
+        'op', 'clip_id', 'time_space', 'origin_arrangement_qn', 'span_qn',
+        'target_roles', 'protected_roles', 'notes', 'allow_empty_tacet',
+        'gate_boundary_policy', 'controller_timeline', 'hypothesis',
+    },
     'add': {'op', 'clip_id', 'notes', 'controller_timeline', 'time_space'},
     'split': {'op', 'offsets_qn', 'controller_timeline', 'time_space', 'articulation'},
     'merge': {'op', 'controller_timeline', 'time_space', 'articulation'},
@@ -154,7 +159,7 @@ def _validate_pitch(pitch):
 def _literal_note(value):
     fields = {'onset_qn', 'duration_qn', 'pitch', 'velocity', 'release_velocity',
               'channel', 'mute', 'voice_id', 'role_ref'}
-    if not isinstance(value, dict) or set(value) != fields:
+    if not isinstance(value, dict) or not (fields <= set(value) <= fields | {'written_pitch'}):
         raise PocketError('Literal note requires exactly the declared ordinary note fields')
     onset, gate = (_edit_rational(value[field], field) for field in ('onset_qn', 'duration_qn'))
     if gate <= 0:
@@ -173,9 +178,18 @@ def _literal_note(value):
         raise PocketError('Literal voice identity must be nonempty text')
     if value['role_ref'] is not None and not isinstance(value['role_ref'], str):
         raise PocketError('Literal role reference must be text or null')
-    return {**{key: copy.deepcopy(value[key]) for key in fields - {'onset_qn', 'duration_qn'}},
+    note = {**{key: copy.deepcopy(value[key]) for key in fields - {'onset_qn', 'duration_qn'}},
             'onset': {'space': 'clip_qn', **qn(onset)}, 'duration_qn': qn(gate),
             'expression_refs': [], 'source_binding': None, 'derived_from': []}
+    if 'written_pitch' in value:
+        from .harmony_model import validate_written_pitch
+        note['written_pitch'] = validate_written_pitch(
+            value['written_pitch'],
+            expected_midi=value['pitch']['midi_note'],
+            label='literal.written_pitch',
+            code='invalid_arguments',
+        )
+    return note
 
 
 def _construct_notes(operation, chosen, child, parent, operation_index, locked_fields, store_root):
@@ -267,6 +281,8 @@ def _construct_notes(operation, chosen, child, parent, operation_index, locked_f
             replacement = {**copy.deepcopy(first), 'id': note_id,
                 'duration_qn': qn(rational(last['onset']) + rational(last['duration_qn']) - rational(first['onset'])),
                 'source_binding': None, 'derived_from': lineage}
+            if any(note.get('written_pitch') != first.get('written_pitch') for note in ordered):
+                replacement.pop('written_pitch', None)
             additions.append((clip, replacement))
         removed = [note['id'] for note in chosen]
     for _, note in additions:
@@ -321,14 +337,23 @@ def _revoice_notes(operation, chosen, child, store_root):
     if not isinstance(destinations, list) or not 1 <= len(destinations) <= 4096:
         raise PocketError('Revoice requires 1–4096 exact note destinations')
     targets = {}
+    target_spellings = {}
     for destination in destinations:
-        if not isinstance(destination, dict) or set(destination) != {'note_id', 'pitch'}:
-            raise PocketError('Revoice destination requires exactly note_id and full pitch')
+        if not isinstance(destination, dict) or not ({'note_id', 'pitch'} <= set(destination) <= {'note_id', 'pitch', 'written_pitch'}):
+            raise PocketError('Revoice destination requires note_id, full pitch, and optional written_pitch')
         note_id = destination['note_id']
         if not isinstance(note_id, str) or not note_id or note_id in targets:
             raise PocketError('Revoice destination identities must be nonempty unique text')
         _validate_pitch(destination['pitch'])
         targets[note_id] = destination['pitch']
+        if 'written_pitch' in destination:
+            from .harmony_model import validate_written_pitch
+            target_spellings[note_id] = validate_written_pitch(
+                destination['written_pitch'],
+                expected_midi=destination['pitch']['midi_note'],
+                label='revoice.written_pitch',
+                code='invalid_arguments',
+            )
     if set(targets) != {note['id'] for note in chosen}:
         raise PocketError('Revoice destinations must exactly cover surviving selected original note IDs')
     owners = {key: clip for clip in child['clips'] for key in clip['note_ids']}
@@ -339,6 +364,10 @@ def _revoice_notes(operation, chosen, child, store_root):
         _duplicate_source(note, child, clip_events[owners[note['id']]['id']], events, verified_sources, store_root)
         before = copy.deepcopy(note['pitch'])
         note['pitch'] = copy.deepcopy(targets[note['id']])
+        if note['id'] in target_spellings:
+            note['written_pitch'] = copy.deepcopy(target_spellings[note['id']])
+        elif before != note['pitch']:
+            note.pop('written_pitch', None)
         changes.append({'note_id': note['id'], 'before': before, 'after': copy.deepcopy(note['pitch'])})
     return {'op': 'revoice', 'selected': len(chosen), 'changed': sum(row['before'] != row['after'] for row in changes),
             'destinations': changes, 'hypothesis': copy.deepcopy(hypothesis),
@@ -347,6 +376,237 @@ def _revoice_notes(operation, chosen, child, store_root):
             'controller_timeline': 'preserve_existing', 'native': 'not_performed',
             'listening': 'not_performed', 'audible_contour': 'not_inferred',
             'source_binding_validation': 'retained_hash_and_declared_lifecycle', 'source_reparse': 'not_performed'}
+
+
+def _resolve_clip_arrangement_origin(clip, origin_arrangement_qn):
+    origin = clip['origin']
+    if origin.get('space') == 'arrangement_qn':
+        if origin_arrangement_qn is not None:
+            raise PocketError(
+                'origin_arrangement_qn must be null when clip.origin already uses arrangement_qn',
+                code='invalid_arguments',
+            )
+        return rational(origin, 'clip origin')
+    if origin_arrangement_qn is None:
+        raise PocketError(
+            'phrase_qn clip requires explicit origin_arrangement_qn to align with arrangement_qn',
+            code='invalid_arguments',
+            hint='Supply origin_arrangement_qn for phrase_qn clips or use an arrangement_qn clip.',
+        )
+    return _edit_rational(origin_arrangement_qn, 'origin_arrangement_qn')
+
+
+def _validate_replace_voicing_hypothesis(hypothesis, store_root):
+    from .harmony_model import validate_attribution, validate_structured_chord, validate_technique_tags
+    from .harmony_progression import SCHEMA as PROG_SCHEMA, load_harmony_progression
+
+    required = {
+        'label', 'actor', 'actor_kind', 'statement', 'uncertainty',
+        'baseline_chord', 'proposed_chords', 'technique_tags', 'progression_ref',
+    }
+    if not isinstance(hypothesis, dict) or set(hypothesis.keys()) != required:
+        raise PocketError('replace_voicing requires a complete ReplaceVoicingHypothesis', code='invalid_arguments')
+    label = hypothesis['label']
+    if not isinstance(label, str) or not label.strip() or len(label) > 256:
+        raise PocketError('ReplaceVoicingHypothesis.label must be nonempty text within 256 chars', code='invalid_arguments')
+    attr = validate_attribution({k: hypothesis[k] for k in ('actor', 'actor_kind', 'statement', 'uncertainty')})
+    base_chord = (
+        validate_structured_chord(hypothesis['baseline_chord'], label='hypothesis.baseline_chord')
+        if hypothesis['baseline_chord'] is not None
+        else None
+    )
+    proposed = hypothesis['proposed_chords']
+    if not isinstance(proposed, list) or len(proposed) > 64:
+        raise PocketError('hypothesis.proposed_chords must be a list of 0..64 entries', code='invalid_arguments')
+    norm_proposed = []
+    for idx, entry in enumerate(proposed):
+        if not isinstance(entry, dict) or set(entry.keys()) != {'span_qn', 'chord'}:
+            raise PocketError(f'hypothesis.proposed_chords[{idx}] requires span_qn and chord', code='invalid_arguments')
+        sp = entry['span_qn']
+        if not isinstance(sp, list) or len(sp) != 2:
+            raise PocketError(f'hypothesis.proposed_chords[{idx}].span_qn requires [start, end]', code='invalid_arguments')
+        p0, p1 = _edit_rational(sp[0], 'proposed_chord start'), _edit_rational(sp[1], 'proposed_chord end')
+        if p0 < 0 or p1 <= p0:
+            raise PocketError(f'hypothesis.proposed_chords[{idx}].span_qn must satisfy 0 <= start < end', code='invalid_arguments')
+        norm_proposed.append({
+            'span_qn': [qn(p0), qn(p1)],
+            'chord': validate_structured_chord(entry['chord'], label=f'proposed_chords[{idx}].chord'),
+        })
+    tags = validate_technique_tags(hypothesis['technique_tags'], label='hypothesis.technique_tags')
+    prog_ref = hypothesis['progression_ref']
+    prog_sha = None
+    if prog_ref is not None:
+        if not isinstance(prog_ref, dict) or prog_ref.get('artifact_schema') != PROG_SCHEMA:
+            raise PocketError('hypothesis.progression_ref must be a pocket.harmony-progression/v1 handle or null', code='invalid_arguments')
+        prog_record = load_harmony_progression(prog_ref, store_root)
+        prog_sha = prog_record['revision_sha256']
+    return {
+        'label': label,
+        **attr,
+        'baseline_chord': base_chord,
+        'proposed_chords': norm_proposed,
+        'technique_tags': tags,
+        'progression_ref': copy.deepcopy(prog_ref),
+    }, prog_sha
+
+
+def _replace_voicing_notes(operation, claimed_notes, child, parent, operation_index, locked_fields, store_root):
+    if operation['controller_timeline'] != 'preserve_existing':
+        raise PocketError('replace_voicing requires controller_timeline=preserve_existing', code='invalid_arguments')
+    if operation['time_space'] not in ('clip_qn', 'arrangement_qn'):
+        raise PocketError('replace_voicing.time_space must be clip_qn or arrangement_qn', code='invalid_arguments')
+    if operation['gate_boundary_policy'] not in ('within_span', 'clip_bounds'):
+        raise PocketError('replace_voicing.gate_boundary_policy must be within_span or clip_bounds', code='invalid_arguments')
+    if not isinstance(operation['allow_empty_tacet'], bool):
+        raise PocketError('replace_voicing.allow_empty_tacet must be boolean', code='invalid_arguments')
+    if not isinstance(operation['clip_id'], str):
+        raise PocketError('replace_voicing requires an exact clip_id', code='invalid_arguments')
+    clips = [clip for clip in child['clips'] if clip['id'] == operation['clip_id']]
+    if len(clips) != 1:
+        raise PocketError('replace_voicing clip_id does not resolve exactly', code='invalid_arguments')
+    clip = clips[0]
+
+    target_roles = operation['target_roles']
+    protected_roles = operation['protected_roles']
+    if (not isinstance(target_roles, list) or not target_roles or any(not isinstance(r, str) or not r for r in target_roles)):
+        raise PocketError('replace_voicing.target_roles must be a nonempty list of role names', code='invalid_arguments')
+    if (not isinstance(protected_roles, list) or any(not isinstance(r, str) or not r for r in protected_roles)):
+        raise PocketError('replace_voicing.protected_roles must be a list of role names', code='invalid_arguments')
+    target_set, protected_set = set(target_roles), set(protected_roles)
+    if target_set & protected_set:
+        raise PocketError('replace_voicing target_roles and protected_roles must be disjoint', code='invalid_arguments')
+
+    raw_span = operation['span_qn']
+    if not isinstance(raw_span, list) or len(raw_span) != 2:
+        raise PocketError('replace_voicing.span_qn requires [start_qn, end_qn]', code='invalid_arguments')
+    s0, s1 = _edit_rational(raw_span[0], 'span_qn[0]'), _edit_rational(raw_span[1], 'span_qn[1]')
+    if s1 <= s0:
+        raise PocketError('replace_voicing.span_qn must satisfy start_qn < end_qn', code='invalid_arguments')
+
+    clip_length = rational(clip['length_qn'])
+    if operation['time_space'] == 'arrangement_qn':
+        arr_origin = _resolve_clip_arrangement_origin(clip, operation['origin_arrangement_qn'])
+        clip_s0, clip_s1 = s0 - arr_origin, s1 - arr_origin
+        arr_s0, arr_s1 = s0, s1
+    else:
+        clip_s0, clip_s1 = s0, s1
+        if clip['origin'].get('space') == 'arrangement_qn' or operation['origin_arrangement_qn'] is not None:
+            arr_origin = _resolve_clip_arrangement_origin(clip, operation['origin_arrangement_qn'])
+            arr_s0, arr_s1 = clip_s0 + arr_origin, clip_s1 + arr_origin
+        else:
+            arr_s0, arr_s1 = None, None
+    if clip_s0 < 0 or clip_s1 > clip_length:
+        raise PocketError('replace_voicing span_qn must fall inside clip bounds [0, clip.length_qn]', code='invalid_arguments')
+
+    hypothesis, prog_sha = _validate_replace_voicing_hypothesis(operation['hypothesis'], store_root)
+    if hypothesis['progression_ref'] is not None and arr_s0 is None:
+        raise PocketError(
+            'progression_ref requires an arrangement_qn clip or explicit origin_arrangement_qn',
+            code='invalid_arguments',
+            hint='Supply origin_arrangement_qn for phrase_qn clips when binding progression_ref.',
+        )
+
+    # Verify deletion safety on claimed notes
+    if claimed_notes and locked_fields:
+        raise PocketError('replace_voicing removes locked note fields; unlock or exclude locked notes', code='locked_field')
+    if any(note['expression_refs'] for note in claimed_notes):
+        raise PocketError('replace_voicing refuses notes with note-owned expression', code='locked_field')
+
+    clip_note_ids = set(clip['note_ids'])
+    events = {event['id']: event for event in child['events']}
+    clip_events = set(clip['event_ids'])
+    verified_sources = set()
+    for note in claimed_notes:
+        if note['id'] not in clip_note_ids:
+            raise PocketError(f"Selected note {note['id']} does not belong to clip {clip['id']}", code='invalid_arguments')
+        if note['role_ref'] in protected_set:
+            raise PocketError(f"Selected note {note['id']} belongs to protected role {note['role_ref']!r}", code='locked_field')
+        if note['role_ref'] not in target_set:
+            raise PocketError(f"Selected note {note['id']} role {note['role_ref']!r} is not in target_roles", code='invalid_arguments')
+        onset = rational(note['onset'])
+        if not (clip_s0 <= onset < clip_s1):
+            raise PocketError(f"Selected note {note['id']} onset falls outside replace_voicing span_qn", code='invalid_arguments')
+        _duplicate_source(note, child, clip_events, events, verified_sources, store_root)
+
+    # Snapshot protected notes in clip before mutation
+    protected_before = {
+        n['id']: copy.deepcopy(n)
+        for n in child['notes']
+        if n['id'] in clip_note_ids and n['role_ref'] in protected_set
+    }
+
+    literals = operation['notes']
+    if not isinstance(literals, list):
+        raise PocketError('replace_voicing.notes must be a list', code='invalid_arguments')
+    if len(literals) == 0 and not operation['allow_empty_tacet']:
+        raise PocketError(
+            'replace_voicing.notes requires 1–4096 notes unless allow_empty_tacet=true',
+            code='invalid_arguments',
+            hint='Provide 1..4096 replacement notes or set allow_empty_tacet=true for an explicit tacet break.',
+        )
+    if len(literals) > 4096:
+        raise PocketError('replace_voicing.notes exceeds the 4096-note bound', code='invalid_arguments')
+    if len(child['notes']) - len(claimed_notes) + len(literals) > MAX_NOTES:
+        raise PocketError('replace_voicing exceeds the 100000-note material bound', code='invalid_arguments')
+
+    removed_ids = sorted(note['id'] for note in claimed_notes)
+    additions = []
+    for row, literal in enumerate(literals):
+        note = _literal_note(literal)
+        if note['role_ref'] in protected_set:
+            raise PocketError(f"Inserted note {row} uses protected role {note['role_ref']!r}", code='locked_field')
+        if note['role_ref'] not in target_set:
+            raise PocketError(f"Inserted note {row} role {note['role_ref']!r} is not in target_roles", code='invalid_arguments')
+        onset = rational(note['onset'])
+        end = onset + rational(note['duration_qn'])
+        if not (clip_s0 <= onset < clip_s1):
+            raise PocketError(f'Inserted note {row} onset must fall inside [span_start, span_end)', code='invalid_arguments')
+        gate_limit = clip_s1 if operation['gate_boundary_policy'] == 'within_span' else clip_length
+        if end > gate_limit:
+            raise PocketError(f'Inserted note {row} gate exceeds {operation["gate_boundary_policy"]} bound', code='invalid_arguments')
+        note['derived_from'] = list(removed_ids)
+        note['id'] = identifier('note', digest({
+            'profile': 'replace-voicing-v1',
+            'parent_revision': parent['revision_sha256'],
+            'operation_index': operation_index,
+            'row': row,
+            'clip_id': clip['id'],
+            'note': note,
+        }))
+        additions.append(note)
+
+    if removed_ids:
+        _remove_notes(child, set(removed_ids))
+    for note in additions:
+        child['notes'].append(note)
+        clip['note_ids'].append(note['id'])
+
+    # Verify protected roles remain bit-identical
+    protected_after = {
+        n['id']: n
+        for n in child['notes']
+        if n['id'] in set(clip['note_ids']) and n['role_ref'] in protected_set
+    }
+    if protected_after != protected_before:
+        raise PocketError('Protected role invariant failed during replace_voicing', code='locked_field')
+
+    return {
+        'operation_index': operation_index,
+        'op': 'replace_voicing',
+        'clip_id': clip['id'],
+        'span_qn': [qn(clip_s0), qn(clip_s1)],
+        'arrangement_span_qn': [qn(arr_s0), qn(arr_s1)] if arr_s0 is not None else None,
+        'removed_note_ids': removed_ids,
+        'inserted_note_ids': [note['id'] for note in additions],
+        'cardinality_delta': len(additions) - len(removed_ids),
+        'protected_roles_verified': sorted(protected_set),
+        'protected_note_count': len(protected_before),
+        'hypothesis': hypothesis,
+        'progression_revision_sha256': prog_sha,
+        'hypothesis_basis': 'supplied_attribution_not_inferred',
+        'controller_timeline': 'preserve_existing',
+        'listening': 'not_performed',
+    }
 
 def _reply_fits(value):
     # Walk iterators first, without materializing nested arrays or escaped strings.
@@ -429,7 +689,7 @@ def midi_transform(material: ArtifactHandle | MaterialRecord, selection: Materia
     if set(locks) - {'outside_selection', 'selected_fields'} or locks.get('outside_selection', 'all') != 'all':
         raise PocketError('Only exact outside_selection=all is supported')
     aliases = {'duration': 'duration_qn', 'expression_shape': 'expression_refs'}
-    known = {'onset', 'duration_qn', 'pitch', 'velocity', 'release_velocity', 'channel', 'mute',
+    known = {'onset', 'duration_qn', 'pitch', 'written_pitch', 'velocity', 'release_velocity', 'channel', 'mute',
              'expression_refs', 'voice_id', 'role_ref', 'source_binding', 'derived_from'}
     selected_fields = locks.get('selected_fields', [])
     if not isinstance(selected_fields, list) or any(not isinstance(x, str) for x in selected_fields):
@@ -455,6 +715,53 @@ def midi_transform(material: ArtifactHandle | MaterialRecord, selection: Materia
         has_extensions = any(isinstance(operation, dict) and isinstance(operation.get('op'), str)
                              and operation['op'] in _NEW_OPERATIONS
                              for operation in operations)
+        rv_ops = [
+            (idx, op_obj)
+            for idx, op_obj in enumerate(operations)
+            if isinstance(op_obj, dict) and op_obj.get('op') == 'replace_voicing'
+        ]
+        rv_partitions: dict[int, list[dict]] = {}
+        if rv_ops:
+            if len(rv_ops) == 1:
+                rv_partitions[rv_ops[0][0]] = [n for n in child['notes'] if n['id'] in ids]
+            else:
+                # Multi-op batching: partition top-level selection disjointly across replace_voicing ops.
+                owners_init = {nid: c for c in child['clips'] for nid in c['note_ids']}
+                claimed_all: set[str] = set()
+                for idx, op_obj in rv_ops:
+                    if set(op_obj) != _NEW_OPERATIONS['replace_voicing']:
+                        raise PocketError('New note operation has missing or unsupported fields')
+                    clips_m = [c for c in child['clips'] if c['id'] == op_obj['clip_id']]
+                    if len(clips_m) != 1:
+                        raise PocketError('replace_voicing clip_id does not resolve exactly', code='invalid_arguments')
+                    c_obj = clips_m[0]
+                    raw_sp = op_obj['span_qn']
+                    if not isinstance(raw_sp, list) or len(raw_sp) != 2:
+                        raise PocketError('replace_voicing.span_qn requires [start_qn, end_qn]', code='invalid_arguments')
+                    sp0, sp1 = _edit_rational(raw_sp[0], 'span_qn[0]'), _edit_rational(raw_sp[1], 'span_qn[1]')
+                    if op_obj['time_space'] == 'arrangement_qn':
+                        arr_orig = _resolve_clip_arrangement_origin(c_obj, op_obj['origin_arrangement_qn'])
+                        sp0, sp1 = sp0 - arr_orig, sp1 - arr_orig
+                    t_roles = set(op_obj['target_roles']) if isinstance(op_obj['target_roles'], list) else set()
+                    bucket = []
+                    for n in child['notes']:
+                        if n['id'] not in ids:
+                            continue
+                        if owners_init[n['id']]['id'] == c_obj['id'] and n['role_ref'] in t_roles and sp0 <= rational(n['onset']) < sp1:
+                            if n['id'] in claimed_all:
+                                raise PocketError(
+                                    f"Batched replace_voicing ops overlap on selected note {n['id']}",
+                                    code='invalid_arguments',
+                                )
+                            claimed_all.add(n['id'])
+                            bucket.append(n)
+                    rv_partitions[idx] = bucket
+                unclaimed = ids - claimed_all
+                if unclaimed:
+                    raise PocketError(
+                        f'Batched replace_voicing ops left {len(unclaimed)} selected note(s) unclaimed',
+                        code='invalid_arguments',
+                    )
         for operation_index, operation in enumerate(operations):
             if not isinstance(operation, dict):
                 raise PocketError('Every note operation must be an object')
@@ -467,6 +774,12 @@ def midi_transform(material: ArtifactHandle | MaterialRecord, selection: Materia
             elif op not in supported or set(operation) - supported[op]:
                 raise PocketError('Unknown operation or fields')
             chosen = [n for n in child['notes'] if n['id'] in ids]
+            if op == 'replace_voicing':
+                claimed_ids = {n['id'] for n in rv_partitions[operation_index]}
+                claimed = [n for n in child['notes'] if n['id'] in claimed_ids]
+                reports.append(_replace_voicing_notes(operation, claimed, child, record, operation_index,
+                                                      locked_fields, store_root))
+                continue
             if op == 'revoice':
                 curves = {curve['id']: curve for curve in child['curves']}
                 for note in chosen:
@@ -611,9 +924,15 @@ def midi_transform(material: ArtifactHandle | MaterialRecord, selection: Materia
                     onset = rational(note['onset']) + rational(operation.get('delta_qn'))
                     note['onset'] = {'space': 'clip_qn', **qn(onset)}
                 elif op == 'transpose':
-                    note['pitch']['midi_note'] += integer(operation.get('semitones'), 'semitones', -127, 127)
+                    semi = integer(operation.get('semitones'), 'semitones', -127, 127)
+                    note['pitch']['midi_note'] += semi
+                    if semi != 0:
+                        note.pop('written_pitch', None)
                 elif op == 'repitch':
-                    note['pitch']['midi_note'] = integer(operation.get('pitch'), 'pitch', 0, 127)
+                    new_pitch = integer(operation.get('pitch'), 'pitch', 0, 127)
+                    if new_pitch != note['pitch']['midi_note']:
+                        note.pop('written_pitch', None)
+                    note['pitch']['midi_note'] = new_pitch
                 elif op in ('velocity', 'release_velocity'):
                     note[op]['value'] = integer(operation.get('value'), op, 1 if op == 'velocity' else 0, 127)
                 elif op == 'resize':
@@ -622,7 +941,7 @@ def midi_transform(material: ArtifactHandle | MaterialRecord, selection: Materia
         for note_id, prior in before.items():
             if note_id not in ids and after.get(note_id) != prior:
                 raise PocketError('Outside-selection invariant failed')
-            if note_id in ids and any(after.get(note_id, {}).get(field) != prior[field] for field in locked_fields):
+            if note_id in ids and any(after.get(note_id, {}).get(field) != prior.get(field) for field in locked_fields):
                 raise PocketError('Edit conflicts with selected field lock')
         comparisons = _reject_new_overlaps(record, child)
         child['parent_revision'] = record['revision_sha256']

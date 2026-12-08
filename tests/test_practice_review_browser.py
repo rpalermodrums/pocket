@@ -128,6 +128,37 @@ def test_keyboard_selection_preview_and_explicit_report(review):
     assert not errors
 
 
+def test_whole_preview_mark_and_coverage_show_what_a_report_covers(review):
+    server, page, _, errors = review
+    prepare(page)
+    # Nothing is marked until the listener chooses: no bar, no coverage claim.
+    assert page.locator("#span").is_hidden() and page.locator("#coverage").inner_text() == ""
+    # Marking from a paused playhead leaves out the start, and the page says so before saving.
+    page.evaluate("document.querySelector('audio').currentTime = 0.9")
+    wait_until(page, "Math.abs(document.querySelector('audio').currentTime - 0.9) < 0.001")
+    page.get_by_role("button", name="Start at playhead").click()
+    page.get_by_label("End (seconds)").fill("2")
+    assert "Frames 7200–16000 of 16000" in page.locator("#interval").inner_text()
+    assert page.locator("#coverage").inner_text() == "Leaves out the first 0:00.900 of the preview."
+    assert page.locator("#span").is_visible()
+    assert page.evaluate("document.getElementById('span-fill').style.left") == "45%"
+    page.get_by_role("button", name="Whole preview").click()
+    assert "Frames 0–16000 of 16000" in page.locator("#interval").inner_text()
+    assert page.locator("#coverage").inner_text() == "Covers the whole preview."
+    assert page.evaluate("[document.getElementById('span-fill').style.left,"
+                         " document.getElementById('span-fill').style.width]") == ["0%", "100%"]
+    # The bar is drawn: the style policy doesn't block script-set geometry.
+    assert page.evaluate("document.getElementById('span-fill').getBoundingClientRect().width") > 100
+    assert page.evaluate("document.querySelector('audio').paused") is True
+    page.get_by_label("Your name").fill("Synthetic reviewer")
+    page.get_by_label("What did you hear?").fill("Whole preview")
+    page.get_by_label("I listened to this interval of this preview").check()
+    page.get_by_role("button", name="Save report").click()
+    page.locator("#receipt").get_by_text("Report saved").wait_for()
+    assert server.review.read()["reports"] and "frames 0–16000" in page.locator("#receipt").inner_text()
+    assert not errors
+
+
 def test_playback_alone_never_creates_a_report(review):
     server, page, _, _ = review
     prepare(page)

@@ -226,6 +226,9 @@ def load_practice_audio(handle, store_root):
     if isinstance(handle, dict) and handle.get("artifact_schema") == "pocket.practice-envelope/v1":
         from .practice_envelopes import load_practice_envelope
         return load_practice_envelope(handle, store_root)
+    if isinstance(handle, dict) and handle.get("artifact_schema") == "pocket.midi-reference-render/v1":
+        from .midi_reference_render import load_midi_reference_render
+        return load_midi_reference_render(handle, store_root)
     return load_practice_render(handle, store_root)
 
 
@@ -236,6 +239,9 @@ def load_comparison(handle, store_root):
     if isinstance(handle, dict) and handle.get("artifact_schema") == "pocket.practice-revision-comparison/v1":
         from .practice_comparisons import load_revision_comparison
         return load_revision_comparison(handle, store_root)
+    if isinstance(handle, dict) and handle.get("artifact_schema") == "pocket.midi-reference-comparison/v1":
+        from .midi_reference_render import load_midi_reference_comparison
+        return load_midi_reference_comparison(handle, store_root)
     _verify_handles(handle, store_root)
     record = read_record(handle, store_root, COMPARISON_SCHEMA)
     fields(record, {"schema", "baseline", "variants", "question", "allow_duration_mismatch", "context",

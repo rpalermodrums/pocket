@@ -7,6 +7,7 @@ from typing import Literal, NotRequired
 from typing_extensions import TypedDict
 
 from .artifact_store import ArtifactHandle
+from .harmony_types import ReplaceVoicingHypothesis, WrittenPitch
 from .music_types import Rational
 
 __all__ = [
@@ -168,6 +169,7 @@ class LiteralNoteSpec(TypedDict):
     onset_qn: Rational | int
     duration_qn: Rational | int
     pitch: PitchRecord
+    written_pitch: NotRequired[WrittenPitch]
     velocity: VelocityRecord
     release_velocity: VelocityRecord
     channel: int
@@ -226,6 +228,7 @@ class NotePitchDestination(TypedDict):
     __pydantic_config__ = {"extra": "forbid", "strict": True}  # noqa: RUF012
     note_id: str
     pitch: PitchRecord
+    written_pitch: NotRequired[WrittenPitch]
 
 
 class HarmonicHypothesis(TypedDict):
@@ -246,9 +249,26 @@ class RevoiceOperation(TypedDict):
     pitch_expression: Literal['preserve_relative']
 
 
+class ReplaceVoicingOperation(TypedDict):
+    __pydantic_config__ = {"extra": "forbid", "strict": True}  # noqa: RUF012
+    op: Literal['replace_voicing']
+    clip_id: str
+    time_space: Literal['clip_qn', 'arrangement_qn']
+    origin_arrangement_qn: Rational | int | None
+    span_qn: list[Rational | int]
+    target_roles: list[str]
+    protected_roles: list[str]
+    notes: list[LiteralNoteSpec]
+    allow_empty_tacet: bool
+    gate_boundary_policy: Literal['within_span', 'clip_bounds']
+    controller_timeline: Literal['preserve_existing']
+    hypothesis: ReplaceVoicingHypothesis
+
+
 MaterialEditOperation = (
     EditOperation | DeleteOperation | DuplicateOperation | GridQuantizeOperation | VelocityMapOperation
     | AddOperation | SplitOperation | MergeOperation | GrooveOperation | RevoiceOperation
+    | ReplaceVoicingOperation
 )
 
 
@@ -260,6 +280,7 @@ class NoteRecord(TypedDict):
     onset: Position
     duration_qn: Rational
     pitch: PitchRecord
+    written_pitch: NotRequired[WrittenPitch]
     velocity: VelocityRecord
     release_velocity: VelocityRecord
     channel: int

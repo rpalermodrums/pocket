@@ -9,6 +9,7 @@ from itertools import pairwise
 
 from .artifact_store import receipt
 from .errors import PocketError
+from .harmony_types import MidiAnalyzeOptions
 from .material import load_material, qn, rational, resolve_selection
 from .material_types import ArtifactHandle, MaterialRecord, MaterialSelection
 
@@ -181,20 +182,34 @@ def _role_overlap(local_clips, resolved):
 
 def midi_analyze(material: ArtifactHandle | MaterialRecord, store_root: str,
                  selection: MaterialSelection | None = None,
-                 analyses: list[str] | None = None) -> dict:
-    """Measure symbolic facts and explicit declared-voice/role relationships, with bounded evidence."""
+                 analyses: list[str] | None = None,
+                 options: MidiAnalyzeOptions | None = None) -> dict:
+    """Measure symbolic facts and explicit declared-voice/role/harmonic relationships, with bounded evidence."""
     if analyses is not None and (not isinstance(analyses, list) or any(not isinstance(name, str) for name in analyses)):
         raise PocketError('analyses must be a list of symbolic analysis names')
     record = load_material(material, store_root)
     requested = analyses or ['integrity', 'rhythm', 'pitch']
-    if set(requested) - {'integrity', 'rhythm', 'pitch', 'voice_leading', 'role_overlap'}:
-        raise PocketError('Available symbolic analyses: integrity, rhythm, pitch, voice_leading, role_overlap')
+    supported = {
+        'integrity', 'rhythm', 'pitch', 'voice_leading', 'role_overlap',
+        'vertical_voicing', 'melody_harmony_relation', 'polyphonic_voice_leading',
+    }
+    if set(requested) - supported:
+        raise PocketError(
+            'Available symbolic analyses: integrity, rhythm, pitch, voice_leading, role_overlap, '
+            'vertical_voicing, melody_harmony_relation, polyphonic_voice_leading'
+        )
     resolved = resolve_selection(record, selection)
-    relationships = set(requested) & {'voice_leading', 'role_overlap'}
+    rel_names = {'voice_leading', 'role_overlap', 'vertical_voicing', 'melody_harmony_relation', 'polyphonic_voice_leading'}
+    relationships = set(requested) & rel_names
     if relationships and isinstance(selection, dict) and {'material_revision', 'selection_sha256'} & selection.keys():
         resolved = resolve_selection(record, selection, require_hash=True)
     if relationships and len(resolved['note_ids']) > MAX_RELATIONSHIP_NOTES:
         raise PocketError('Relationship analysis supports at most 512 selected notes; use material_query for a smaller selection.')
+    harmony_requested = set(requested) & {'vertical_voicing', 'melody_harmony_relation', 'polyphonic_voice_leading'}
+    validated_opts = None
+    if harmony_requested or options is not None:
+        from .midi_harmony_analysis import _validate_options
+        validated_opts = _validate_options(options, set(requested), store_root)
     selected = set(resolved['note_ids'])
     notes = [n for n in record['notes'] if n['id'] in selected]
     facts = {'note_count': len(notes)}
@@ -227,6 +242,18 @@ def midi_analyze(material: ArtifactHandle | MaterialRecord, store_root: str,
             facts['voice_leading'] = _voice_leading(local_clips, resolved)
         if 'role_overlap' in requested:
             facts['role_overlap'] = _role_overlap(local_clips, resolved)
+        if harmony_requested:
+            from .midi_harmony_analysis import (
+                analyze_melody_harmony_relation,
+                analyze_polyphonic_voice_leading,
+                analyze_vertical_voicing,
+            )
+            if 'vertical_voicing' in requested:
+                facts['vertical_voicing'] = analyze_vertical_voicing(local_clips, resolved, validated_opts, _bounded)
+            if 'melody_harmony_relation' in requested:
+                facts['melody_harmony_relation'] = analyze_melody_harmony_relation(local_clips, resolved, validated_opts, _bounded)
+            if 'polyphonic_voice_leading' in requested:
+                facts['polyphonic_voice_leading'] = analyze_polyphonic_voice_leading(local_clips, resolved, validated_opts, _bounded)
     result = {'result_schema': 'pocket.midi-analysis/v1', 'material_revision': record['revision_sha256'],
             'basis': 'symbolic', 'provider': 'symbolic-v1', 'measurements': facts,
             'hypotheses': [], 'abstentions': ['No unique key, downbeat or musical usefulness inferred.',
