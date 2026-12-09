@@ -2,10 +2,10 @@
 
 > **In brief.** Pocket is free and open source under AGPL-3.0-only
 > ([licensing](../LICENSING.md)), public and in early development
-> (`0.5.0.dev0`). Most of the toolkit — AURAL whole-recording stores, Chalk
-> transcription and notation, musical context and practice review, harmony and
-> MIDI tools, stem isolation and explicit offline DSP — works locally with no
-> DAW required. Ableton Live adapters are optional and narrowly qualified.
+> (`0.5.0.dev0`). Most of the toolkit — AURAL whole-recording stores, musical
+> context and practice review, harmony and MIDI tools, stem isolation and
+> explicit offline DSP — works locally with no DAW required. Ableton Live
+> adapters are optional and narrowly qualified.
 
 The package version is `0.5.0.dev0`, a development version (`0.4.0` was the
 last release under the MIT License). The [changelog](../CHANGELOG.md) separates
@@ -25,12 +25,8 @@ scores (with MIDI, ABC and MusicXML 4.0 export), timed lyrics/annotations,
 multi-source signal audits, live capture sealing and bidirectional bridges with
 Pocket's MIDI and harmony stores. See [what AURAL is](aural.md).
 
-**Bounded audio analysis, transcription and stems (no DAW needed).**
+**Bounded audio analysis and stems (no DAW needed).**
 [Peek](peek.md) inspects single bounded passages without writing files.
-[Chalk](chalk.md) orchestrates multi-part source separation, role/clef
-classification, monophonic/polyphonic/drum transcription, feel-aware MDL
-quantization and grand-staff engraving into `.aural` hypothesis editions and
-MusicXML/ABC/MIDI/PDF exports before explicit human promotion.
 [Stem isolation](stems.md) provides zero-phase EQ/Mid-Side carving
 (`stem_extract_eq`) and isolated offline SAM Audio / custom-adapter separation
 (`stem_model_inspect`, `stem_separate_sam`).
@@ -84,9 +80,8 @@ adapters.
 
 ## What's next
 
-- Real-world evaluation by music makers of [practice review](practice-review.md),
-  [Chalk](chalk.md) transcription accuracy across diverse ensembles, and
-  [AURAL](aural.md) cross-edition workflows, recording attributed listening
+- Real-world evaluation by music makers of [practice review](practice-review.md)
+  and [AURAL](aural.md) cross-edition workflows, recording attributed listening
   reports where tools help or fall short.
 - Designing and building **Clasp**, the local gateway layer described in
   [Architecture](architecture.md#layer-3-clasp-planned-does-not-exist-yet), so

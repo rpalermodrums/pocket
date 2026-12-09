@@ -115,9 +115,8 @@ ready-made command for this experiment. The page runs on macOS and Linux.
   recordings — signal bands, loudness, rhythm, harmony, scores, lyrics and
   cross-edition comparisons.
 - [Use Pocket with an agent](agents.md): connect an AI assistant over MCP.
-- [Chalk](chalk.md) and [Peek](peek.md): transcribe multi-part recordings into
-  MusicXML, ABC and MIDI, or quickly inspect one bounded passage without
-  writing files.
+- [Peek](peek.md): quickly inspect one bounded passage's attacks, pulse
+  candidates, tempo drift and tonal hints without writing files.
 - [Musical context and practice](musical-context.md): everything this
   experiment used, in depth.
 - [Harmony and voicings](harmony.md), [MIDI and sound tools](midi.md) and

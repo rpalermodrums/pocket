@@ -25,17 +25,15 @@
   expression planning and file encoding.
 - Deterministic audio attack and pulse hypotheses on exact passages of long
   recordings, with attributed corrections, plus whole-recording [AURAL](aural.md)
-  stores, [Chalk](chalk.md) multi-part hypothesis transcription and notation
-  export, deterministic [EQ/Mid-Side stem carving](stems.md) and explicit
+  stores, deterministic [EQ/Mid-Side stem carving](stems.md) and explicit
   [offline DSP adapters](dsp-adapters.md).
 - Sound plans, parameter alternatives and preset catalogs, as plans only.
 
 **Optional, with a model or binary you set up yourself:** learned pulse
 hypotheses (BeatThis) and note hypotheses (Basic Pitch) on narrow, pinned CPU
 profiles; isolated offline [stem separation](stems.md) (SAM Audio or a custom
-local adapter, also orchestrated by [Chalk](chalk.md)); local MuseScore CLI for
-PDF / `.mscz` engraving; and high-precision `ffmpeg` (`libsoxr`/`librubberband`)
-or `[dsp]` (`pedalboard`) [DSP adapters](dsp-adapters.md).
+local adapter); and high-precision `ffmpeg` (`libsoxr`/`librubberband`) or
+`[dsp]` (`pedalboard`) [DSP adapters](dsp-adapters.md).
 
 **Inside Ableton Live 12, narrowly and supervised:** reading clip notes from the
 open set, a guarded writer that inserts up to three notes or changes one
@@ -46,9 +44,8 @@ attaches renders, records feedback and promotes a kept result.
 
 **Not available yet:** writing native parameters, loading or saving presets,
 native automation, recording gestures, automatic save or render, applying
-candidates automatically, automatically verified transcription (Chalk output
-remains a hypothesis until human review and promotion), native Serum control
-and general live performance scheduling.
+candidates automatically, general transcription, native Serum control and
+general live performance scheduling.
 
 Call `capabilities_list` (`pocket capabilities-list`, or the MCP tool) for the
 current inventory on your own installation, with dependencies and pagination.
@@ -143,13 +140,13 @@ means one of these milestones. It doesn't mean a note's gate time.
 | Phase 3, E4 automation | Explicit CC1/CC11 file export implemented. Supervised stock Utility step/ramp/pulse and single-point revision saved/reopened; ownership active→overridden→active observed. Clean pulse rendered; no listening. Later disposable scalar-probe startup remained unresolved, with no parameter read or setter dispatched | Serum macro test deferred. Recorded gesture, native parameter-domain mapping and public envelope/candidate authorization remain unqualified; the stock UI experiment does not close E4. One disposable copy showed an unexplained change to its file metadata time only; that caveat stays attached to the evidence |
 | Phase 3, E5 expression | Canonical identities, symbolic sustain/tails and declared member-channel step planning/SMF encoding implemented and independently file-verified; receiver route remains unqualified | Verify two-note independence, sustain/tails, reset/reuse, stop/seek/loop/cancel, bend ranges, capture clock and native round trip |
 | Phase 3, time/routing | Exact declared step-tempo/seconds/frame conversion, partial bars/local cycles and retained imported maps implemented; native profile restricted to constant 120 BPM/4/4 | Qualify native tempo/meter changes, looping, groove and routing/sidechain changes; no implicit profile expansion |
-| Phase 4, E8 audio-derived material | Deterministic attack/pulse and optional explicit BeatThis learned-pulse hypotheses, narrow Basic Pitch ONNX note hypotheses, deterministic EQ/Mid-Side and optional SAM Audio [stem isolation](stems.md), and [Chalk](chalk.md) multi-part hypothesis transcription/notation into [AURAL](aural.md) editions are implemented with exact provenance and attributed corrections | Evaluate on a music maker's own isolated parts and dense ensembles, measuring source-frame alignment, bleed/uncertainty and correction cost before claiming E8 acceptance |
+| Phase 4, E8 audio-derived material | Deterministic attack/pulse and optional explicit BeatThis learned-pulse hypotheses, narrow Basic Pitch ONNX note hypotheses, and deterministic EQ/Mid-Side and optional SAM Audio [stem isolation](stems.md) are implemented with exact provenance and attributed corrections | Evaluate on a music maker's own isolated parts and dense ensembles, measuring source-frame alignment, bleed/uncertainty and correction cost before claiming E8 acceptance |
 | Phase 4, long-form development | Explicit phrase/motif graph, constrained whole-clip endpoint development and supplied multi-section construction implemented; bounded section/change queries, source/lock proofs and attribution retained | Model-conditioned development, inferred motif discovery, native arrangement execution and musical usefulness remain unqualified |
 | Phase 5, E9 prepared performance | Unsupported/not implemented | Establish scheduling, panic, takeover and recovery, then run the specified 30-minute soak under actual load before performance claims |
 
 The feature set remains incomplete while required gates remain open. Source-preservation failure blocks native delivery regardless of whether a different import route appears to work.
 
-Remaining file implementation includes broader transcription validation and model-conditioned development beyond explicit corrected-audio timing. [Stem isolation](stems.md) (`stem_extract_eq`, `stem_separate_sam`) and [Chalk](chalk.md) multi-part hypothesis transcription are implemented as separate file-based tools, while musical accuracy and E8 acceptance remain open. The optional note adapter has a separate known-weight ONNX CPU profile and a two-case built-in finite/repeatability check. Long-source passage capture and mapped analysis are implemented within their separate narrow PCM16/24 and IEEE FLOAT32 profiles. The optional learned-pulse adapter passes its seven-case qualification, and direct, worker, CLI and stdio-MCP calls produce equivalent artifacts. That qualifies only the recorded local profile and synthetic source. It is not a general timing or accuracy guarantee. Explicit supplied multi-section development is implemented within the documented ordinary-note and proof budgets. Deterministic audio hypotheses/corrections, owned local workers, declared member-channel allocation and exact step encoding are implemented; native receiver qualification remains open. Explicit supplied harmonic revoicing (`midi_transform`) and deterministic progression voicing proposals ([harmony](harmony.md)) are implemented; automatic harmonic truth and musical judgment remain unavailable. These are implementation gaps, not capabilities waiting only for Serum.
+Remaining file implementation includes broader transcription profiles and model-conditioned development beyond explicit corrected-audio timing. [Stem isolation](stems.md) (`stem_extract_eq`, `stem_separate_sam`) is implemented as a separate file-based tool, while musical accuracy and E8 acceptance remain open. The optional note adapter has a separate known-weight ONNX CPU profile and a two-case built-in finite/repeatability check. Long-source passage capture and mapped analysis are implemented within their separate narrow PCM16/24 and IEEE FLOAT32 profiles. The optional learned-pulse adapter passes its seven-case qualification, and direct, worker, CLI and stdio-MCP calls produce equivalent artifacts. That qualifies only the recorded local profile and synthetic source. It is not a general timing or accuracy guarantee. Explicit supplied multi-section development is implemented within the documented ordinary-note and proof budgets. Deterministic audio hypotheses/corrections, owned local workers, declared member-channel allocation and exact step encoding are implemented; native receiver qualification remains open. Explicit supplied harmonic revoicing (`midi_transform`) and deterministic progression voicing proposals ([harmony](harmony.md)) are implemented; automatic harmonic truth and musical judgment remain unavailable. These are implementation gaps, not capabilities waiting only for Serum.
 
 ## Five worked scenarios
 

@@ -47,10 +47,10 @@ you're working on:
 `.aural` file (`pocket.aural/v1`) is one portable SQLite database pinned to a
 recording's exact bytes and native sample rate. It holds time-indexed layers —
 signal bands, loudness, attacks, tempo and groove hypotheses, harmony,
-[Chalk](chalk.md) transcriptions, authored scores, lyrics and listening notes —
-on exact source-frame intervals `[start_frame, end_frame)`. Every layer records
-its **coverage** so an uncovered stretch is never mistaken for silence, and
-enriching or scoring a recording always writes a new child `.aural` file.
+authored scores, lyrics and listening notes — on exact source-frame intervals
+`[start_frame, end_frame)`. Every layer records its **coverage** so an
+uncovered stretch is never mistaken for silence, and enriching or scoring a
+recording always writes a new child `.aural` file.
 
 ### Artifact stores (`store_root`)
 
@@ -141,7 +141,7 @@ at source frame 4000 lands at 5/2 quarter notes during a passage's second pass.
 | Kind | Example | Where it comes from |
 |---|---|---|
 | **Measurement** | A file hash, LUFS loudness, sample peak, detected attacks | Pocket, computed the same way every time |
-| **Hypothesis** | Candidate pulse rates, chord estimates, a Chalk draft transcription | An analyzer or model. It can be wrong, so alternatives and conflicts stay visible |
+| **Hypothesis** | Candidate pulse rates, chord estimates, a model's note guess | An analyzer or model. It can be wrong, so alternatives and conflicts stay visible |
 | **Authored decision** | "This is bar one." "Promote this score." "Keep variant B." | A person or an agent, named in the record |
 | **Listening report** | "The fill lands late in bars 3–4." | Someone who listened to the exact audio and interval |
 
@@ -209,15 +209,14 @@ sets of records:
 
 ## The tool family
 
-A pocket is sewn with thread and stitches, marked with chalk, and Pip, the
-field mouse who lives in this one, peeks out and feels the way with whiskers.
-The names follow from that.
+A pocket is sewn with thread and stitches, and Pip, the field mouse who lives
+in this one, peeks out and feels the way with whiskers. The names follow from
+that.
 
 | Tool | In a phrase |
 |---|---|
 | [AURAL](aural.md) | Pocket's evidence backbone: one portable SQLite file for a whole recording |
 | [Peek](peek.md) | Look inside one bounded passage without deciding what it means |
-| [Chalk](chalk.md) | Mark out the parts, notes and written notation of a recording without cutting the cloth |
 | [Thread](thread.md) | Follow the clips and sources through a saved Live set |
 | [Stitch](stitch.md) | Join a transition several ways and compare the seams |
 | [Baste](baste.md) | A quick, temporary look at the open session, with nothing sewn in |
@@ -242,7 +241,6 @@ tools are named for what they do. See [all guides](README.md).
 | AURAL | Pocket's portable `.aural` SQLite format (`pocket.aural/v1`) for time-indexed, whole-recording evidence |
 | Bar one | The downbeat that begins a bar. It is distinct from the pulse and the phrase start |
 | Capture | Copying an exact passage of a recording into a store, together with its original position |
-| Chalk | Pocket's multi-part audio transcription and notation pipeline, writing draft scores into `.aural` editions |
 | Clasp | Planned local gateway boundary where official and community micro-apps will send structured traffic to Pocket (does not exist yet) |
 | Comparison | A baseline, its variants and the question you want answered |
 | Context | Pocket's record of which recordings, clocks, occurrences and anchors belong together |

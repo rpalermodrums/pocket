@@ -56,7 +56,6 @@ vocabulary used here.
 |---|---|---|
 | AURAL | Pocket's evidence backbone: build, query, enrich, compare, score and bridge portable `.aural` SQLite stores | [AURAL](../../docs/aural.md) |
 | Peek | Inspect one bounded passage's attacks, pulse candidates, tempo drift and tonal evidence without writing files | [Peek](../../docs/peek.md) |
-| Chalk | Separate, label, transcribe, quantize and engrave multi-part recordings into `.aural` drafts and MusicXML/ABC/MIDI | [Chalk](../../docs/chalk.md) |
 | Context and practice | Capture passages, declare clocks and cues, render and compare exact alternatives | [musical context](../../docs/musical-context.md) |
 | Harmony and MIDI | Author progressions, voicings, MIDI material, curves, sample zones and reference audio | [harmony](../../docs/harmony.md) · [MIDI](../../docs/midi.md) |
 | Stems and DSP | Carve or separate stems and run opt-in versioned resampling or time-stretching | [stems](../../docs/stems.md) · [DSP adapters](../../docs/dsp-adapters.md) |
@@ -266,15 +265,6 @@ Use [AURAL](../../docs/aural.md) as the portable SQLite evidence backbone (`pock
 - Compare two recordings' chroma with `aural_harmonic_compatibility`, enrich a child edition (`aural_enrich` with `triad_v1` or split-register `jazz_v1`), compare sibling editions bar by bar (`aural_compare_editions`), attach/export polyphonic scores (`aural_score_attach`, `aural_score_export`), attach/search timed passages (`aural_passage_attach`, `aural_passage_search`), and bridge with Pocket Core stores via `aural_to_material` and `material_to_aural_score`. See [scores, passages and bridges](../../docs/aural-scores-and-bridges.md).
 - Audit overlapping layers and transitions with `aural_layer_audit`, `aural_handoff` and `aural_handoff_batch`. For live streams, tail committed windows with `aural_live_read` and seal finished captures with `aural_live_seal`.
 - Enrich record bags with verified AURAL measurements using `create_aural_record_bag` (never overwriting caller notes) and cluster feel/brightness chapters with `cluster_groove_chapters`. Measurements and hypotheses never establish beat one, key proof or listening approval.
-
-## Chalk multi-part transcription and notation
-
-Use [Chalk](../../docs/chalk.md) when turning aligned multitrack stems or a mixed stereo recording into inspectable multi-part note hypotheses and engraved draft notation inside an `.aural` edition:
-
-- Separate parts explicitly with `chalk_separate` (`mode="sam"` using `peel`/`hybrid`/`parallel` strategies with hallucination gating, or opt-in zero-ML `deterministic_hpss_register` / `deterministic_hpss_stereo_register`). Never fall back silently if `mode="sam"` fails preflight.
-- Transcribe into an immutable `.aural` draft (`pocket.chalk-transcription/v1`) with `chalk_transcribe` (monophonic YIN/VQT, polyphonic iterative harmonic subtraction, multiband drums, optional Basic Pitch ONNX / custom subprocess adapters, or `tonal_focus=True` for Lead/Harmony/Bass splits).
-- Inspect parts, tuning offset, `suppressed_bleed`, `conflicts` and quantization residuals with `chalk_inspect`. Export hypothesis-labeled MIDI, ABC, MusicXML 4.0 and optional PDF/`.mscz` to a fresh folder with `chalk_export`.
-- Promote a draft into an authored `pocket.aural-score/v1` child edition (and optional Pocket Core MIDI bridge) only via `chalk_promote` with explicit caller attribution after review.
 
 ## Harmony, voicings, playable zones, stems and DSP
 

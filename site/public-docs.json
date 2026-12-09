@@ -42,10 +42,6 @@
       "target": "docs/baste.md"
     },
     {
-      "source": "docs/chalk.md",
-      "target": "docs/chalk.md"
-    },
-    {
       "source": "docs/compatibility.md",
       "target": "docs/compatibility.md"
     },
@@ -308,12 +304,9 @@
       ]
     },
     {
-      "Audio analysis & transcription": [
+      "Audio analysis & stems": [
         {
           "Peek: inspect one passage": "docs/peek.md"
-        },
-        {
-          "Chalk: transcription & notation": "docs/chalk.md"
         },
         {
           "Stem isolation": "docs/stems.md"
