@@ -75,6 +75,10 @@ small:
 > extended chord hypotheses (`jazz_v1`), and report the tempo candidates and
 > loudness profile without deciding bar one.
 
+> Transcribe `private/quartet-mix.wav` with Chalk in `tonal_focus` mode, inspect
+> any cross-stem bleed or conflicts, and export draft MusicXML and MIDI to a
+> new folder under `private/`.
+
 > Propose shell and rootless voicings for this chord progression alongside
 > `no_addition`, and render reference audio for practice review.
 

@@ -33,13 +33,16 @@ whole-recording evidence.
   polyphonic scores, Standard MIDI/ABC/MusicXML export, timed lyrics and
   bidirectional bridges with Pocket Core MIDI and harmony stores.
 
-## Audio analysis and stems
+## Audio analysis and transcription
 
 These work anywhere Python runs. No DAW is needed.
 
 - [Peek](peek.md): look inside one bounded passage of a recording — attacks,
   pulse candidates, tempo drift and tonal hints — without writing files or
   deciding beat one.
+- [Chalk](chalk.md): separate, label, transcribe, quantize and engrave
+  multi-part recordings into `.aural` hypothesis editions and multi-staff
+  MusicXML, ABC and MIDI exports.
 - [Stem isolation](stems.md): carve stems with deterministic Mid/Side and
   Butterworth EQ, or run isolated offline SAM Audio / custom-adapter separation
   with reconstruction auditing and untouched raw stems.

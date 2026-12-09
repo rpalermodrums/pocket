@@ -2,9 +2,10 @@
 
 > **In brief.** An `.aural` file doesn't stop at signal measurements. You can
 > embed authored polyphonic scores (and export them to Standard MIDI, ABC and
-> MusicXML), attach and search timed lyrics or listening notes, and bridge back
-> and forth with Pocket's immutable MIDI and harmony stores — all pinned to the
-> exact source recording frames.
+> MusicXML), attach and search timed lyrics or listening notes, bridge back and
+> forth with Pocket's immutable MIDI and harmony stores, and build multi-part
+> transcriptions with [Chalk](chalk.md) — all pinned to the exact source
+> recording frames.
 
 For the file layout and build profiles, see
 [inside an `.aural` store](aural-format.md). For signal, rhythm and harmony
@@ -100,13 +101,17 @@ edit with locks via `midi_transform`, propose voicings with
 `harmony_voicing_propose`, or synthesize A/B listening audio with
 `midi_reference_render` and [practice review](practice-review.md).
 
-## How other Pocket tools connect to AURAL
+## How Chalk and other tools connect to AURAL
 
+- **[Chalk](chalk.md)** writes its multi-part transcription drafts directly as
+  `.aural` editions (`pocket.chalk-transcription/v1`) with raw `pitch.note`
+  hypotheses, inferred chord changes, bleed ledgers and draft notation. When a
+  person reviews a draft and calls `chalk_promote`, Chalk writes an authored
+  `pocket.aural-score/v1` child edition and can bridge it straight into Pocket
+  Core MIDI material.
 - **[Record bags](record-bag.md)** can call `create_aural_record_bag` to fill
   missing acoustic fields from verified `.aural` files without overwriting
   caller annotations or listener notes.
-- **[Stem isolation](stems.md)** can snap EQ-carved boundaries to measured
-  AURAL transients without modifying the source audio.
 
 ## What these bridges do not claim
 
