@@ -163,6 +163,7 @@ adapters works with **Ableton Live 12**:
 - [Stitch](stitch.md) builds comparison copies of a transition.
 - [Baste](baste.md) observes the open session through a Max for Live device.
 - [Pipette](pipette.md) carries a kept trial into a new project.
+- [Offline set builder](set-builder.md) builds a declarative `.als` set offline and stages transition-window audition plans and physical handoff audits.
 
 **Native** means inside Live itself, as opposed to working with its files.
 Native steps are **supervised**: a person opens, saves and renders in Live, and
@@ -174,11 +175,15 @@ audio came out. Neither one tells you how the audio sounds.
 
 - A **record bag** is a sealed crate of records with optional notes about each
   one, such as energy or vocal density, attributed to whoever wrote them.
+  [`create_aural_record_bag`](record-bag.md) can also fill missing acoustic
+  fields from verified [AURAL](aural.md) stores without overwriting your notes.
 - A **brief** states the setting, duration and intent for a set.
 - A **route** is one proposed order through a bag for a brief. [Weave](weave.md)
   proposes several.
 - A **session** is the shared, revision-checked state that [Whisker](whisker.md)
   uses to propose what could come next.
+- [Shuttle](shuttle.md) pairs a sealed crate and Whisker with observed,
+  one-move-at-a-time control on a narrow experimental Serato setup.
 
 ## The tool family
 
@@ -187,16 +192,20 @@ this one, peeks out and feels the way with whiskers. The names follow from that.
 
 | Tool | In a phrase |
 |---|---|
-| [Peek](peek.md) | Look inside a recording without deciding what it means |
+| [Peek](peek.md) | Look inside one bounded passage without deciding what it means |
+| [AURAL](aural.md) | Package whole-recording signal, rhythm, feel, harmony and handoff evidence into one portable SQLite file |
 | [Thread](thread.md) | Follow the clips and sources through a saved Live set |
 | [Stitch](stitch.md) | Join a transition several ways and compare the seams |
 | [Baste](baste.md) | A quick, temporary look at the open session, with nothing sewn in |
 | [Pipette](pipette.md) | Transfer exactly the one kept trial, and nothing else |
 | [Weave](weave.md) | Interlace a crate of records into possible sets |
 | [Whisker](whisker.md) | Sense what could come next |
+| [Shuttle](shuttle.md) | Carry one guarded live move at a time from a crate |
 
-The standalone practice, review and MIDI tools are named for what they do. See
-[all guides](README.md).
+The standalone practice, review, [MIDI](midi.md), [harmony](harmony.md),
+[playable sample zones](playable-materials.md), [stem isolation](stems.md),
+[offline set builder](set-builder.md) and [DSP adapter](dsp-adapters.md) tools
+are named for what they do. See [all guides](README.md).
 
 ## Glossary
 
@@ -206,12 +215,14 @@ The standalone practice, review and MIDI tools are named for what they do. See
 | Anchor | A named, authored point in a recording, such as a cue |
 | Artifact | One immutable record or file in a store, named by its hash |
 | Attribution | Who made a claim, whether they are a person or an agent, and how sure they were |
+| AURAL | Pocket's portable `.aural` SQLite format (`pocket.aural/v1`) for time-indexed, whole-recording evidence |
 | Bar one | The downbeat that begins a bar. It is distinct from the pulse and the phrase start |
 | Capture | Copying an exact passage of a recording into a store, together with its original position |
 | Comparison | A baseline, its variants and the question you want answered |
 | Context | Pocket's record of which recordings, clocks, occurrences and anchors belong together |
-| Coverage | The part of a receipt that says what was and was not attempted |
+| Coverage | The part of a receipt or AURAL layer that says what was and was not attempted |
 | DAW | Digital audio workstation, such as Ableton Live |
+| DSP profile | A named, versioned opt-in rulebook for offline resampling, time-stretching or effects, such as `libsoxr_28bit/v1` |
 | Frame | One sample position, across all channels, in an audio file |
 | Handle | A small JSON pointer to one artifact: its location, hash and schema |
 | Join envelope | A declared linear fade at the joint between two rendered passages |
@@ -234,5 +245,7 @@ The standalone practice, review and MIDI tools are named for what they do. See
 | Schema | A record's family and version, such as `pocket.practice-render/v1` |
 | SMF | Standard MIDI File |
 | Store | The folder where Pocket keeps artifacts and request journals |
+| Tempo fold | A metric aliasing mismatch — such as 3:4, 4:3, 3:2 or 5:8 — where a detector locks onto a related subdivision instead of the primary pulse |
+| Tempo terrace | A constant-BPM plateau across one or more tracks in a set, with tempo glides finished during solo playback before an overlap begins |
 | Timeline | Arrangement time in quarter notes on a declared tempo map |
 | Trial | A Stitch experiment: exact excerpts, their sources and any listening notes |

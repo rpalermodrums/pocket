@@ -12,7 +12,7 @@ If you're new, start with the first two.
 - [Use Pocket with an agent](agents.md): connect an AI assistant over MCP and
   give it the playbook.
 
-## Practice and listening
+## Practice, listening and analysis
 
 These work anywhere Python runs. No DAW is needed.
 
@@ -21,18 +21,28 @@ These work anywhere Python runs. No DAW is needed.
   attributed reports.
 - [Practice review](practice-review.md): a local browser page for listening to a
   comparison and saving what you heard, pinned to the exact audio and interval.
-- [Peek](peek.md): look inside a recording. See where sounds start, which pulse
-  rates fit, how the tempo drifts and which pitch classes ring, without anything
-  being decided for you.
+- [Peek](peek.md): look inside one bounded passage of a recording. See where
+  sounds start, which pulse rates fit, how the tempo drifts and which pitch
+  classes ring, without anything being decided for you.
+- [AURAL: whole-recording analysis](aural.md): package signal bands, loudness,
+  drum grids, tempo-fold checks, groove feel, Bar-1 parity, harmony, scores,
+  lyrics and multi-deck handoff audits into one portable `.aural` SQLite file.
 
-## MIDI and sound
+## MIDI, harmony and sound
 
 - [MIDI and sound tools](midi.md): import, generate, edit, structure and export
   MIDI material with explicit timing, locks and expression. Also covers audio
   hypotheses, control curves and sound plans.
+- [Harmony, voicings and reference synthesis](harmony.md): author rational-time
+  chord progressions, attach enharmonic spellings, propose constrained jazz
+  voicings alongside `no_addition`, and render deterministic reference audio for
+  [practice review](practice-review.md).
 - [Playable sample zones](playable-materials.md): prepare exact sample zones,
   editable trigger patterns and receiver packages for manual loading, then
   recover a recorded MIDI phrase back into triggers.
+- [Stem isolation](stems.md): carve clean stems with deterministic Mid/Side and
+  Butterworth EQ, or run isolated offline SAM Audio / custom-adapter separation
+  with reconstruction auditing and untouched raw stems.
 - [What's supported](midi-capabilities.md): what works on its own, what works
   with Ableton Live, and what's still on the roadmap.
 
@@ -44,6 +54,9 @@ Optional adapters for Ableton Live 12. Each guide lists its setup.
   each moment of the arrangement comes from.
 - [Stitch](stitch.md): compare exact renders of a transition, and prepare a
   single controlled change as a separate Live project.
+- [Offline Live set builder and audition](set-builder.md): assemble a
+  declarative `.als` set with tempo terraces, two-endpoint overlap phase checks
+  and four-band register handoffs, then stage and audit transition windows.
 - [Listening notes](feedback.md): find earlier notes about a Stitch trial,
   scoped to the exact audio and span.
 - [Baste](baste.md): take a read-only look at the session that's open right now.
@@ -57,19 +70,25 @@ Tools for planning and playing sets of records. They propose; you decide.
 - [Choosing records](selection-interfaces.md): how the selection tools fit
   together, with command-line and MCP examples.
 - [Record bags](record-bag.md): a sealed crate of records with honest,
-  attributed notes.
-- [Weave](weave.md): sketch several possible orders for a set.
+  attributed notes and optional AURAL acoustic enrichment.
+- [Weave](weave.md): sketch several possible orders for a set, with waypoints,
+  tempo arcs and harmonic character.
 - [Whisker](whisker.md): propose what could come next, in a session you and an
-  agent share.
+  agent share, with groove-feel chapter clustering.
 - [Local workspace](workspace.md): a small browser page for bags, routes and
   next-record choices.
+- [Shuttle](shuttle.md): improvise from a crate with observed Serato controls
+  and physical controller takeover (experimental macOS profile).
 
-## Optional connections
+## Optional connections and DSP
 
 Each of these needs its own setup and is never used unless you ask for it.
 
+- [Explicit offline DSP adapters](dsp-adapters.md): versioned resampling,
+  pitch-preserving time-stretching, quantized bar-aligned pre-roll warping and
+  optional `pedalboard` effect chains.
 - [Recording acquisition](acquisition.md): fetch one explicitly chosen,
-  authorized recording URL with strict checks.
+  authorized recording URL (or bounded archival excerpt) with strict checks.
 - [Spotify](spotify-bridge.md): import a playlist's catalog, or create a new
   private playlist from a reviewed plan.
 - [Music embeddings](music-embeddings.md): an optional local model for coarse

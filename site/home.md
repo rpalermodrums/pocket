@@ -51,7 +51,7 @@ earlier trials stay exactly as they were.
 The names come from the pocket itself: it's sewn with thread and stitches, and
 Pip, the field mouse who lives in it, peeks out and feels the way with whiskers.
 
-<p class="group-label">Practice and listening · no DAW needed</p>
+<p class="group-label">Practice, listening and analysis · no DAW needed</p>
 
 <div class="cards" markdown>
 <div class="card" markdown>
@@ -70,13 +70,42 @@ Listen in your browser and save what you heard, pinned to the exact audio and mo
 [Peek](../docs/peek.md)
 {: .card-title }
 
-Look inside a recording: where sounds start, which pulses fit, how the tempo drifts.
+Look inside one passage: where sounds start, which pulses fit, how the tempo drifts.
 </div>
+<div class="card" markdown>
+[AURAL](../docs/aural.md)
+{: .card-title }
+
+Package whole-recording loudness, beat grids, groove feel, harmony and handoff audits in SQLite.
+</div>
+</div>
+
+<p class="group-label">MIDI, harmony and sound</p>
+
+<div class="cards" markdown>
 <div class="card" markdown>
 [MIDI & sound](../docs/midi.md)
 {: .card-title }
 
 Create, edit, structure and export MIDI with explicit timing, locks and expression.
+</div>
+<div class="card" markdown>
+[Harmony & voicings](../docs/harmony.md)
+{: .card-title }
+
+Author chord progressions, enharmonic spellings, jazz voicings and reference audio renders.
+</div>
+<div class="card" markdown>
+[Sample zones](../docs/playable-materials.md)
+{: .card-title }
+
+Cut exact recording zones into pad triggers, export Live kits and recover MIDI takes.
+</div>
+<div class="card" markdown>
+[Stem isolation](../docs/stems.md)
+{: .card-title }
+
+Carve clean stems with zero-phase EQ/Mid-Side filtering or isolated offline ML separation.
 </div>
 </div>
 
@@ -116,13 +145,13 @@ Carry one kept trial into a new project without disturbing the original.
 [Record bags](../docs/record-bag.md)
 {: .card-title }
 
-Gather a crate of records with honest, attributed notes about each one.
+Gather a crate of records with attributed notes and optional AURAL acoustic enrichment.
 </div>
 <div class="card" markdown>
 [Weave](../docs/weave.md)
 {: .card-title }
 
-Sketch several possible orders for a set. Every route is a hypothesis.
+Sketch several possible orders for a set, with waypoints and tempo arcs.
 </div>
 <div class="card" markdown>
 [Whisker](../docs/whisker.md)
@@ -137,6 +166,37 @@ Propose what could come next, in a session you and an agent share.
 A small local page for bags, routes and next-record choices.
 </div>
 </div>
+
+<p class="group-label">Set building, live play and DSP</p>
+
+<div class="cards" markdown>
+<div class="card" markdown>
+[Offline set builder](../docs/set-builder.md)
+{: .card-title }
+
+Build declarative `.als` sets with tempo terraces and four-band handoffs, then audit cues.
+</div>
+<div class="card" markdown>
+[Shuttle](../docs/shuttle.md)
+{: .card-title }
+
+Improvise from a crate with observed Serato controls and immediate hardware takeover.
+</div>
+<div class="card" markdown>
+[DSP adapters](../docs/dsp-adapters.md)
+{: .card-title }
+
+Opt-in versioned resampling, pitch-preserving time-stretching, quantized pre-roll and effects.
+</div>
+<div class="card" markdown>
+[Acquisition](../docs/acquisition.md)
+{: .card-title }
+
+Fetch one explicitly chosen, authorized URL or archival excerpt with strict decode receipts.
+</div>
+</div>
+
+Optional [Spotify](../docs/spotify-bridge.md) and [music embeddings](../docs/music-embeddings.md) adapters are also available when you set them up explicitly.
 
 ## One tool, three ways in
 

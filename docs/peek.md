@@ -5,9 +5,11 @@
 > drifts, which pitch classes ring out and which textures seem to repeat. It
 > never edits audio, and it never decides where beat one is. That's your call.
 >
-> **Reach for it when** you want evidence about a passage's timing or tonal
-> content before making a musical decision. **You need** a WAV or FLAC file
-> and the stretch you care about.
+> **Reach for it when** you want quick, zero-file evidence about one bounded
+> passage's timing or tonal content before making a musical decision. To build a
+> reusable whole-recording analysis store (signal, loudness, drum grids, groove
+> feel, harmony and handoff audits), use [AURAL](aural.md). **You need** a WAV
+> or FLAC file and the stretch you care about.
 
 Peek describes a bounded piece of an audio source. It returns exact file identity and source coordinates, detected attacks, pulse-rate alternatives, local tempo evidence, local pitch-class features, and possible repeated textures. It does not edit audio, produce a warp map, identify a song's key, or certify musical beat one.
 

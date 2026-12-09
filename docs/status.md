@@ -26,16 +26,19 @@ the only browser qualified for the preview format. See
 [practice review](practice-review.md).
 
 **Recordings, MIDI and sets.** [Peek](peek.md) inspects passages, while the
-AURAL tools analyze full recordings (signal profiles, loudness, beat grids,
-groove feel and brightness, cue windows, harmonic compatibility, handoffs and
-layer audits). The [MIDI and sound tools](midi.md) and
+[AURAL tools](aural.md) analyze full recordings (signal profiles, loudness, beat
+grids, groove feel and brightness, cue windows, harmonic compatibility, handoffs
+and layer audits). The [MIDI and sound tools](midi.md),
+[harmony, voicings and reference synthesis](harmony.md) and
 [playable sample zones](playable-materials.md) create, edit, voice and export
-material. Optional stem isolation (`stem_extract_eq`, `stem_separate_sam`),
-offline Ableton Live `.als` set building and audition review (`set_build_als`,
-`set_audition_plan`, `set_audition_review`), bounded
-[recording acquisition](acquisition.md) and the
+material. Optional [stem isolation](stems.md) (`stem_extract_eq`,
+`stem_separate_sam`), explicit [offline DSP adapters](dsp-adapters.md),
+[offline Ableton Live `.als` set building and audition review](set-builder.md)
+(`set_build_als`, `set_audition_plan`, `set_audition_review`), bounded
+[recording acquisition](acquisition.md), the
 [selection tools](selection-interfaces.md) (including a local workspace page)
-keep measurements, authored plans and listening reports strictly separate.
+and experimental [Shuttle](shuttle.md) keep measurements, authored plans and
+listening reports strictly separate.
 
 **Ableton Live, narrowly.** [Thread](thread.md), [Stitch](stitch.md),
 [Baste](baste.md) and [Pipette](pipette.md) work with Ableton Live 12. Each

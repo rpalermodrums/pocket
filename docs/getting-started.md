@@ -113,8 +113,16 @@ ready-made command for this experiment. The page runs on macOS and Linux.
 - [Use Pocket with an agent](agents.md): connect an AI assistant over MCP.
 - [Musical context and practice](musical-context.md): everything this experiment
   used, in depth.
-- [Peek](peek.md): inspect timing and tonal evidence in a real recording.
-- [MIDI and sound tools](midi.md): create, edit and export MIDI material.
+- [Peek](peek.md) and [AURAL](aural.md): inspect a single passage or package
+  whole-recording timing, loudness, groove feel and harmony into a portable
+  `.aural` store.
+- [MIDI and sound tools](midi.md), [Harmony and voicings](harmony.md) and
+  [Playable sample zones](playable-materials.md): create, voice, audition and
+  export MIDI and sample-trigger material.
+- [Offline Live set builder](set-builder.md), [Stem isolation](stems.md) and
+  [DSP adapters](dsp-adapters.md): assemble `.als` sets, isolate stems and run
+  explicit offline resampling or time-stretching (`pip install -e '.[dsp]'` for
+  optional `pedalboard` effects).
 - [All guides](README.md).
 
 When you move on to your own music, keep it under `private/`, keep the original
