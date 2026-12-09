@@ -28,7 +28,7 @@ options = rank_next_tracks(
 Ranking uses only attributed `profile` fields and eligible cached local embeddings. Titles, artists and Spotify catalog metadata are display/identity fields, not inferred acoustic properties. Missing/null energy, tempo or tags stay unknown. Nonempty profiles require `user`, `agent_hypothesis` or `measured` provenance to count as evidence. Energy, vocal-density, `sub_bass_weight` and `syncopation` are 0–1; BPM is 20–400. When supplied, `key` and `intro_chroma`/`outro_chroma` are scored through `aural_harmony` under `intent.harmonic_character` (`consonant`, `modal_jazz` or `monk_tension`), alongside `sub_bass_weight`, `spectral_centroid` and `syncopation`; high-friction clashes and sub-bass drops surface as explicit warnings and transition prompts rather than silent rejections.
 
 For groove-feel and spectral-brightness clustering, `cluster_groove_chapters`
-uses track feel measurements from [`aural_groove_feel`](aural.md#rhythm-tempo-folds-groove-feel-and-bar-1-parity)
+uses track feel measurements from [`aural_groove_feel`](aural-analysis.md#rhythm-tempo-folds-and-groove-feel)
 (`four_on_floor_score`, high-band `triplet_ratio` in `1.4–9 kHz`, and
 `brightness_db` comparing `1.4–9 kHz` to `40–140 Hz`) to keep straight `4/4`
 grooves and broken/shuffled triplet grooves grouped into coherent multi-track

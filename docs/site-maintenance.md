@@ -27,8 +27,9 @@ The home page is `site/home.md`. It uses `md_in_html` blocks for the hero, princ
 
 ### Voice and brand
 
-- **Plain, exact and warm.** Say what a tool does and what it won't do, in that order. Prefer everyday musical language ("the second time through", "bar one") and introduce technical terms once.
-- **Pip and the pocket.** Pocket's identity is Pip, the field mouse in a terracotta record sleeve, and the tool names that come from a sewn pocket (Thread, Stitch, Weave, Baste, Pipette) and from Pip (Peek, Whisker). Use this lightly: one line of color per page at most.
+- **Plain, exact and warm.** Say what a tool does and what it won't do, in that order. Prefer everyday musical language ("the second time through", "bar one") and introduce technical terms once. Use **music makers** rather than *musicians* so the docs stay inclusive of producers, engineers, composers, selectors and non-instrumentalists.
+- **Pip and the pocket.** Pocket's identity is Pip, the field mouse in a terracotta pocket/record sleeve, and the tool names that come from a sewn pocket (Thread, Stitch, Weave, Baste, Pipette, and the planned Clasp gateway) and from Pip (Peek, Whisker), with AURAL as the evidence backbone underneath. Use the metaphor lightly: one line of color per page at most.
+- **Genre-agnostic by default.** Pocket is a music toolkit, not a genre-specific or DJ-specific product. Keep DJ-set and crate language scoped to the dedicated `Sets & crates` guides; write core, AURAL, practice, harmony, MIDI, stem and DSP guides for music in general.
 - **Honest about evidence.** Never imply that a check, render or score is a musical verdict. Don't invent endorsements, listening results or approval. The living practice partner is a post-v1 aim, not a current feature.
 - **Pocket is its own thing.** Name other software only when Pocket works with it, plans to, or openly takes inspiration from it.
 - **Palette.** The theme's colors come from the artwork: ink blue `#254f70`, paper `#f5f1e8` and sleeve terracotta `#c7795c`, with a dark scheme derived from them. Text is set in the bundled Atkinson Hyperlegible Next.

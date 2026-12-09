@@ -26,6 +26,18 @@
       "target": "docs/aural.md"
     },
     {
+      "source": "docs/aural-format.md",
+      "target": "docs/aural-format.md"
+    },
+    {
+      "source": "docs/aural-analysis.md",
+      "target": "docs/aural-analysis.md"
+    },
+    {
+      "source": "docs/aural-scores-and-bridges.md",
+      "target": "docs/aural-scores-and-bridges.md"
+    },
+    {
       "source": "docs/baste.md",
       "target": "docs/baste.md"
     },
@@ -166,6 +178,10 @@
       "target": "docs/whisker.md"
     },
     {
+      "source": "docs/why-pocket.md",
+      "target": "docs/why-pocket.md"
+    },
+    {
       "source": "docs/workspace.md",
       "target": "docs/workspace.md"
     },
@@ -222,6 +238,14 @@
       "target": "assets/pip.svg"
     },
     {
+      "source": "assets/ecosystem-layers.svg",
+      "target": "assets/ecosystem-layers.svg"
+    },
+    {
+      "source": "assets/evidence-flow.svg",
+      "target": "assets/evidence-flow.svg"
+    },
+    {
       "source": "assets/social-card.png",
       "target": "assets/social-card.png"
     },
@@ -245,7 +269,10 @@
       "Home": "index.md"
     },
     {
-      "Start here": [
+      "Pocket": [
+        {
+          "Why Pocket": "docs/why-pocket.md"
+        },
         {
           "Your first experiment": "docs/getting-started.md"
         },
@@ -261,34 +288,54 @@
       ]
     },
     {
-      "Practice and analysis": [
+      "AURAL": [
+        {
+          "What AURAL is": "docs/aural.md"
+        },
+        {
+          "Inside an .aural store": "docs/aural-format.md"
+        },
+        {
+          "Rhythm, harmony & comparisons": "docs/aural-analysis.md"
+        },
+        {
+          "Scores, passages & bridges": "docs/aural-scores-and-bridges.md"
+        }
+      ]
+    },
+    {
+      "Audio analysis & stems": [
+        {
+          "Peek: inspect one passage": "docs/peek.md"
+        },
+        {
+          "Stem isolation": "docs/stems.md"
+        },
+        {
+          "Explicit DSP adapters": "docs/dsp-adapters.md"
+        }
+      ]
+    },
+    {
+      "Practice & listening": [
         {
           "Musical context & practice": "docs/musical-context.md"
         },
         {
           "Practice review": "docs/practice-review.md"
-        },
-        {
-          "Peek: inspect a passage": "docs/peek.md"
-        },
-        {
-          "AURAL: whole recordings": "docs/aural.md"
         }
       ]
     },
     {
-      "MIDI, harmony and sound": [
-        {
-          "MIDI & sound tools": "docs/midi.md"
-        },
+      "MIDI, harmony & sound": [
         {
           "Harmony & voicings": "docs/harmony.md"
         },
         {
-          "Playable sample zones": "docs/playable-materials.md"
+          "MIDI & sound tools": "docs/midi.md"
         },
         {
-          "Stem isolation": "docs/stems.md"
+          "Playable sample zones": "docs/playable-materials.md"
         },
         {
           "What's supported": "docs/midi-capabilities.md"
@@ -304,9 +351,6 @@
           "Stitch: compare a transition": "docs/stitch.md"
         },
         {
-          "Offline set builder": "docs/set-builder.md"
-        },
-        {
           "Listening notes": "docs/feedback.md"
         },
         {
@@ -318,7 +362,7 @@
       ]
     },
     {
-      "Records and sets": [
+      "Sets & crates": [
         {
           "Choosing records": "docs/selection-interfaces.md"
         },
@@ -335,15 +379,15 @@
           "Local workspace": "docs/workspace.md"
         },
         {
+          "Offline Live set builder": "docs/set-builder.md"
+        },
+        {
           "Shuttle: live crate play": "docs/shuttle.md"
         }
       ]
     },
     {
-      "Optional connections & DSP": [
-        {
-          "Explicit DSP adapters": "docs/dsp-adapters.md"
-        },
+      "Optional connections": [
         {
           "Recording acquisition": "docs/acquisition.md"
         },

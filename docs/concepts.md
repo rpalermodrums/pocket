@@ -1,22 +1,22 @@
 # Key ideas
 
-Pocket is careful about a handful of things that most music software leaves
-unsaid: which recording you mean, which clock a position belongs to, and who
-said what about the result. Once these ideas click, every other guide reads more
-easily. This page explains them in plain terms and ends with a glossary.
+> **In brief.** Pocket keeps track of three things most music software leaves
+> unsaid: which exact recording bytes you mean, which clock a position belongs
+> to, and who made each claim about the result. Once these ideas click, every
+> other guide reads easily. This page explains them in plain terms and ends
+> with a glossary.
 
 ## Pocket in one paragraph
 
-Pocket is a library of small, single-purpose operations for musical work. Among
-other things they can capture a passage of a recording, place a cue on a
-timeline, render alternatives, edit MIDI, read a saved Ableton Live set and
-record what a listener heard. Each operation is called a **provider**, and you
-can call every provider three ways. Providers that make something, such as a
-capture, a render or a report, write it as a new file. Read-only providers,
-such as queries, `capabilities_list` and [Peek](peek.md), write nothing. Many
-providers, including all of the practice tools, return a **receipt** describing
-exactly what they did and did not do. Some older tools, Peek among them, return
-their own documented report instead.
+Pocket is a genre-agnostic library of small, single-purpose operations for
+musical work: analyzing recordings, transcribing parts to notation, building
+practice comparisons, authoring harmony and MIDI, isolating stems, and reading
+or assembling arrangements. Each operation is called a **provider**, and you
+can call every provider three ways. Providers that create something write it as
+a new file or immutable artifact. Read-only providers — such as queries,
+`capabilities_list`, [Peek](peek.md) and `aural_query` — write nothing.
+Mutating providers return a **receipt** describing exactly what they did, what
+they covered and what they did not claim.
 
 ## One implementation, three ways in
 
@@ -36,14 +36,32 @@ call local tools. `pocket-mcp` runs on your own machine and talks to your agent
 over standard input and output. Nothing is hosted, and no audio is uploaded. See
 [Use Pocket with an agent](agents.md).
 
-## Stores, artifacts and handles
+## Two storage layers: AURAL editions and artifact stores
 
-Pocket writes what it makes into a folder you choose, called a **store**
-(`store_root`). Inside it:
+Pocket uses two complementary, immutable storage formats depending on what
+you're working on:
 
-- An **artifact** is one saved thing: a musical context, a render, a comparison
-  or a listening report. It lives under `artifacts/<sha256>/`, named by the hash
-  of its own bytes, and it never changes after it is written.
+### AURAL editions (`.aural` SQLite files)
+
+**[AURAL](aural.md)** is Pocket's backbone for whole-recording evidence. An
+`.aural` file (`pocket.aural/v1`) is one portable SQLite database pinned to a
+recording's exact bytes and native sample rate. It holds time-indexed layers —
+signal bands, loudness, attacks, tempo and groove hypotheses, harmony,
+authored scores, lyrics and listening notes — on exact source-frame intervals
+`[start_frame, end_frame)`. Every layer records its **coverage** so an
+uncovered stretch is never mistaken for silence, and enriching or scoring a
+recording always writes a new child `.aural` file.
+
+### Artifact stores (`store_root`)
+
+For musical contexts, MIDI material, harmony progressions, sample zones,
+practice renders and listening reports, Pocket writes into a folder you choose,
+called a **store** (`store_root`). Inside it:
+
+- An **artifact** is one saved thing: a musical context, a MIDI material
+  revision, a chord progression, a render or a listening report. It lives under
+  `artifacts/<sha256>/`, named by the hash of its own bytes, and never changes
+  after it is written.
 - A **handle** is a small JSON pointer to one artifact. It holds the artifact's
   location in the store, its SHA-256 hash and its schema. You pass handles from
   one call to the next.
@@ -57,23 +75,24 @@ Pocket writes what it makes into a folder you choose, called a **store**
 }
 ```
 
-- A **receipt** is what many calls return, whether or not they wrote
-  anything. It holds a status, handles to anything
-  new, `coverage` (what was and was not attempted), warnings and stated
-  uncertainty. For example, `"human_listening": "not_performed"` means exactly
-  that.
+- A **receipt** is what calls return, whether or not they wrote anything. It
+  holds a status, handles to anything new, `coverage` (what was and was not
+  attempted), warnings and stated uncertainty. For example,
+  `"human_listening": "not_performed"` means exactly that.
 
 Every read checks the bytes against their hash. Moving a whole store to another
-folder or machine keeps every reference valid.
+folder or machine keeps every reference valid. Bidirectional bridges
+([`aural_to_material` and `material_to_aural_score`](aural-scores-and-bridges.md))
+move cleanly between `.aural` editions and artifact stores.
 
 ## Nothing is overwritten
 
 Pocket never edits your recordings, projects or earlier results in place.
 
-- An edit creates a **new** artifact that remembers its parent (its
-  **lineage**). The original stays exactly as it was.
-- Commands that write folders require a **new** destination and refuse an
-  existing one, so an earlier experiment is never clobbered.
+- An edit creates a **new** artifact or child `.aural` edition that remembers
+  its parent (its **lineage**). The original stays exactly as it was.
+- Commands that write files or folders require a **new** destination and refuse
+  an existing one, so an earlier experiment is never clobbered.
 - Operations that write into a store take a **request ID**. Repeat a call with
   the same ID and the same inputs, and you get the same verified receipt back
   (a **replay**), with nothing done twice. Reuse the ID with different inputs,
@@ -90,8 +109,8 @@ Spotify track URI, describes a release, not a particular audio file on your disk
 
 ## Time has more than one clock
 
-Musicians juggle several kinds of time at once, and Pocket names each of them
-separately.
+Music makers juggle several kinds of time at once, and Pocket names each of
+them separately.
 
 - **Source frames** are sample positions in the original recording file. At
   48 kHz, one second is 48,000 frames. Pocket counts from the start of the whole
@@ -121,9 +140,9 @@ at source frame 4000 lands at 5/2 quarter notes during a passage's second pass.
 
 | Kind | Example | Where it comes from |
 |---|---|---|
-| **Measurement** | A file hash, a sample peak, the attacks Pocket detected | Pocket, computed the same way every time |
-| **Hypothesis** | Candidate pulse rates, a model's guess at the notes | An analyzer or model. It can be wrong, so its alternatives are kept |
-| **Authored decision** | "This is bar one." "Keep variant B." | A person or an agent, named in the record |
+| **Measurement** | A file hash, LUFS loudness, sample peak, detected attacks | Pocket, computed the same way every time |
+| **Hypothesis** | Candidate pulse rates, chord estimates, a model's note guess | An analyzer or model. It can be wrong, so alternatives and conflicts stay visible |
+| **Authored decision** | "This is bar one." "Promote this score." "Keep variant B." | A person or an agent, named in the record |
 | **Listening report** | "The fill lands late in bars 3–4." | Someone who listened to the exact audio and interval |
 
 Every claim carries an **attribution**: the `actor`, their `actor_kind` (`human`
@@ -138,8 +157,8 @@ reports disagree, you see both.
 ## Profiles, limits and refusals
 
 A **profile** is a named, versioned rulebook for one kind of processing, such
-as `browser-pcm16-original-rate/v1`. It states exactly what an operation does
-and, just as importantly, what it will not do.
+as `browser-pcm16-original-rate/v1` or `libsoxr_28bit/v1`. It states exactly
+what an operation does and, just as importantly, what it will not do.
 
 When an input falls outside a profile, Pocket **refuses** and explains why.
 It will not approximate. There is no silent resampling, normalization, fading,
@@ -163,7 +182,9 @@ adapters works with **Ableton Live 12**:
 - [Stitch](stitch.md) builds comparison copies of a transition.
 - [Baste](baste.md) observes the open session through a Max for Live device.
 - [Pipette](pipette.md) carries a kept trial into a new project.
-- [Offline set builder](set-builder.md) builds a declarative `.als` set offline and stages transition-window audition plans and physical handoff audits.
+
+For DJ-set assembly, the [offline set builder](set-builder.md) builds
+declarative `.als` sets and stages transition-window audition plans.
 
 **Native** means inside Live itself, as opposed to working with its files.
 Native steps are **supervised**: a person opens, saves and renders in Live, and
@@ -171,14 +192,15 @@ Pocket checks the resulting files and records what was observed, with
 attribution. A saved set describes intent, and a rendered file establishes what
 audio came out. Neither one tells you how the audio sounds.
 
-## Choosing records
+## Sets and crates
 
-- A **record bag** is a sealed crate of records with optional notes about each
-  one, such as energy or vocal density, attributed to whoever wrote them.
-  [`create_aural_record_bag`](record-bag.md) can also fill missing acoustic
-  fields from verified [AURAL](aural.md) stores without overwriting your notes.
+Pocket also includes a self-contained corner of tools for planning and playing
+sets of records:
+
+- A **record bag** is a sealed crate of records with attributed notes and
+  optional [AURAL](aural.md) acoustic enrichment (`create_aural_record_bag`).
 - A **brief** states the setting, duration and intent for a set.
-- A **route** is one proposed order through a bag for a brief. [Weave](weave.md)
+- A **route** is one proposed order through a bag for a brief; [Weave](weave.md)
   proposes several.
 - A **session** is the shared, revision-checked state that [Whisker](whisker.md)
   uses to propose what could come next.
@@ -187,13 +209,14 @@ audio came out. Neither one tells you how the audio sounds.
 
 ## The tool family
 
-A pocket is sewn with thread and stitches, and Pip, the field mouse who lives in
-this one, peeks out and feels the way with whiskers. The names follow from that.
+A pocket is sewn with thread and stitches, and Pip, the field mouse who lives
+in this one, peeks out and feels the way with whiskers. The names follow from
+that.
 
 | Tool | In a phrase |
 |---|---|
+| [AURAL](aural.md) | Pocket's evidence backbone: one portable SQLite file for a whole recording |
 | [Peek](peek.md) | Look inside one bounded passage without deciding what it means |
-| [AURAL](aural.md) | Package whole-recording signal, rhythm, feel, harmony and handoff evidence into one portable SQLite file |
 | [Thread](thread.md) | Follow the clips and sources through a saved Live set |
 | [Stitch](stitch.md) | Join a transition several ways and compare the seams |
 | [Baste](baste.md) | A quick, temporary look at the open session, with nothing sewn in |
@@ -202,10 +225,10 @@ this one, peeks out and feels the way with whiskers. The names follow from that.
 | [Whisker](whisker.md) | Sense what could come next |
 | [Shuttle](shuttle.md) | Carry one guarded live move at a time from a crate |
 
-The standalone practice, review, [MIDI](midi.md), [harmony](harmony.md),
+The standalone practice, review, [harmony](harmony.md), [MIDI](midi.md),
 [playable sample zones](playable-materials.md), [stem isolation](stems.md),
-[offline set builder](set-builder.md) and [DSP adapter](dsp-adapters.md) tools
-are named for what they do. See [all guides](README.md).
+[explicit DSP adapters](dsp-adapters.md) and [offline set builder](set-builder.md)
+tools are named for what they do. See [all guides](README.md).
 
 ## Glossary
 
@@ -218,11 +241,13 @@ are named for what they do. See [all guides](README.md).
 | AURAL | Pocket's portable `.aural` SQLite format (`pocket.aural/v1`) for time-indexed, whole-recording evidence |
 | Bar one | The downbeat that begins a bar. It is distinct from the pulse and the phrase start |
 | Capture | Copying an exact passage of a recording into a store, together with its original position |
+| Clasp | Planned local gateway boundary where official and community micro-apps will send structured traffic to Pocket (does not exist yet) |
 | Comparison | A baseline, its variants and the question you want answered |
 | Context | Pocket's record of which recordings, clocks, occurrences and anchors belong together |
 | Coverage | The part of a receipt or AURAL layer that says what was and was not attempted |
 | DAW | Digital audio workstation, such as Ableton Live |
 | DSP profile | A named, versioned opt-in rulebook for offline resampling, time-stretching or effects, such as `libsoxr_28bit/v1` |
+| Edition | One immutable `.aural` file; enriching or scoring writes a new child edition |
 | Frame | One sample position, across all channels, in an audio file |
 | Handle | A small JSON pointer to one artifact: its location, hash and schema |
 | Join envelope | A declared linear fade at the joint between two rendered passages |
@@ -236,7 +261,7 @@ are named for what they do. See [all guides](README.md).
 | Provider | One Pocket operation, available through Python, the CLI and MCP |
 | Pulse | The steady beat you would tap along to |
 | qn | Quarter notes, the unit of timeline position |
-| Receipt | What many calls return: status, any new handles, coverage, warnings and uncertainty |
+| Receipt | What calls return: status, any new handles, coverage, warnings and uncertainty |
 | Record bag | A sealed crate of records used for planning sets |
 | Region | A captured passage of a recording, kept with its original frame bounds |
 | Render | Audio Pocket produced by playing chosen occurrences in order |
@@ -246,6 +271,5 @@ are named for what they do. See [all guides](README.md).
 | SMF | Standard MIDI File |
 | Store | The folder where Pocket keeps artifacts and request journals |
 | Tempo fold | A metric aliasing mismatch — such as 3:4, 4:3, 3:2 or 5:8 — where a detector locks onto a related subdivision instead of the primary pulse |
-| Tempo terrace | A constant-BPM plateau across one or more tracks in a set, with tempo glides finished during solo playback before an overlap begins |
 | Timeline | Arrangement time in quarter notes on a declared tempo map |
 | Trial | A Stitch experiment: exact excerpts, their sources and any listening notes |

@@ -131,7 +131,7 @@ render = midi_reference_render(
 When your progression or voicing relates to an existing recording, you can move
 cleanly between stores without losing provenance:
 
-- [`aural_to_material`](aural.md#harmony-enrichment-scores-and-passages)
+- [`aural_to_material`](aural-scores-and-bridges.md#bridging-aural-with-pockets-midi-and-harmony-stores)
   projects verified AURAL score or harmony layers into immutable Pocket Core
   material, time-map and progression artifacts.
 - `material_to_aural_score` attaches a Pocket Core material, time-map and

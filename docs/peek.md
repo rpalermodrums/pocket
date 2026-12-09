@@ -7,8 +7,8 @@
 >
 > **Reach for it when** you want quick, zero-file evidence about one bounded
 > passage's timing or tonal content before making a musical decision. To build a
-> reusable whole-recording analysis store (signal, loudness, drum grids, groove
-> feel, harmony and handoff audits), use [AURAL](aural.md). **You need** a WAV
+> reusable whole-recording analysis store (signal, loudness, rhythm, harmony,
+> scores and comparisons), use [AURAL](aural.md). **You need** a WAV
 > or FLAC file and the stretch you care about.
 
 Peek describes a bounded piece of an audio source. It returns exact file identity and source coordinates, detected attacks, pulse-rate alternatives, local tempo evidence, local pitch-class features, and possible repeated textures. It does not edit audio, produce a warp map, identify a song's key, or certify musical beat one.
