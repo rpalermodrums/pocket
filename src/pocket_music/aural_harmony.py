@@ -56,12 +56,12 @@ _TRIAD_MIN = np.array([1.0, 0.0, 0.0, 0.85, 0.0, 0.0, 0.0, 0.90, 0.0, 0.0, 0.0, 
 _COF_MAJ_POS = {0: 0, 7: 1, 2: 2, 9: 3, 4: 4, 11: 5, 6: 6, 1: -5, 8: -4, 3: -3, 10: -2, 5: -1}
 
 
-def _decimate_anti_aliased(mono: np.ndarray, rate: int, target_sr: float = 12000.0) -> tuple[np.ndarray, float]:
+def _decimate_anti_aliased(mono: np.ndarray, rate: int, target_sr: float = 16000.0) -> tuple[np.ndarray, float]:
     """Lowpass-filter and decimate mono PCM toward target_sr without high-frequency foldback aliasing."""
     stride = max(1, round(rate / target_sr))
     ds_sr = rate / float(stride)
     if stride > 1 and len(mono) >= 64:
-        sos = butter(6, 0.42 * ds_sr, btype="lowpass", fs=rate, output="sos")
+        sos = butter(6, 0.44 * ds_sr, btype="lowpass", fs=rate, output="sos")
         filtered = sosfiltfilt(sos, mono)
         return filtered[::stride], ds_sr
     return mono[::stride], ds_sr
@@ -90,8 +90,8 @@ def _compute_hpss_frame_chromas(
     if len(mono) < 256:
         return np.zeros(0, dtype=np.float64), np.zeros((0, 12), dtype=np.float64)
 
-    ds, ds_sr = _decimate_anti_aliased(mono, rate, target_sr=12000.0)
-    win = min(16384, len(ds))
+    ds, ds_sr = _decimate_anti_aliased(mono, rate, target_sr=16000.0)
+    win = min(8192, len(ds))
     if win < 256:
         return np.zeros(0, dtype=np.float64), np.zeros((0, 12), dtype=np.float64)
     hop = max(512, win // 4)
@@ -106,12 +106,13 @@ def _compute_hpss_frame_chromas(
     if hi_cap <= lo_cap * 1.9:
         return np.zeros(0, dtype=np.float64), np.zeros((0, 12), dtype=np.float64)
 
-    # Pool across an exact integer number of complete octaves (default: 4 octaves C2..B5, MIDI 36..83)
-    # so every pitch class 0..11 spans the exact same number of semitones and octaves.
+    # Pool across all exact integer octaves fitting inside [lo_cap, hi_cap]
+    # (default: 5 complete octaves C2..B6, MIDI 36..95, 65.4..1975.5 Hz) so every pitch
+    # class 0..11 spans the exact same number of semitones and octaves.
     m_min = max(24, math.ceil(69.0 + 12.0 * math.log2(lo_cap / 440.0)))
     m_start = max(36, m_min) if lo_cap <= 66.0 else m_min
     m_hi_limit = math.floor(69.0 + 12.0 * math.log2(hi_cap / 440.0))
-    n_octaves = min(4, (m_hi_limit - m_start + 1) // 12)
+    n_octaves = (m_hi_limit - m_start + 1) // 12
     if n_octaves < 1:
         return np.zeros(0, dtype=np.float64), np.zeros((0, 12), dtype=np.float64)
     n_semi = n_octaves * 12
@@ -142,6 +143,7 @@ def _compute_hpss_frame_chromas(
     hann = np.hanning(win)
     n_f = len(starts)
     semi_spec = np.zeros((n_ext, n_f), dtype=np.float64)
+    frame_peaks = np.zeros(n_f, dtype=np.float64)
     times = np.empty(n_f, dtype=np.float64)
     for j, s0 in enumerate(starts):
         seg = ds[s0 : s0 + win]
@@ -149,6 +151,7 @@ def _compute_hpss_frame_chromas(
         if len(seg) < win:
             continue
         mag = np.abs(np.fft.rfft(seg * hann))
+        frame_peaks[j] = float(np.max(mag))
         for k, idxs in enumerate(semi_masks):
             if idxs is not None:
                 semi_spec[k, j] = float(np.sqrt(np.mean(mag[idxs] ** 2)))
@@ -159,36 +162,43 @@ def _compute_hpss_frame_chromas(
     else:
         h_semi = semi_spec
 
-    # Additive harmonic-reinforced fundamental salience: suppresses unplayed 5th-harmonic major-3rd
-    # overtones (5f) on harmonic-rich bass/synths while remaining invariant for pure-sine signals.
+    # Additive harmonic-reinforced fundamental salience clamped by s1 so high-register tones
+    # can never inject subharmonic ghosts into silent lower semitones, while suppressing unplayed
+    # 5th-harmonic major-3rd overtones (5f) on harmonic-rich bass/synths.
     s1 = h_semi[:n_core_pad]
     s2 = h_semi[12 : n_core_pad + 12]
     s3 = h_semi[19 : n_core_pad + 19]
-    s_eff = 0.10 * s1 + 0.90 * np.cbrt(s1 * s2 * s3)
+    h3 = np.minimum(s1, np.cbrt(s1 * s2 * s3))
+    s_eff = 0.10 * s1 + 0.90 * h3
 
-    # Local 1-octave (13-semitone) median dB whitening removes arbitrary spectral tilt (e.g., 1/f pink noise).
-    semi_db = 20.0 * np.log10(s_eff + 1e-12)
+    # Relative -40 dB dynamic-range floor prevents Hann-window sidelobes of out-of-band pure tones
+    # from appearing salient over an artificial numerical-zero floor.
+    dyn_floor = np.maximum(frame_peaks * 1e-2, 1e-12)[None, :]
+    semi_db = 20.0 * np.log10(np.maximum(s_eff, dyn_floor))
     floor_db = median_filter(semi_db, size=(13, 1), mode="nearest")
     diff_db = (semi_db - floor_db)[pad : pad + n_semi]
-    sal = np.maximum(0.0, diff_db - 1.5)
+    sal = np.maximum(0.0, diff_db - 2.0)
 
     chromas = np.zeros((n_f, 12), dtype=np.float64)
     for k in range(n_semi):
         chromas[:, (m_start + k) % 12] += sal[k]
 
-    # Gate broadband-noise frames (whose random fluctuations stay below 2.5 dB total salience)
-    # and L1-normalize active tonal frames.
+    # Gate broadband-noise and percussive-only frames (whose fluctuations stay below 3.5 dB total
+    # salience) and L1-normalize active tonal frames.
     row_sums = np.sum(chromas, axis=1, keepdims=True)
-    active = row_sums[:, 0] >= 2.5
+    active = row_sums[:, 0] >= 3.5
     chromas[active] /= row_sums[active]
     chromas[~active] = 0.0
     return times, chromas
 
 
 def _compute_chroma_vector(pcm: np.ndarray, rate: int) -> np.ndarray:
-    """Whole-span HPSS harmonic-only, bin-density-normalized chroma vector (L2-normalized)."""
+    """Whole-span HPSS harmonic-only, equal-octave locally-whitened chroma vector (L2-normalized)."""
     _times, frames = _compute_hpss_frame_chromas(pcm, rate)
     if len(frames) == 0:
+        return np.zeros(12, dtype=np.float64)
+    active_frac = float(np.mean(np.sum(frames, axis=1) > 1e-12))
+    if active_frac < 0.08:
         return np.zeros(12, dtype=np.float64)
     vec = np.mean(frames, axis=0)
     norm = float(np.linalg.norm(vec))
@@ -296,7 +306,7 @@ def compute_harmonic_timeline(
     section_keys: list[dict] = []
     win_bars = min(8, len(bar_vecs))
     step_bars = max(1, win_bars // 2)
-    key_votes: dict[str, float] = {}
+    sig_votes: dict[int, float] = {}
     if win_bars >= 2:
         for i in range(0, len(bar_vecs) - win_bars + 1, step_bars):
             sec_vec = np.mean(bar_vecs[i : i + win_bars], axis=0)
@@ -312,7 +322,8 @@ def compute_harmonic_timeline(
                     }
                 )
                 if top["correlation"] >= 0.35:
-                    key_votes[top["key"]] = key_votes.get(top["key"], 0.0) + float(top["correlation"])
+                    cof_pos = _key_signature_cof(top["root_pitch_class"], top["mode"])
+                    sig_votes[cof_pos] = sig_votes.get(cof_pos, 0.0) + float(top["correlation"])
 
     # Whole-track harmonic profile averaged across L1-normalized active bars so melodic 3rds/6ths
     # present in 20-45% of bars are preserved rather than zeroed out by a per-bin median.
@@ -330,14 +341,15 @@ def compute_harmonic_timeline(
 
     consensus_hyps = estimate_tonal_hypotheses(consensus, top_k=3)
     # Check if two distinct key-signature regions each hold >= 25% of section votes.
-    total_vote = sum(key_votes.values())
+    total_vote = sum(sig_votes.values())
     distinct_strong = [
-        k for k, v in sorted(key_votes.items(), key=lambda x: -x[1]) if total_vote > 0 and v / total_vote >= 0.25
+        cof for cof, v in sorted(sig_votes.items(), key=lambda x: -x[1]) if total_vote > 0 and v / total_vote >= 0.25
     ]
-    modulation_detected = False
-    if len(distinct_strong) >= 2:
-        rel = classify_harmonic_relation(distinct_strong[0], distinct_strong[1])
-        modulation_detected = rel["cof_distance"] >= 2
+    modulation_detected = any(
+        min(abs(ca - cb) % 12, 12 - (abs(ca - cb) % 12)) >= 2
+        for idx_a, ca in enumerate(distinct_strong)
+        for cb in distinct_strong[idx_a + 1 :]
+    )
 
     return {
         "bar_duration_sec": round(bar_sec, 4),

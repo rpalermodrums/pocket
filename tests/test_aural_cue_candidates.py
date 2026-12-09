@@ -305,7 +305,7 @@ def test_harmonic_context_prev_out_and_next_in_key(tmp_path):
         tmp_path / "emin_triad.wav",
         bpm=160.0,
         dur_s=160.0,
-        chord_freqs=(261.63, 329.63, 392.00),
+        chord_freqs=(329.63, 392.00, 493.88),
     )
     aural = tmp_path / "emin_triad.aural"
     aural_build(path=str(wav), output_path=str(aural), profile="dj_prep")

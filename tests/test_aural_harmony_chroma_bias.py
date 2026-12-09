@@ -215,3 +215,29 @@ def test_sparse_minor_melody_over_power_chord_drone_preserves_minor_mode() -> No
     assert hyps and hyps[0]["key"] == "C min", f"Sparse minor melody lost to {hyps}"
     assert tl["consensus_chroma"][3] > 0.05
 
+
+def test_upper_complete_octave_c6_to_b6_fundamentals_contribute_to_chroma() -> None:
+    """High-register chords strictly in C6..B6 (~1047-1976 Hz) must be captured inside the 55-2400 Hz band."""
+    sr = 48000
+    dur = 8.0
+    n = round(dur * sr)
+    t = np.arange(n, dtype=np.float64) / sr
+
+    # Pure high-register C minor triad strictly inside C6..B6: C6 (1046.5 Hz), Eb6 (1244.5 Hz), G6 (1568.0 Hz).
+    midis = (84, 87, 91)
+    sig = sum(0.16 * np.sin(2.0 * math.pi * _midi_to_hz(m) * t) for m in midis)
+    stereo = np.column_stack([sig, sig])
+
+    with tempfile.TemporaryDirectory() as td:
+        wav = Path(td) / "high_cmin_c6_b6.wav"
+        sf.write(str(wav), stereo, sr, subtype="PCM_24")
+        span = compute_audio_span_chroma(str(wav))
+        assert span["tonal_salient"] is True, f"High-register C6..B6 triad missed: {span}"
+        assert span["top_key"] == "C min", f"Expected C min in C6..B6, got {span}"
+        assert span["tonal_confidence"] >= 0.70
+
+    tl = compute_harmonic_timeline(stereo, sr, bpm=120.0)
+    hyps = tl["consensus_hypotheses"]
+    assert hyps and hyps[0]["key"] == "C min", f"Timeline missed C6..B6 C min: {hyps}"
+
+
