@@ -66,12 +66,13 @@ step.
 
 ## The toolkit
 
-### Backbone, analysis and stems
+### Backbone, analysis and transcription
 
 | Tool | What it's for | Needs |
 |---|---|---|
 | [AURAL](docs/aural.md) | Pocket's evidence backbone: package whole-recording signal, loudness, rhythm, harmony, scores, lyrics and signal audits into one portable `.aural` SQLite file | Local audio |
 | [Peek](docs/peek.md) | Look inside one bounded passage: attacks, pulse candidates, tempo drift and tonal hints, with no files written | Local audio |
+| [Chalk](docs/chalk.md) | Separate, label, transcribe, quantize and engrave multi-part recordings into `.aural` editions and multi-staff MusicXML, ABC and MIDI | Local audio; own model for ML separation |
 | [Stem isolation](docs/stems.md) | Carve stems with zero-phase EQ/Mid-Side filtering or run isolated offline SAM Audio separation | Local audio; own model for ML |
 | [Explicit DSP adapters](docs/dsp-adapters.md) | Opt-in versioned resampling, pitch-preserving time-stretching, quantized pre-roll warping and offline effects | Optional `ffmpeg` or `dsp` extra |
 
@@ -103,8 +104,9 @@ step.
 | [Offline Live set builder](docs/set-builder.md) | Build a declarative `.als` DJ set with tempo terraces and four-band handoffs, then stage transition audits | A template `.als` |
 | [Shuttle](docs/shuttle.md) | Improvise from a crate with observed Serato controls and hardware takeover | Experimental macOS / Serato / FLX4 profile |
 
-The names come from the pocket itself: it's sewn with thread and stitches, and
-Pip, the field mouse who lives in it, peeks out and feels the way with whiskers.
+The names come from the pocket itself: it's sewn with thread and stitches,
+marked with chalk, and Pip, the field mouse who lives in it, peeks out and
+feels the way with whiskers.
 
 ## Use it with an agent
 
