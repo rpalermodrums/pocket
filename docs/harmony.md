@@ -56,12 +56,12 @@ spelled = material_spell(
     store_root=store,
     request_id="spell-chorus-1",
     material=material_handle,
-    spellings=[{"note_id": "n-1", "written_pitch": "Bb4"}],
+    spellings=[{"note_id": "n-1", "written_pitch": {"step": "B", "alter": -1, "octave": 4}}],
     attribution={
         "actor": "arranger",
         "actor_kind": "human",
         "statement": "Spell chorus lead in F minor",
-        "uncertainty": "low",
+        "uncertainty": [],
     },
 )
 ```
