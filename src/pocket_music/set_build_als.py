@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-from scipy.signal import butter, sosfilt
+from scipy.signal import butter, sosfilt, sosfiltfilt
 
 from .assets import identify_audio, sha256_file
 from .aural_drum_grid import (
@@ -43,6 +43,7 @@ _DEFAULT_EQ8_HPF = 32.0
 _DEFAULT_EQ8_LPF = 19000.0
 _HANDOFF_HPF = 240.0
 _COLLISION_HPF_MIN_HZ = 150.0
+_VALID_ENVELOPE_PROFILES = ("strict", "cohesive")
 _VALID_TRANSITION_MODES = (
     "sculpt",
     "hardcut",
@@ -1214,6 +1215,167 @@ def _apply_trailing_overlap_shift_track_a(
     return None
 
 
+def lock_slot_studio_grid(slot: dict, *, true_bpm: float | None = None) -> dict:
+    """Anchor a studio-clocked slot to its exact Bar-1 kick/snare transient with constant-BPM warp markers.
+
+    Leaves slots explicitly marked ``free_time_unwarped=True`` or ``pre_locked_dubplate=True`` unchanged.
+    """
+    if not isinstance(slot, dict):
+        raise PocketError("lock_slot_studio_grid requires a slot dict")
+    s = copy.deepcopy(slot)
+    if s.get("free_time_unwarped") or s.get("pre_locked_dubplate"):
+        return s
+
+    wav_path = str(Path(_text(s.get("source_path"), "source_path")).expanduser().resolve())
+    if not Path(wav_path).is_file():
+        raise PocketError(f"lock_slot_studio_grid source_path not found: {wav_path}")
+    inf = sf.info(wav_path)
+    sr = int(inf.samplerate)
+    dur_s = float(inf.duration)
+    nbpm = float(true_bpm if true_bpm is not None else s.get("native_bpm", 124.0))
+    if not (20.0 <= nbpm <= 400.0):
+        raise PocketError(f"lock_slot_studio_grid native_bpm must be in [20, 400], got {nbpm}")
+    s["native_bpm"] = round(nbpm, 4)
+    spb = 60.0 / nbpm
+    bar_s = 4.0 * spb
+
+    st_s = max(0.0, float(s.get("source_start_sec", 0.0)))
+    dur_b = float(s.get("duration_beats", 32.0))
+
+    r0 = max(0.0, st_s - 4.0)
+    r1 = min(dur_s, st_s + min(220.0, dur_b * spb + 4.0))
+    f0 = round(r0 * sr)
+    f1 = round(r1 * sr)
+    if f1 - f0 < max(sr * 4, 2048):
+        return s
+
+    x, _ = sf.read(wav_path, start=f0, stop=f1, dtype="float64", always_2d=True)
+    m = np.mean(x, axis=1)
+    hop = max(1, round(0.004 * sr))
+    dt_f = hop / float(sr)
+    hi_top = min(4800.0, sr * 0.45)
+    lo = sosfiltfilt(butter(3, [45.0, min(210.0, sr * 0.4)], btype="bandpass", fs=sr, output="sos"), m)
+    hi = sosfiltfilt(butter(3, [min(900.0, hi_top * 0.5), hi_top], btype="bandpass", fs=sr, output="sos"), m)
+    nf = len(lo) // hop
+    if nf < 32:
+        return s
+    e_lo = np.sqrt(np.mean(lo[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+    e_hi = np.sqrt(np.mean(hi[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+    f_lo = np.maximum(0.0, np.diff(e_lo, prepend=e_lo[0]))
+    f_hi = np.maximum(0.0, np.diff(e_hi, prepend=e_hi[0]))
+    f_lo /= float(np.std(f_lo)) + 1e-9
+    f_hi /= float(np.std(f_hi)) + 1e-9
+
+    t_ax = r0 + np.arange(nf, dtype=np.float64) * dt_f
+    n_bins_b = 80
+    b_phase = ((t_ax % spb) / spb * n_bins_b).astype(int) % n_bins_b
+    hist_lo = np.bincount(b_phase, weights=f_lo, minlength=n_bins_b)
+    hist_all = np.bincount(b_phase, weights=f_lo + 0.55 * f_hi, minlength=n_bins_b)
+    kern = np.array([0.25, 0.5, 0.25], dtype=np.float64)
+    comb = np.convolve(np.pad(hist_lo + 0.6 * hist_all, 1, mode="wrap"), kern, mode="valid")
+    beat_phi = (int(np.argmax(comb)) / float(n_bins_b)) * spb
+
+    k_lo = math.ceil((r0 + 0.2 - beat_phi) / spb)
+    k_hi = math.floor((r1 - 0.2 - beat_phi) / spb)
+    bts = beat_phi + np.arange(k_lo, k_hi, dtype=np.float64) * spb
+    if len(bts) >= 8:
+        best_df, best_sc = 0.0, -1e9
+        for df in np.arange(-0.016, 0.0165, 0.002):
+            idxs = np.clip(np.round((bts + df - r0) / dt_f).astype(int), 0, nf - 1)
+            sc = float(np.mean(f_lo[idxs] + 0.4 * f_hi[idxs]))
+            if sc > best_sc:
+                best_sc, best_df = sc, float(df)
+        beat_phi = (beat_phi + best_df) % spb
+
+    bar_scores: list[float] = []
+    for offset in range(4):
+        cand_bar0 = beat_phi + offset * spb
+        n_bars = math.floor((r1 - 0.5 - cand_bar0) / bar_s)
+        lo_bar = max(0, math.ceil((r0 + 0.2 - cand_bar0) / bar_s))
+        if n_bars - lo_bar < 2:
+            bar_scores.append(-1e9)
+            continue
+        b_starts = cand_bar0 + np.arange(lo_bar, n_bars, dtype=np.float64) * bar_s
+
+        def _at(b_off: float, arr: np.ndarray, _starts: np.ndarray = b_starts) -> float:
+            idxs = np.clip(np.round((_starts + b_off * spb - r0) / dt_f).astype(int), 0, nf - 1)
+            return float(np.mean(arr[idxs]))
+
+        sc_bar = (
+            1.4 * _at(0.0, f_lo)
+            + 0.5 * _at(2.0, f_lo)
+            + 0.65 * (_at(1.0, f_hi) + _at(3.0, f_hi))
+            - 0.35 * (_at(1.0, f_lo) + _at(3.0, f_lo))
+        )
+        bar_scores.append(sc_bar)
+    best_off = int(np.argmax(bar_scores)) if max(bar_scores) > -1e8 else 0
+    bar1_phi = (beat_phi + best_off * spb) % bar_s
+
+    n_bar_idx = max(0, round((st_s - bar1_phi) / bar_s))
+    snapped_st = bar1_phi + n_bar_idx * bar_s
+    while snapped_st > bar_s and (dur_s - snapped_st) < (dur_b * spb + 0.1):
+        snapped_st -= bar_s
+
+    t_zero = beat_phi if beat_phi >= 0.002 else 0.0
+    start_beat_idx = max(0, round((snapped_st - t_zero) / spb))
+    snapped_st = t_zero + start_beat_idx * spb
+    max_beats = max(4, math.floor((dur_s - t_zero - 0.01) / spb))
+    wms = [[round(t_zero + b * spb, 8), float(b)] for b in range(0, max_beats + 1, 4)]
+    if wms[-1][0] < dur_s - 0.02:
+        wms.append([round(dur_s - 0.005, 8), round((dur_s - 0.005 - t_zero) / spb, 6)])
+
+    s["source_start_sec"] = round(snapped_st, 6)
+    s["loop_start_beat"] = float(start_beat_idx)
+    s["warp_markers"] = wms
+    s["studio_grid_locked"] = True
+    return s
+
+
+def _shift_warp_markers_uniform(
+    wms: list[list[float]],
+    dt_sec: float,
+    max_s: float,
+    ls_b: float,
+    dur_b: float,
+) -> list[list[float]] | None:
+    """Uniformly shift warp markers by dt_sec while safely clamping 0.0s starts and exact-length ends."""
+    if len(wms) < 2:
+        return None
+    work: list[tuple[float, float]] = [(float(w[0]), float(w[1])) for w in wms]
+    if work[0][0] + dt_sec < 0.0 and len(work) >= 2:
+        b_lead = work[0][1] + 1.0
+        if b_lead < work[1][1] - 1e-3:
+            s_lead = _beat_to_sec_on_markers(b_lead, work)
+            work.insert(1, (s_lead, b_lead))
+    if work[-1][0] + dt_sec >= max_s - 0.002 and len(work) >= 2:
+        b_tail = work[-1][1] - 1.0
+        if b_tail > work[-2][1] + 1e-3:
+            s_tail = _beat_to_sec_on_markers(b_tail, work)
+            work.insert(-1, (s_tail, b_tail))
+
+    shifted: list[list[float]] = []
+    last_idx = len(work) - 1
+    for k, (s_val, b_val) in enumerate(work):
+        ns = round(s_val + dt_sec, 8)
+        if k == 0 and ns < 0.0:
+            ns = 0.0
+        elif k == last_idx and ns >= max_s - 0.002:
+            ns = round(max_s - 0.002, 8)
+        if 0.0 <= ns < max_s - 0.001:
+            shifted.append([ns, b_val])
+    if (
+        len(shifted) < 2
+        or math.ceil(shifted[0][1] - 1e-6) > ls_b
+        or _max_beat_from_warps(shifted, max_s) < (ls_b + dur_b - 0.05)
+        or not all(
+            shifted[k][0] < shifted[k + 1][0] and shifted[k][1] < shifted[k + 1][1]
+            for k in range(len(shifted) - 1)
+        )
+    ):
+        return None
+    return shifted
+
+
 def solve_all_overlap_phases(
     slots: list[dict],
     *,
@@ -1222,6 +1384,7 @@ def solve_all_overlap_phases(
     max_lag_ms: float = 15.0,
     step_beats: float = 4.0,
     max_slope_pct: float = 0.015,
+    wide_half_beat_pass: bool = False,
 ) -> list[dict]:
     """IMP-13 & IMP-30 loop_start_beat-aware two-endpoint full-overlap phase & tempo-slope solver.
 
@@ -1283,6 +1446,95 @@ def solve_all_overlap_phases(
         pre_worst = l1 if abs(l1) >= abs(l2) else l2
         cur_s["pre_shift_lag_ms"] = round(float(pre_worst), 3)
         shifted_deck = None
+
+        # Optional wide half-beat pre-pass (±0.48 * beat_ms, capped at 240 ms) to catch large
+        # constant-BPM grid offsets (e.g. half-beat ±210 ms misalignment) before the canonical
+        # subdivision-safe fine pass.
+        if wide_half_beat_pass:
+            ov_dur_s = max(
+                0.5,
+                _beat_to_sec_local(arr_st + ov, tempo_bpm, tempo_curve)
+                - _beat_to_sec_local(arr_st, tempo_bpm, tempo_curve),
+            )
+            local_bpm_ov = (ov / ov_dur_s) * 60.0
+            wide_ms = min(240.0, 0.48 * (60000.0 / max(40.0, min(260.0, local_bpm_ov))))
+            ls_b_w = float(cur_s.get("loop_start_beat", 0.0))
+            cur_dur_b_w = float(cur_s.get("duration_beats", float(cur_s["arr_end_beat"]) - arr_st))
+            for _wpass in range(2):
+                wl1, wg1, wz1 = _measure_overlap_lag(
+                    pa, pb, prev_s, cur_s, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve, max_search_ms_override=wide_ms
+                )
+                wl2, wg2, wz2 = _measure_overlap_lag(
+                    pa, pb, prev_s, cur_s, arr_st, prev_st, half, half, tempo_bpm, tempo_curve, max_search_ms_override=wide_ms
+                )
+                wla, wga, _wza = _measure_overlap_lag(
+                    pa, pb, prev_s, cur_s, arr_st, prev_st, 0.0, ov, tempo_bpm, tempo_curve, max_search_ms_override=wide_ms
+                )
+                if _wpass == 0:
+                    w_pre_worst = wl1 if abs(wl1) >= abs(wl2) else wl2
+                    cur_s["pre_shift_lag_ms"] = round(float(w_pre_worst), 3)
+                if max(abs(wl1), abs(wl2)) <= max_lag_ms:
+                    break
+                if max(wg1, wg2, wga) < 0.03:
+                    break
+                w_base = wz1 + wz2
+                w_best_score = w_base
+                w_best_choice: tuple[str, list[list[float]]] | None = None
+                cur_wms_w = cur_s["warp_markers"]
+                prev_ls_w = float(prev_s.get("loop_start_beat", 0.0))
+                prev_dur_b_w = float(prev_s.get("duration_beats", float(prev_s["arr_end_beat"]) - prev_st))
+                prev_ov_start_b_w = prev_ls_w + (arr_st - prev_st)
+                prev_wms_w = prev_s["warp_markers"]
+                dt_cands_w = [
+                    -wla / 1000.0,
+                    +wla / 1000.0,
+                    -0.5 * (wl1 + wl2) / 1000.0,
+                    +0.5 * (wl1 + wl2) / 1000.0,
+                    -wl1 / 1000.0,
+                    +wl1 / 1000.0,
+                ]
+                for dt_u in dt_cands_w:
+                    if abs(dt_u) < 0.005:
+                        continue
+                    cand_u = _shift_warp_markers_uniform(cur_wms_w, dt_u, inf_b.duration - 0.005, ls_b_w, cur_dur_b_w)
+                    if cand_u is not None:
+                        tw_u = dict(cur_s)
+                        tw_u["warp_markers"] = cand_u
+                        nl1_u, _ng1_u, nz1_u = _measure_overlap_lag(
+                            pa, pb, prev_s, tw_u, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve, max_search_ms_override=wide_ms
+                        )
+                        nl2_u, _ng2_u, nz2_u = _measure_overlap_lag(
+                            pa, pb, prev_s, tw_u, arr_st, prev_st, half, half, tempo_bpm, tempo_curve, max_search_ms_override=wide_ms
+                        )
+                        if (nz1_u + nz2_u) > w_best_score + 0.02 and (abs(nl1_u) + abs(nl2_u)) < (abs(wl1) + abs(wl2)):
+                            w_best_score = nz1_u + nz2_u
+                            w_best_choice = ("B", cand_u)
+                    cand_a_w = _apply_trailing_overlap_shift_track_a(
+                        prev_wms_w, prev_ls_w, prev_dur_b_w, prev_ov_start_b_w, ov, dt_u, dt_u, inf_a.duration - 0.005
+                    )
+                    if cand_a_w is not None:
+                        twa_u = dict(prev_s)
+                        twa_u["warp_markers"] = cand_a_w
+                        nl1_a, _ng1_a, nz1_a = _measure_overlap_lag(
+                            pa, pb, twa_u, cur_s, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve, max_search_ms_override=wide_ms
+                        )
+                        nl2_a, _ng2_a, nz2_a = _measure_overlap_lag(
+                            pa, pb, twa_u, cur_s, arr_st, prev_st, half, half, tempo_bpm, tempo_curve, max_search_ms_override=wide_ms
+                        )
+                        if (nz1_a + nz2_a) > w_best_score + 0.02 and (abs(nl1_a) + abs(nl2_a)) < (abs(wl1) + abs(wl2)):
+                            w_best_score = nz1_a + nz2_a
+                            w_best_choice = ("A", cand_a_w)
+                if w_best_choice is None:
+                    break
+                w_who, w_wms = w_best_choice
+                shifted_deck = w_who
+                if w_who == "B":
+                    cur_s["warp_markers"] = w_wms
+                    cur_s["source_start_sec"] = round(_beat_to_sec_on_markers(ls_b_w, w_wms), 6)
+                else:
+                    prev_s["warp_markers"] = w_wms
+            l1, g1, z1 = _measure_overlap_lag(pa, pb, prev_s, cur_s, arr_st, prev_st, 0.0, half, tempo_bpm, tempo_curve)
+            l2, g2, z2 = _measure_overlap_lag(pa, pb, prev_s, cur_s, arr_st, prev_st, half, half, tempo_bpm, tempo_curve)
 
         for _pass in range(2):
             if _pass > 0:
@@ -1831,6 +2083,9 @@ def set_build_als(
     return_fx: dict | None = None,
     auto_subdivision_pivot: bool = True,
     auto_bar1_parity: bool = False,
+    studio_grid_lock: bool = False,
+    envelope_profile: str = "strict",
+    opener_filter_bloom_beats: float = 0.0,
     strict_energy_floor: bool = True,
     strict_tempo_fold_check: bool = False,
 ) -> dict:
@@ -1847,6 +2102,14 @@ def set_build_als(
         raise PocketError("snap_backbeat must be a boolean")
     if type(auto_bar1_parity) is not bool:
         raise PocketError("auto_bar1_parity must be a boolean")
+    if type(studio_grid_lock) is not bool:
+        raise PocketError("studio_grid_lock must be a boolean")
+    if envelope_profile not in _VALID_ENVELOPE_PROFILES:
+        raise PocketError(
+            f"Unsupported envelope_profile {envelope_profile!r}; expected one of {_VALID_ENVELOPE_PROFILES}"
+        )
+    if type(opener_filter_bloom_beats) not in (int, float) or float(opener_filter_bloom_beats) < 0.0:
+        raise PocketError("opener_filter_bloom_beats must be a number >= 0.0")
     if warp_step_beats != "auto" and (type(warp_step_beats) is not int or warp_step_beats < 2):
         raise PocketError("warp_step_beats must be an integer >= 2 or 'auto'")
     if staging_audio_format not in ("preserve", "wav24"):
@@ -2080,7 +2343,22 @@ def set_build_als(
         clip_warps: list[tuple[float, float]] | None = None
         warp_resid_ms: float | None = None
         grid_origin_s = 0.0
-        if slot.get("warp_markers") is not None:
+        if (
+            studio_grid_lock
+            and slot.get("warp_markers") is None
+            and not slot.get("free_time_unwarped")
+            and not slot.get("pre_locked_dubplate")
+        ):
+            locked_slot = lock_slot_studio_grid(
+                {**slot, "source_path": str(src_path), "native_bpm": native_bpm, "source_start_sec": src_start_sec},
+                true_bpm=native_bpm,
+            )
+            if locked_slot.get("warp_markers") is not None:
+                clip_warps = _validate_warp_markers(locked_slot["warp_markers"])
+                src_start_sec = float(locked_slot["source_start_sec"])
+                grid_origin_s = clip_warps[0][0]
+                skip_aural_resnap = True
+        elif slot.get("warp_markers") is not None:
             clip_warps = _validate_warp_markers(slot["warp_markers"])
             grid_origin_s = clip_warps[0][0]
         elif not skip_aural_resnap and multi_warp and zero_phase_lock:
@@ -2486,6 +2764,8 @@ def set_build_als(
                     if slot.get("dub_wash_cymbal_swell") is not None
                     else {}
                 ),
+                **({"free_time_unwarped": True} if slot.get("free_time_unwarped") else {}),
+                **({"studio_grid_locked": True} if studio_grid_lock and skip_aural_resnap else {}),
             }
         )
         cur_end = end_b
@@ -2916,6 +3196,9 @@ def set_build_als(
         "multi_warp": multi_warp,
         "warp_step_beats": warp_step_beats,
         "snap_backbeat": snap_backbeat,
+        "studio_grid_lock": studio_grid_lock,
+        "envelope_profile": envelope_profile,
+        **({"opener_filter_bloom_beats": round(float(opener_filter_bloom_beats), 4)} if float(opener_filter_bloom_beats) > 0.0 else {}),
         "loudness_mode": loudness_mode,
         **({"loudness_staging": loudness_staging} if loudness_staging else {}),
         "total_beats": cur_end,
