@@ -49,10 +49,10 @@ local and composable:
 2. **Pocket *(built today)*** — A local Python library of composable,
    single-purpose musical providers — exposed identically through Python, the
    `pocket` CLI and MCP — plus immutable artifact stores covering audio
-   inspection ([Peek](peek.md)), practice contexts and browser listening
-   review, harmony and MIDI, playable sample zones, stem isolation, opt-in
-   offline DSP, optional Ableton Live adapters and a dedicated corner for set
-   planning.
+   inspection ([Peek](peek.md)), multi-part transcription and notation
+   ([Chalk](chalk.md)), practice contexts and browser listening review, harmony
+   and MIDI, playable sample zones, stem isolation, opt-in offline DSP, optional
+   Ableton Live adapters and a dedicated corner for set planning.
 3. **[Clasp](clasp.md) *(built today)*** — A thin local loopback gateway
    boundary (`pocket.clasp/v1`) so focused micro-applications can send
    schema-validated, workspace-scoped requests to Pocket without importing
@@ -74,8 +74,8 @@ play a traditional instrument:
   reproducible stems, opt-in DSP profiles and lossless A/B comparisons without
   hidden coloration.
 - **Instrumentalists and vocalists** who want to loop and compare practice
-  passages, work with exact cues and tempo maps, or pin listening notes to the
-  exact moment they heard.
+  passages, transcribe recordings to clean sheet music with [Chalk](chalk.md),
+  or pin listening notes to the exact moment they heard.
 - **Composers, arrangers and educators** who want rational-time chord
   progressions, enharmonic spellings, voicing comparisons, bar-by-bar edition
   diffs and MusicXML/ABC/MIDI exports that keep drafts distinct from authored

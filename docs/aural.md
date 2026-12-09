@@ -31,10 +31,10 @@ Four rules hold across every `.aural` file and every tool built on top of it:
 | **Explicit layers and coverage** | Evidence is organized into named layers (`signal.window`, `rhythm.attack`, `harmony.chord`, `pitch.note`, `structure.phrase`, and more). Every layer records its **coverage** interval: zero rows inside an uncovered span never means silence or absence. |
 | **Four separated evidence kinds** | Every record declares one `basis`, enforced by SQLite itself: `measurement`, `hypothesis`, `authored` or `listener`. Disagreements stay visible, and a signal check never turns into a musical verdict. |
 
-Because `.aural` files are immutable editions, adding richer analysis, an
-authored score or timed lyrics always writes a **new child `.aural` file** that
-remembers its parent. Your original recording and earlier editions stay
-untouched.
+Because `.aural` files are immutable editions, adding richer analysis, a
+[Chalk](chalk.md) transcription, an authored score or timed lyrics always
+writes a **new child `.aural` file** that remembers its parent. Your original
+recording and earlier editions stay untouched.
 
 ## Build and query your first store
 
@@ -70,6 +70,10 @@ percussive beat-grid and phrase prep.
 
 AURAL is the shared evidence layer connecting Pocket's tools:
 
+- **[Chalk](chalk.md)** separates, transcribes, quantizes and engraves
+  multi-part recordings into `.aural` editions (`pitch.note` hypotheses and
+  multi-staff draft scores) before promoting reviewed drafts into authored
+  scores.
 - **[Harmony](harmony.md) and [MIDI](midi.md)** bridge directly to and from
   `.aural` files via `aural_to_material` and `material_to_aural_score`, keeping
   audio measurements, chord progressions and symbolic notes aligned.

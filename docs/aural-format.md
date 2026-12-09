@@ -39,7 +39,7 @@ milliseconds without touching the original WAV or FLAC file.
 | `rhythm.grid`, `rhythm.phrase` | `hypothesis` | Cross-crop reconciled pulse grids (preserving competing `1x`, `1/2x`, `2x`, `4:3` families) and candidate bar/phrase boundaries |
 | `harmony.chroma` | `measurement` / `hypothesis` | Pitch-class chroma energy profiles and optional tonal-center correlation hypotheses |
 | `harmony.chord` | `hypothesis` / `authored` | Timed chord-symbol hypotheses (`triad_v1` or split-register `pocket.harmony.jazz-chords/v1`) or authored score chord tracks |
-| `pitch.f0`, `pitch.note` | `hypothesis` / `authored` | Scoped fundamental frequency estimates, optional learned note hypotheses or embedded authored score notes |
+| `pitch.f0`, `pitch.note` | `hypothesis` / `authored` | Scoped fundamental frequency estimates, [Chalk](chalk.md) or learned note hypotheses, or embedded authored score notes |
 | `structure.repeat`, `structure.boundary`, `structure.phrase` | `hypothesis` / `authored` | Recurring texture candidates, acoustic change points and rehearsal or form marks |
 | `x.pocket.*` | varies | Pocket-specific extension layers such as `x.pocket.low_end_dropouts`, `x.pocket.handoff_measurements`, `x.pocket.live_capture` and `x.pocket.live_gap` |
 
