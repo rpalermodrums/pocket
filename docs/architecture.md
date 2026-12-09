@@ -1,92 +1,164 @@
 # Architecture
 
-Pocket is a local Python package. The `pocket` command line and the optional
-`pocket-mcp` server call the same functions that Python code does. They are
-three doors into one implementation, not three implementations. No hosted
-service, model download or running DAW is needed for the core tools.
+> **In brief.** Pocket is designed as a four-layer local ecosystem: **AURAL**
+> (portable SQLite recording evidence), **Pocket** (the composable provider
+> library for Python, CLI and MCP), **Clasp** (the planned local gateway
+> boundary where applications talk to the stack), and **Apps** (focused
+> official and community micro-applications). Today, AURAL and Pocket are built
+> and usable directly, alongside two narrow local browser pages; Clasp and the
+> broader micro-app layer are planned next steps.
 
-Pocket's goal is an agentic toolkit for music across practice, composition and
-performance. The design choices below follow from one principle: **a musical
-decision should rest on evidence you can inspect, and every experiment should be
-reversible.** For a gentler introduction to the vocabulary, read
-[key ideas](concepts.md) first.
+Pocket's goal is a genre-agnostic toolkit for music makers and their AI agents
+across analysis, transcription, practice, composition and performance. Every
+boundary below follows one rule: **a musical decision should rest on evidence
+you can inspect, and every experiment should be reversible.** For the broader
+motivation, read [Why Pocket](why-pocket.md); for everyday vocabulary, read
+[Key ideas](concepts.md).
 
-The [musical context layer](musical-context.md) is the foundation for explicit
-clocks, authored anchors and repeated occurrences. Its original-rate practice
-renderer shares signal-evidence code with the Ableton audition adapter. Provider
-discovery (`capabilities_list`) always describes what is actually installed.
+## The four-layer ecosystem
 
-## Records and clocks
+![The four-layer Pocket ecosystem: AURAL at the foundation, Pocket providers above it, Clasp (planned local gateway boundary) in the middle, and official and community micro-apps at the top.](../assets/ecosystem-layers.svg)
 
-An **asset** identifies exact file bytes and decoded sample metadata. An analysis **region** keeps its original-source frame bounds. A **Thread** describes saved clip and control intent, with separate arrangement beats and source positions. A **handle** identifies an immutable compressed snapshot and the saved project/dependency versions that make it applicable. A **trial** binds its sources, explicit variation, generated output bytes and scoped listener feedback.
+Each layer has a strict boundary so tools stay small, testable and replaceable:
 
-Source seconds are not arrangement seconds. A clip's physical start is not necessarily its musical cue. Warped source mappings use the saved markers; natural passages use the supported tempo map. Unsupported mapping cases return an explicit unknown instead of an approximate answer disguised as exact.
+### Layer 1 · AURAL *(built today)*
 
-JSON schema identifiers mark the record family/version. The package uses validated provider functions and generated-fixture regression tests rather than a separate schema compiler. Changes to output contracts need tests and a version decision. Native trial manifests are now v2; query/summary/handle records introduce their own v1 families, while Peek's additive evidence retains its v1 family and records analysis version 1.1.2.
+**[AURAL](aural.md)** (`pocket.aural/v1`) is the evidence backbone for whole
+recordings. Each `.aural` file is a self-contained SQLite database pinned to a
+recording's exact SHA-256 byte hash and native sample rate. Every row uses
+half-open integer source frames `[start_frame, end_frame)`, declares explicit
+temporal coverage, and enforces one of four evidence kinds (`measurement`,
+`hypothesis`, `authored` or `listener`) at the database level. Enriching,
+transcribing or scoring a recording writes a new immutable child edition
+without modifying the parent.
 
-## Provider boundaries
+### Layer 2 · Pocket *(built today)*
 
-- `assets.py`: stable file hashing and decoded metadata. Identical bytes retain identity after renaming; clean/explicit versions cannot collapse by title.
-- `peek.py` and `rhythm_continuity.py`: bounded signal evidence, independent band-phase modes, crop refits, local phase/count warnings and tonal content. Scores are heuristic; no automatic edit follows them.
-- `aural_*.py` ([AURAL](aural.md)): portable SQLite (`pocket.aural/v1`) whole-recording stores covering extended signal bands, ITU-R BS.1770-4 loudness, drum-band transients, tempo-fold checks, groove feel and brightness, Bar-1 parity, split-register chroma/jazz chord hypotheses, cross-edition comparisons, multi-deck handoff and remix layer audits, live capture sealing, and bidirectional bridges to Pocket Core artifacts.
-- `musical_context.py`, `practice_render.py` and `practice_review_server.py`: source-bound clocks, occurrences, anchors, exact practice renders, browser previews and the loopback listening review page.
-- `material.py`, `midi_*.py`, `harmony_*.py`, `midi_reference_render.py` and `sample_material.py`: immutable rational-time MIDI material, enharmonic spelling, harmony progressions, deterministic voicing proposals, pure NumPy/SciPy reference synthesis, playable sample zones and recorded MIDI performance extraction.
-- `stem_isolation.py` and `stem_sam_runner.py`: deterministic zero-phase EQ/Mid-Side stem carving and optional isolated-subprocess SAM Audio / custom-adapter separation with Metal/MLX preflight and untouched raw stems.
-- `dsp_adapters.py`: explicit, versioned offline resampling (`catmull_rom_cubic/v1`, `libsoxr_28bit/v1`), pitch-preserving time-stretching (`librubberband_mixed_formant/v1`), quantized bar-aligned pre-roll warping and optional `pedalboard_dsp/v1` chains.
-- `thread.py` and `timing.py`: read saved Live XML, resolve active source references and supported source/arrangement mappings. Stock control inspection does not evaluate device DSP.
-- `thread_queries.py` and `source_frames.py`: immutable snapshot handles, bounded timestamp queries, explicit omission budgets and inward conversion to complete source frames. Queries verify the snapshot, ALS and dependency versions; unsupported mappings remain unknown.
-- `set_build_als.py` and `set_audition.py`: offline declarative `.als` set builder (tempo terraces, two-endpoint overlap phase/slope lock, four-band register handoffs, native EQ8/Warp/BassMono tuning) and transition-window audition staging/review.
-- `stitch.py`, `feedback.py`, `baste.py` (`devices/baste/`) and `pipette.py`: transition trials, scoped listener feedback, fresh read-only live observation through the Max for Live device, and explicit kept-trial promotion with collected-reference-only child rewrites.
-- `record_bag.py`, `weave.py`, `whisker.py`, `acquisition.py`, `spotify_bridge.py`, `music_embeddings.py`, `workspace_server.py` and `shuttle*.py`: sealed record bags (including AURAL-enriched bags), deterministic and exploratory set planning, revision-checked next-record sessions, groove-feel chapter clustering, strict recording acquisition, optional Spotify/CLAP adapters and experimental Serato live play.
-- `cli.py`, `mcp_server.py` and `capabilities.py`: the common tool surface and live discovery (`capabilities_list`). Python, CLI and MCP call the same public providers with validated schemas and opt-in `pocket.error/v2`/`v3` structured errors.
+**Pocket** (`pocket_music`) is the local Python package of composable,
+single-purpose providers. Python imports, the `pocket` CLI and the `pocket-mcp`
+server are three doors into the exact same functions — never three separate
+implementations. Alongside AURAL editions, Pocket manages immutable
+content-addressed **artifact stores** (`store_root/artifacts/<sha256>/`) with
+idempotent request journals (`requests/<request_id>/`) for musical contexts,
+MIDI material, harmony progressions, sample zones, practice renders and
+listening reports. Live discovery (`capabilities_list`) always reports what is
+actually installed on your machine.
 
-The integer source-frame pair is the preferred boundary from a set query to Peek. The conversion snaps at most 0.1 sample of floating-point overshoot at a file endpoint, and otherwise rounds inward. It records every adjustment and never interprets mapping precision as certainty about a musical downbeat.
+### Layer 3 · Clasp *(planned — does not exist yet)*
 
-Native v2 preparation first collects supported active dependencies and proves the declared reference rewrites and media shift through XML rollback/readback. Validation after moving the project uses collected relative files and hashes. Render attachment preserves independent artifact, signal, loading and export labels. `ready_to_compare` requires usable expected signal and appropriate reported native observations; it never becomes a perceptual verdict.
+**Clasp** is the planned thin local gateway boundary where external
+applications will interact with Pocket. Instead of importing internal Python
+modules or mutating files on disk directly, micro-applications will send all
+traffic through Clasp, which will enforce the same contracts Pocket already
+uses on CLI and MCP:
 
-Analysis and project outputs can contain local paths. Keep those in a local working directory outside the repository. The package never uploads audio. An MCP client runs with the filesystem access of the local server process; use it with trusted agents.
+- Live capability discovery (`capabilities_list`) and explicit profile checks
+- Schema-validated JSON requests and idempotent `request_id` replay/conflict rules
+- Explicit store/path scoping so an app can touch only authorized workspaces
+- Attribution enforcement (keeping `actor_kind: "human"` vs. `"agent"` distinct)
+- Structured `pocket.error/v3` refusals with corrective hints
+
+> **Current status:** Clasp does **not** exist yet, and Pocket currently
+> exposes **no general HTTP API**. Today, scripts use Python or the `pocket`
+> CLI, and AI agents connect over local stdio MCP (`pocket-mcp`).
+
+### Layer 4 · Apps *(local pages today; broader ecosystem planned)*
+
+**Apps** are small, focused interfaces built for one musical job — official
+tools maintained alongside Pocket as well as community-built micro-applications
+(such as a chord-voicing bench, transcription verifier, practice looper or
+crate planner). Because an app sends all musical traffic through Clasp, it
+stays lightweight, UI-focused and free of duplicated DSP, clock math or
+store-validation logic.
+
+Today, Pocket ships two narrow, single-purpose loopback pages that run directly
+on `127.0.0.1` on top of Pocket's Python providers:
+
+- [`pocket practice-review`](practice-review.md) — play a retained comparison
+  and save attributed human listening reports.
+- [`pocket workspace`](workspace.md) — browse a record bag, compare Weave
+  routes and run a shared Whisker session.
+
+Both pages preview how focused micro-apps keep listening and authoring clear
+without turning Pocket into a monolith.
+
+## How recordings and evidence flow
+
+![Evidence flow in Pocket: untouched original audio, MIDI and Live sets feed immutable AURAL editions and artifact stores with four separated evidence kinds, producing new child editions, exports, renders and attributed human listening without overwriting originals.](../assets/evidence-flow.svg)
+
+Four invariants hold across every subsystem:
+
+- **Untouched originals:** Recordings, MIDI files, saved Live sets and prior
+  trials are never edited in place.
+- **Explicit clocks:** Source frames, source seconds, arrangement quarter notes
+  (`arrangement_qn`), pulse, bar one and phrase start never silently collapse
+  into one another. Converting arrangement queries to source frames snaps at
+  most 0.1 sample of floating-point overshoot at a file endpoint and otherwise
+  rounds inward, recording every adjustment.
+- **Four separated evidence kinds:** Measurements, algorithmic hypotheses,
+  authored decisions and human listening reports stay distinct across both
+  `.aural` editions and artifact stores.
+- **Versioned contracts:** Every record family carries an explicit schema
+  identifier (such as `pocket.aural/v1` or `pocket.practice-render/v1`). Output
+  contract changes require regression tests and an explicit version decision.
+
+## Subsystems and module boundaries
+
+| Subsystem | Key modules | Responsibility |
+|---|---|---|
+| **Identity & contracts** | `assets.py`, `artifact_store.py`, `capabilities.py`, `cli.py`, `mcp_server.py`, `error_contracts.py` | Complete-file SHA-256 audio identity, immutable stores, request journals, live `capabilities_list` discovery, Python/CLI/MCP parity and opt-in `v2`/`v3` structured errors |
+| **AURAL backbone** | `aural_store.py`, `aural_build.py`, `aural_signal.py`, `aural_drum_grid.py`, `aural_harmony.py`, `aural_jazz_harmony.py`, `aural_enrich.py`, `aural_compare.py`, `aural_score.py`, `aural_score_export.py`, `aural_passages.py`, `aural_handoff.py`, `aural_live.py`, `aural_bridge.py`, `aural_tools.py` | Portable `.aural` SQLite editions covering v1/v2 spectral bands, ITU-R BS.1770-4 loudness, rhythm grids, tempo-fold checks, groove feel, split-register chord hypotheses, bar-by-bar edition diffs, authored polyphonic scores, MIDI/ABC/MusicXML export, timed passages, multi-source signal audits, live capture sealing and bidirectional Pocket Core bridges |
+| **Bounded audio inspection & hypotheses** | `peek.py`, `rhythm_continuity.py`, `audio_regions.py`, `audio_hypotheses.py`, `audio_pulse_hypotheses.py`, `audio_note_hypotheses.py`, `audio_hypothesis_jobs.py` | Zero-file bounded passage analysis, streaming region captures, deterministic and optional local-model pulse/note hypotheses, attributed corrections and owned cancellable POSIX workers |
+| **Chalk transcription & notation** | `chalk.py`, `chalk_separation.py`, `chalk_analysis.py`, `chalk_dsp.py`, `chalk_engrave.py`, `chalk_bp_runner.py` | Multi-part separation orchestration with hallucination gating and bleed arbitration, musical profile inference, monophonic/polyphonic/drum transcription, feel-aware MDL quantization, grand-staff engraving, MusicXML/ABC/MIDI/PDF export and explicit promotion to authored scores |
+| **Stem isolation & offline DSP** | `stem_isolation.py`, `stem_sam_runner.py`, `dsp_adapters.py` | Deterministic zero-phase EQ/Mid-Side stem carving, isolated-subprocess SAM Audio / custom-adapter separation with Metal/MLX preflight, and opt-in versioned resampling, pitch-preserving time-stretching, quantized pre-roll warping and optional `pedalboard` effects |
+| **Musical context & practice review** | `musical_context.py`, `time_maps.py`, `interpretations.py`, `context_edits.py`, `practice_audio.py`, `practice_comparisons.py`, `practice_envelopes.py`, `practice_previews.py`, `practice_review.py` | Source-bound clocks, occurrences, internal anchors, exact original-rate practice renders, join envelopes, declared PCM16 browser previews and the loopback listening review page |
+| **MIDI, harmony & sample zones** | `material.py`, `midi_*.py`, `harmony_*.py`, `midi_reference_render.py`, `curves.py`, `sample_material.py`, `performance.py`, `instrument_*.py` | Immutable rational-time MIDI material, enharmonic spelling, chord progressions, deterministic voicing proposals, pure NumPy/SciPy reference synthesis, control curves, per-note expression plans, playable sample zones and recorded MIDI performance extraction |
+| **Ableton Live adapters** | `thread.py`, `thread_queries.py`, `source_frames.py`, `stitch.py`, `feedback.py`, `baste.py`, `pipette.py`, `native_candidates.py`, `native_midi.py` | Read saved `.als` sets, map arrangement time to complete inward source frames, run transition trials with scoped feedback, observe open sessions read-only via Max for Live, promote kept trials, and run narrowly qualified supervised MIDI read/write workflows |
+| **Sets, crates & optional adapters** | `record_bag.py`, `weave.py`, `whisker.py`, `workspace.py`, `set_build_als.py`, `set_audition.py`, `shuttle*.py`, `acquisition.py`, `spotify_bridge.py`, `music_embeddings.py` | Sealed record bags (including AURAL enrichment), route planning, revision-checked next-record sessions, local workspace UI, offline `.als` DJ-set building and audition review, experimental Serato live play, strict recording acquisition and optional Spotify/CLAP adapters |
+
+## Native boundaries and local-first privacy
+
+- **Supervised native steps:** Ableton Live adapters collect active
+  dependencies, verify declared XML rewrites through readback, and keep
+  artifact validity, signal disposition, loading observation, export
+  observation and listening verdicts as five separate records.
+- **Local-first by default:** Analysis and project outputs can contain local
+  paths; keep them in an ignored working folder such as `private/`. Core
+  providers make no network requests, never upload audio and never download
+  models. An MCP server runs with your user account's local file access, so
+  connect only trusted agents.
 
 ## Built on
 
-Pocket stands on a small set of dependencies, each chosen for a specific job:
+Pocket stands on a lean core plus explicitly opt-in tools:
 
-- [NumPy](https://numpy.org/), [SciPy](https://scipy.org/) and
-  [soundfile](https://github.com/bastibe/python-soundfile) (with libsndfile)
-  provide numerical and audio-file primitives.
-- The [official MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)
-  powers the optional agent interface.
-- [Mido](https://github.com/mido/mido) handles optional Standard MIDI File
-  import and export (`[midi]` extra).
-- Optional [Pedalboard](https://spotify.github.io/pedalboard/) (`[dsp]` extra)
-  and external [FFmpeg](https://ffmpeg.org/) (`libsoxr` / `librubberband`)
-  power opt-in offline [DSP adapters](dsp-adapters.md) and
-  [recording acquisition](acquisition.md).
-- Ableton Live 12 and Max for Live are the first supported native hosts. Pocket
-  reads and writes declared Live `.als` set structures and ships its own Max
-  for Live devices.
-- Optional model adapters run [BeatThis](https://github.com/CPJKU/beat_this)
+- **Core:** Python 3.11+ standard library (including SQLite for `.aural`
+  editions), [NumPy](https://numpy.org/), [SciPy](https://scipy.org/) and
+  [soundfile](https://github.com/bastibe/python-soundfile) (libsndfile).
+- **Optional Python extras:** The
+  [official MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)
+  (`[agent]`), [Mido](https://github.com/mido/mido) (`[midi]`) and
+  [Pedalboard](https://spotify.github.io/pedalboard/) (`[dsp]`).
+- **Optional external CLIs:** [FFmpeg](https://ffmpeg.org/) (`libsoxr` /
+  `librubberband`) for high-precision offline [DSP adapters](dsp-adapters.md)
+  and [acquisition](acquisition.md), and local MuseScore CLI for optional
+  [Chalk](chalk.md) PDF / `.mscz` engraving exports.
+- **Optional DAW host:** Ableton Live 12 and Max for Live for Pocket's optional
+  Live adapters and bundled Max devices.
+- **Optional local model adapters:** [BeatThis](https://github.com/CPJKU/beat_this)
   (learned pulse), [Basic Pitch](https://github.com/spotify/basic-pitch) (note
   hypotheses), [LAION CLAP](https://huggingface.co/laion/clap-htsat-unfused)
-  (music embeddings) and local [SAM Audio](stems.md) (stem separation) in
-  separate environments you set up yourself. Pocket's note decoders adapt part
-  of Basic Pitch under its Apache-2.0 license, which is bundled alongside them.
+  (music embeddings) and local [SAM Audio](stems.md) (stem separation) run in
+  isolated environments you set up yourself. Pocket's note decoders adapt part
+  of Basic Pitch under its Apache-2.0 license, bundled alongside them.
 
-Core tests generate their own material. Third-party recordings and model
-weights are never test fixtures in Git.
+Core tests generate their own synthetic audio and MIDI fixtures at runtime.
+Third-party recordings and model weights are never committed to Git.
 
-## What comes next
+## Evolving the architecture
 
-Use Peek, Thread and Stitch on unfamiliar transitions, and record where each
-tool's representation was useful, ambiguous or wrong. That evidence decides
-what to build next: better beat and downbeat providers, selective note
-transcription, symbolic music models, broader editing or deeper native
-integration.
-
-The test is whether a tool improves a musical choice or removes repeated work.
-A plausible MIDI file, a more confident model or more infrastructure isn't
-enough on its own.
-
-[Baste](baste.md) observes a live session, and [Pipette](pipette.md) preserves
-an explicitly kept saved candidate. Neither expands Stitch's editing or its Max
-dependency collection. A future live writer will need its own separate
-qualification.
+Every new capability is judged by whether it helps a music maker make a better
+decision or removes repeated work without blurring evidence boundaries. See
+[Status and direction](status.md) and [What's supported](midi-capabilities.md)
+for what exists today, what is narrowly qualified inside Ableton Live, and what
+remains ahead.

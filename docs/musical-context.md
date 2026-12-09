@@ -339,7 +339,7 @@ beat after B's first frame.
 
 The example records no report and touches no DAW. It establishes mappings, locks
 and exact samples for synthetic clicks. It does not establish whether landing on
-bar one is musically better for any real passage: that needs a musician's chosen
+bar one is musically better for any real passage: that needs a music maker's chosen
 passage, where they hear bar one, and their own saved report.
 
 ## Retrieve scoped reports

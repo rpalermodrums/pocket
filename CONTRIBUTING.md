@@ -1,6 +1,6 @@
 # Contributing to Pocket
 
-Thanks for helping. Pocket is a musician-centered toolkit made of small, composable operations. If you're new, read [key ideas](docs/concepts.md) first; it explains the vocabulary the rules below rely on. Start with a concrete musical or user problem. For a new public capability, processing profile or artifact schema, open a proposal before building a large feature. A focused bug fix can start with a reproducible case.
+Thanks for helping. Pocket is a toolkit for music makers made of small, composable operations. If you're new, read [key ideas](docs/concepts.md) first; it explains the vocabulary the rules below rely on. Start with a concrete musical or user problem. For a new public capability, processing profile or artifact schema, open a proposal before building a large feature. A focused bug fix can start with a reproducible case.
 
 ## Set up and check your change
 

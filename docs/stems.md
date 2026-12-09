@@ -8,8 +8,8 @@
 > an isolated subprocess with reconstruction auditing and untouched raw stems.
 >
 > **Reach for it when** you need an isolated vocal, percussion layer or musical
-> phrase from a local recording for a remix, practice study or transition
-> handoff. **You need** a local audio file; ML separation also needs your own
+> phrase from a local recording for transcription, practice study, arranging
+> or a mix handoff. **You need** a local audio file; ML separation also needs your own
 > separately installed Python runtime and model checkpoint. Pocket never
 > downloads weights or installs ML libraries on its own.
 

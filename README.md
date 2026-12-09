@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/pocket.svg" alt="Pocket: Pip the field mouse tucked into a record sleeve, beside the Pocket wordmark." width="960"></p>
 
 <p align="center"><strong>The musical toolkit for agents.</strong><br>
-Composable tools for recordings, MIDI and arrangements. Use them from Python, the command line or an AI agent.</p>
+Composable tools for recordings, notation, MIDI, harmony and arrangements. Use them from Python, the command line or an AI agent.</p>
 
 <p align="center">
 <a href="https://github.com/rpalermodrums/pocket/actions/workflows/tests.yml"><img src="https://github.com/rpalermodrums/pocket/actions/workflows/tests.yml/badge.svg?branch=main" alt="Tests"></a>
@@ -11,23 +11,27 @@ Composable tools for recordings, MIDI and arrangements. Use them from Python, th
 
 <p align="center">
 <a href="https://rpalermodrums.github.io/pocket/">Website</a> ·
+<a href="docs/why-pocket.md">Why Pocket</a> ·
 <a href="docs/getting-started.md">Your first experiment</a> ·
-<a href="docs/concepts.md">Key ideas</a> ·
-<a href="docs/agents.md">Use with an agent</a> ·
+<a href="docs/aural.md">AURAL</a> ·
+<a href="docs/architecture.md">Architecture</a> ·
 <a href="docs/README.md">All guides</a>
 </p>
 
 ---
 
-Musicians talk about playing *in the pocket*: locked into the time, where
+Music makers talk about playing *in the pocket*: locked into the time, where
 everything feels right. Pocket is a set of tools built to be just as exact about
 time. It keeps track of which recording you mean, which clock a position
 belongs to, and who said what about the result.
 
 Each tool does one small job, shows its evidence and leaves your originals
-untouched. You and your agent decide what to build with them.
+untouched. Underneath them sits **[AURAL](docs/aural.md)**, a portable SQLite
+evidence store (`pocket.aural/v1`) that binds signal measurements, rhythm,
+harmony, transcriptions, scores and listening notes to a recording's exact
+bytes and sample frames.
 
-Pocket is open source and in early development.
+Pocket is genre-agnostic, open source and in early development.
 
 ## Why Pocket
 
@@ -62,29 +66,47 @@ step.
 
 ## The toolkit
 
+### Backbone, analysis and transcription
+
+| Tool | What it's for | Needs |
+|---|---|---|
+| [AURAL](docs/aural.md) | Pocket's evidence backbone: package whole-recording signal, loudness, rhythm, harmony, scores, lyrics and signal audits into one portable `.aural` SQLite file | Local audio |
+| [Peek](docs/peek.md) | Look inside one bounded passage: attacks, pulse candidates, tempo drift and tonal hints, with no files written | Local audio |
+| [Chalk](docs/chalk.md) | Separate, label, transcribe, quantize and engrave multi-part recordings into `.aural` editions and multi-staff MusicXML, ABC and MIDI | Local audio; own model for ML separation |
+| [Stem isolation](docs/stems.md) | Carve stems with zero-phase EQ/Mid-Side filtering or run isolated offline SAM Audio separation | Local audio; own model for ML |
+| [Explicit DSP adapters](docs/dsp-adapters.md) | Opt-in versioned resampling, pitch-preserving time-stretching, quantized pre-roll warping and offline effects | Optional `ffmpeg` or `dsp` extra |
+
+### Practice, harmony and MIDI
+
 | Tool | What it's for | Needs |
 |---|---|---|
 | [Musical context and practice](docs/musical-context.md) | Mark passages and cues, render exact alternatives, compare them | Nothing extra |
 | [Practice review](docs/practice-review.md) | Listen in your browser and save what you heard, pinned to the exact audio | macOS or Linux |
-| [Peek](docs/peek.md) | Look inside one passage: attacks, pulse candidates, tempo drift, tonal hints | Nothing extra |
-| [AURAL](docs/aural.md) | Package whole-recording signal, loudness, beat grids, groove feel, harmony and handoff audits into a portable `.aural` SQLite file | Nothing extra |
-| [MIDI and sound tools](docs/midi.md) | Create, edit, structure and export MIDI with explicit timing and locks | `midi` extra for files |
-| [Harmony, voicings and reference synthesis](docs/harmony.md) | Author rational-time chord progressions, enharmonic spellings, jazz voicings and deterministic reference audio | Nothing extra |
-| [Playable sample zones](docs/playable-materials.md) | Cut exact recording zones into pad triggers, export Live Drum Rack kits and recover recorded MIDI takes | Local audio |
-| [Stem isolation](docs/stems.md) | Carve stems with zero-phase EQ/Mid-Side filtering or run isolated offline SAM Audio separation | Local audio; own model for ML |
-| [Explicit DSP adapters](docs/dsp-adapters.md) | Opt-in versioned resampling, pitch-preserving time-stretching, quantized pre-roll warping and offline effects | Optional `ffmpeg` or `dsp` extra |
+| [Harmony, voicings and reference synthesis](docs/harmony.md) | Author rational-time chord progressions, enharmonic spellings, voicings and deterministic reference audio | Nothing extra |
+| [MIDI and sound tools](docs/midi.md) | Create, edit, structure and export MIDI with explicit timing, locks and expression | `midi` extra for files |
+| [Playable sample zones](docs/playable-materials.md) | Cut exact recording zones into pad triggers, export receiver kits and recover recorded MIDI takes | Local audio |
+
+### Ableton Live adapters
+
+| Tool | What it's for | Needs |
+|---|---|---|
 | [Thread](docs/thread.md) | Follow the clips and sources through a saved Ableton Live set | A saved `.als` |
 | [Stitch](docs/stitch.md) | Compare exact renders of a transition, with notes on what you heard | Rendered audio |
-| [Offline Live set builder](docs/set-builder.md) | Build a declarative `.als` set with tempo terraces and four-band handoffs, then stage multi-cue audition reviews | A template `.als` |
 | [Baste](docs/baste.md) | Take a read-only look at the Live session that's open right now | Live 12 Suite, macOS |
 | [Pipette](docs/pipette.md) | Carry one kept trial into a new project without disturbing the original | A Stitch trial |
-| [Weave](docs/weave.md) | Sketch several possible orders for a crate of records | A [record bag](docs/record-bag.md) |
-| [Whisker](docs/whisker.md) | Propose what could come next, in a session you share with an agent | A record bag |
-| [Shuttle](docs/shuttle.md) | Improvise from a crate with observed Serato controls and controller takeover | Experimental macOS / Serato / FLX4 profile |
 
-The names come from the pocket itself: it's sewn with thread and stitches, and
-Pip, the field mouse who lives in it, peeks out and feels the way with
-whiskers.
+### Sets and crates
+
+| Tool | What it's for | Needs |
+|---|---|---|
+| [Weave](docs/weave.md) | Sketch several possible orders for a [record bag](docs/record-bag.md) | A record bag |
+| [Whisker](docs/whisker.md) | Propose what could come next, in a session you share with an agent | A record bag |
+| [Offline Live set builder](docs/set-builder.md) | Build a declarative `.als` DJ set with tempo terraces and four-band handoffs, then stage transition audits | A template `.als` |
+| [Shuttle](docs/shuttle.md) | Improvise from a crate with observed Serato controls and hardware takeover | Experimental macOS / Serato / FLX4 profile |
+
+The names come from the pocket itself: it's sewn with thread and stitches,
+marked with chalk, and Pip, the field mouse who lives in it, peeks out and
+feels the way with whiskers.
 
 ## Use it with an agent
 
@@ -120,10 +142,10 @@ out of Git.
 
 ## Where it's heading
 
-Pocket isn't exclusive to any one genre, instrument, or DAW. After
-version 1, the aim is a responsive, living "band in a box": a practice partner
-that follows the form, comps, trades and adjusts to you, with jazz as an
-important proving ground. That needs its own real-time and musical evaluation.
+Pocket isn't exclusive to any one genre, instrument or DAW. After version 1,
+the aim is a responsive, living "band in a box": a practice partner that
+follows the form, comps, trades and adjusts to you in real time. That needs
+its own real-time and musical evaluation.
 [Status and direction](docs/status.md) separates what exists today from what's
 planned.
 

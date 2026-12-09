@@ -18,7 +18,7 @@
 
   // Every code block gets a copy button.
   const announce = document.createElement('p');
-  announce.className = 'visually-hidden'; announce.setAttribute('role', 'status');
+  announce.className = 'visually-hidden'; announce.setAttribute('role', 'status'); announce.setAttribute('aria-live', 'polite');
   document.body.append(announce);
   document.querySelectorAll('article pre').forEach(pre => {
     const code = pre.querySelector('code');
@@ -63,12 +63,20 @@
   const filter = document.getElementById('provider-filter');
   if (filter) {
     const providers = [...document.querySelectorAll('.provider')];
-    const update = () => {
-      const query = filter.value.trim().toLowerCase();
+    const params = new URLSearchParams(location.search);
+    if (params.has('q') && !filter.value) filter.value = params.get('q');
+    const update = syncUrl => {
+      const raw = filter.value.trim();
+      const query = raw.toLowerCase();
       providers.forEach(item => { item.hidden = !item.querySelector('summary').textContent.toLowerCase().includes(query); });
       document.getElementById('provider-count').textContent = `${providers.filter(item => !item.hidden).length} of ${providers.length} providers`;
+      if (syncUrl && history.replaceState) {
+        const next = new URL(location.href);
+        if (raw) next.searchParams.set('q', raw); else next.searchParams.delete('q');
+        history.replaceState(null, '', next);
+      }
     };
-    filter.addEventListener('input', update); update();
+    filter.addEventListener('input', () => update(true)); update(false);
     const target = document.getElementById(decodeURIComponent(location.hash.slice(1)));
     if (target?.classList.contains('provider')) { target.open = true; target.scrollIntoView(); }
   }
@@ -112,7 +120,7 @@
         const hits = terms.reduce((sum, term) => sum + count(doc.haystack, term), 0);
         const density = Math.min(4 * hits / Math.sqrt(1 + doc.haystack.length / 300), 12);
         const phrase = terms.length > 1 && doc.haystack.includes(query) ? 10 : 0;
-        const start = /^docs\/(concepts|getting-started|agents)\//.test(doc.location) ? 4 : 0;
+        const start = /^docs\/(why-pocket|concepts|getting-started|agents|aural|architecture)\//.test(doc.location) ? 4 : 0;
         return { doc, score: inTitle * 12 + density + phrase + start + (doc.location.includes('#') ? 1 : 0) };
       });
       // A matching section is more useful than its whole page, unless the page title itself matches.

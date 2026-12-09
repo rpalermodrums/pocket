@@ -1,10 +1,10 @@
 # Use Pocket with an agent
 
-Pocket was built to be a good instrument for an AI agent to play. Connect your
-agent to it, and the agent can capture passages, place cues, render
-alternatives, inspect MIDI and read saved sets on your machine. It hands back
-receipts you can check. You stay in charge of listening and of the musical
-decisions.
+> **In brief.** Connect an MCP-capable AI assistant to `pocket-mcp` on your own
+> machine so it can analyze recordings, transcribe parts, render alternatives
+> and read saved sets while handing back receipts you can check. Nothing is
+> hosted, no audio is uploaded, and you stay in charge of listening and every
+> musical decision.
 
 This page assumes you've run [your first experiment](getting-started.md). If a
 term is unfamiliar, see [key ideas](concepts.md).
@@ -71,10 +71,15 @@ small:
 > Look at seconds 30 to 45 of `private/my-recording.wav` with Peek. Tell me
 > which pulse rates are plausible, and don't decide where bar one is.
 
-> Build a `dj_prep` AURAL store for `private/my-recording.wav`, check for tempo
-> folds and Bar-1 parity, and report groove feel and candidate cue windows.
+> Build a `musical` AURAL store for `private/my-recording.wav`, enrich it with
+> extended chord hypotheses (`jazz_v1`), and report the tempo candidates and
+> loudness profile without deciding bar one.
 
-> Propose shell and rootless jazz voicings for this chord progression alongside
+> Transcribe `private/quartet-mix.wav` with Chalk in `tonal_focus` mode, inspect
+> any cross-stem bleed or conflicts, and export draft MusicXML and MIDI to a
+> new folder under `private/`.
+
+> Propose shell and rootless voicings for this chord progression alongside
 > `no_addition`, and render reference audio for practice review.
 
 > Prepare a practice comparison of these two passages. Don't record any

@@ -25,6 +25,7 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Pip the field mouse in a record sleeve beside the Pocket wordmark: composable tools for music.">
   <meta name="twitter:card" content="summary_large_image">
+  <link rel="preload" href="{{ 'assets/fonts/AtkinsonHyperlegibleNext.ttf' | url }}" as="font" type="font/ttf" crossorigin>
   <link rel="stylesheet" href="{{ 'style.css' | url }}">
   <link rel="icon" href="{{ 'assets/pip.svg' | url }}" type="image/svg+xml">
   <script src="{{ 'app.js' | url }}" defer></script>
@@ -34,8 +35,9 @@
 <header class="site-header">
   <a class="brand" href="{{ nav.homepage.url | url }}"><img src="{{ 'assets/pip.svg' | url }}" width="44" height="44" alt=""><span>pocket</span></a>
   <nav class="header-links" aria-label="Site">
-    <a href="{{ 'docs/getting-started/' | url }}">Get started</a>
-    <a href="{{ 'docs/concepts/' | url }}">Key ideas</a>
+    <a href="{{ 'docs/why-pocket/' | url }}">Why Pocket</a>
+    <a href="{{ 'docs/aural/' | url }}">AURAL</a>
+    <a href="{{ 'docs/architecture/' | url }}">Architecture</a>
     <a href="{{ 'reference/' | url }}">Reference</a>
     <a href="https://github.com/rpalermodrums/pocket">GitHub</a>
   </nav>
@@ -44,8 +46,8 @@
 <aside class="sidebar"><div class="sidebar-inner">
   <div class="search-box" role="search">
     <label for="site-search">Search the docs</label>
-    <input type="search" id="site-search" placeholder="Try cue, AURAL, MIDI, Live…" autocomplete="off" aria-describedby="search-status" aria-controls="search-results">
-    <p id="search-status" role="status"></p>
+    <input type="search" id="site-search" name="q" placeholder="Try AURAL, Chalk, cue, MIDI…" autocomplete="off" spellcheck="false" aria-describedby="search-status" aria-controls="search-results">
+    <p id="search-status" role="status" aria-live="polite"></p>
     <ul id="search-results"></ul>
     <noscript><p>Search needs JavaScript. Use the navigation or your browser’s Find command.</p></noscript>
   </div>

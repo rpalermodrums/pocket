@@ -54,15 +54,17 @@ vocabulary used here.
 
 | Tool | Use it to | Guide |
 |---|---|---|
+| AURAL | Pocket's evidence backbone: build, query, enrich, compare, score and bridge portable `.aural` SQLite stores | [AURAL](../../docs/aural.md) |
+| Peek | Inspect one bounded passage's attacks, pulse candidates, tempo drift and tonal evidence without writing files | [Peek](../../docs/peek.md) |
+| Chalk | Separate, label, transcribe, quantize and engrave multi-part recordings into `.aural` drafts and MusicXML/ABC/MIDI | [Chalk](../../docs/chalk.md) |
 | Context and practice | Capture passages, declare clocks and cues, render and compare exact alternatives | [musical context](../../docs/musical-context.md) |
-| Peek | Inspect a recording's attacks, pulse candidates, tempo drift and tonal evidence | [Peek](../../docs/peek.md) |
-| MIDI and sound | Import, generate, edit, structure and export MIDI, curves and sound plans | [MIDI](../../docs/midi.md) |
+| Harmony and MIDI | Author progressions, voicings, MIDI material, curves, sample zones and reference audio | [harmony](../../docs/harmony.md) · [MIDI](../../docs/midi.md) |
+| Stems and DSP | Carve or separate stems and run opt-in versioned resampling or time-stretching | [stems](../../docs/stems.md) · [DSP adapters](../../docs/dsp-adapters.md) |
 | Thread | Read a saved Ableton Live set and map arrangement time to source time | [Thread](../../docs/thread.md) |
 | Stitch | Compare exact renders of a transition, and prepare one controlled native change | [Stitch](../../docs/stitch.md) |
 | Baste | Observe the open Live session, read-only | [Baste](../../docs/baste.md) |
 | Pipette | Promote one explicitly kept, saved Stitch trial into a new project | [Pipette](../../docs/pipette.md) |
-| Weave | Propose several routes through a record bag for a brief | [Weave](../../docs/weave.md) |
-| Whisker | Propose next records in a shared, revision-checked session | [Whisker](../../docs/whisker.md) |
+| Sets and crates | Plan record bags and routes ([Weave](../../docs/weave.md)), propose next records ([Whisker](../../docs/whisker.md)), build offline `.als` DJ sets ([set builder](../../docs/set-builder.md)) or play live ([Shuttle](../../docs/shuttle.md)) | [selection interfaces](../../docs/selection-interfaces.md) |
 
 The [selection interfaces](../../docs/selection-interfaces.md) guide lists
 matching CLI and MCP calls, and the [workspace](../../docs/workspace.md) gives a
@@ -182,7 +184,7 @@ listening requirements explicitly.
 Discover current availability with `capabilities_list`; a closed native gate is not a callable tool.
 Use public providers directly, through matching MCP names, or through hyphenated CLI names with `--spec`.
 
-1. Establish the musical question, exact source and passage. Keep no addition available. Ask for a role or pitch when it matters; key estimates and note statistics do not choose it for the musician.
+1. Establish the musical question, exact source and passage. Keep no addition available. Ask for a role or pitch when it matters; key estimates and note statistics do not choose it for the music maker.
 2. Import supplied material with `material_import` or propose explicit patterns with `midi_generate`. Neither requires Live, Serum, or a complete arrangement. Preserve source bytes, uncertain events and fidelity reports. A supplied valid material handle can replace generation at any point.
 3. Query a bounded selection with `material_query`; make a specific revision with `midi_transform`. Use field locks for what should stay fixed. Review the semantic difference and `midi_export` loss report before native import. A refused projection requires another supported route or an explicit revision, never dropping expression silently.
 4. Explore sounds independently with `instrument_inspect`, `preset_catalog` and `sound_plan`, or their Serum-specific providers. Supplied descriptors are observations with limited coverage. Plans do not load presets or write parameters. Native Serum operations remain gated separately from file planning.
@@ -210,7 +212,7 @@ Use `material_sequence` for declared whole-clip canonical occurrences: state the
 
 For a supplied harmonic alternative, use `midi_transform` with strict `revoice` destinations for every selected original note and an attributed hypothesis. Keep competing readings and the unchanged parent. Pitch destinations preserve declared voices and all non-pitch fields; no automatic tuning conversion, voice leading, audible contour or receiver bend-range claim follows.
 
-Use `midi_develop` when the musician or agent explicitly supplies a seed phrase, later occurrence placements and permissible endpoint choices. Retain literal A, constrained B, unchanged seed and no-addition. Its symbolic identity proof is not a judgment that a motif still feels right; listen through the surrounding transition before deciding. For sustain/tail questions, `midi_lifecycle` requires explicit initial pedal values, horizon, ordering and a declared tail. An unresolved hold or same-pitch ambiguity is a reason to qualify the interpretation; the analyzer never authorizes channel reuse, panic or native playback.
+Use `midi_develop` when the music maker or agent explicitly supplies a seed phrase, later occurrence placements and permissible endpoint choices. Retain literal A, constrained B, unchanged seed and no-addition. Its symbolic identity proof is not a judgment that a motif still feels right; listen through the surrounding transition before deciding. For sustain/tail questions, `midi_lifecycle` requires explicit initial pedal values, horizon, ordering and a declared tail. An unresolved hold or same-pitch ambiguity is a reason to qualify the interpretation; the analyzer never authorizes channel reuse, panic or native playback.
 
 Use `midi_arrangement_develop` for several explicitly placed whole-clip sections from an attributed phrase graph. Bind the exact graph revision, preserve locked sections and choose bounded endpoint domains for later unlocked sections. Keep the full unchanged graph and sources, literal A, varied B and the silent destination. Query sections and sparse changes with `midi_arrangement_query`; paginate rather than dropping proof to accommodate a long set. These tools preserve supplied structure and rests. They do not infer an arrangement, prove perceptual motif identity or control native playback. The [long-span recipe](../../examples/midi-arrangement/README.md) is sparse synthetic evidence, not musical acceptance.
 
@@ -245,7 +247,7 @@ For audio-derived suggestions, identify exact local source bytes and frames befo
 
 For a passage in a long recording, use `audio_region_capture` then `audio_region_hypotheses`, or supply the explicit source inline to the latter. Confirm the supported PCM profile and exact frame range. The full original stays externally retained; Pocket hashes it during capture and stores only exact selected PCM and the original identity/mapping. `audio_region_query` keeps crop-local evidence beside original-source coordinates. Preserve gaps and competing interpretations; joining passage reports does not establish full-set coverage.
 
-Use `audio_region_correct` for an attributed alternative in explicitly declared local or original coordinates. Support pointers still identify the local retained evidence. Preserve uncertain floating pulse estimates separately from exact crop offsets. Use `audio_region_submit` when a long capture needs an owned cancellable worker; its durable job precedes full-file hashing. Read fresh status and distinguish cancellation requested from acknowledged. The [synthetic hour recipe](../../examples/audio-regions/README.md) demonstrates three explicit passages; real musical acceptance still needs the musician's exact source, passages and task intent.
+Use `audio_region_correct` for an attributed alternative in explicitly declared local or original coordinates. Support pointers still identify the local retained evidence. Preserve uncertain floating pulse estimates separately from exact crop offsets. Use `audio_region_submit` when a long capture needs an owned cancellable worker; its durable job precedes full-file hashing. Read fresh status and distinguish cancellation requested from acknowledged. The [synthetic hour recipe](../../examples/audio-regions/README.md) demonstrates three explicit passages; real musical acceptance still needs the music maker's exact source, passages and task intent.
 
 For optional learned pulse evidence, use an explicit local model declaration with `audio_model_inspect` or supply the inline declaration directly to `audio_pulse_hypotheses`. Synthetic qualification establishes the bounded execution profile, not accuracy. Inspect retained raw evidence, fractional source positions and excluded boundaries before proposing timing changes; preserve false or competing hypotheses. Retained model queries and authored corrections use the existing hypothesis tools without rerunning a model. Never install or download a model implicitly.
 
@@ -257,13 +259,22 @@ When uncertain audio-derived pitch would answer a concrete musical question, use
 
 ## AURAL whole-recording analysis
 
-Use [AURAL](../../docs/aural.md) when a task spans an entire recording or set rather than one bounded Peek crop.
+Use [AURAL](../../docs/aural.md) as the portable SQLite evidence backbone (`pocket.aural/v1`) whenever work spans an entire recording, compares two editions or bridges audio with notation and MIDI.
 
-- Build a portable `.aural` store into a fresh path with `aural_build` (`profile="signal"`, `"musical"`, or single-pass `"dj_prep"` with `pocket.signal.rectangular/v2` extended bands and `signal.loudness` LUFS/crest profiles). Inspect with `aural_inspect`, page bounded intervals with `aural_query`, inspect embedded source records with `aural_detail`, audit levels/silences with `aural_render_audit` and verify integrity with `aural_validate`.
-- Summarize tempo and detect `3:4`, `4:3`, `3:2` or `5:8` metric folds with `aural_tempo_summary`, `check_tempo_fold_sanity` and `detect_tempo_fold_autocorr`. Measure straight vs. triplet feel and brightness with `aural_groove_feel`, check quarter-note downbeat parity with `score_bar1_beat1_parity` / `verify_kick_step0_lock`, and rank evolving cue windows with `aural_cue_candidates`.
-- Compare two tracks' chroma with `aural_harmonic_compatibility`, enrich a child edition (`aural_enrich`), compare sibling editions bar by bar (`aural_compare_editions`), attach/export polyphonic scores (`aural_score_attach`, `aural_score_export`), attach/search timed passages (`aural_passage_attach`, `aural_passage_search`), and bridge with Pocket Core stores via `aural_to_material` and `material_to_aural_score`.
-- Audit transitions and remix layers with `aural_handoff`, `aural_handoff_batch` and `aural_layer_audit`. For live streams, tail committed windows with `aural_live_read` and seal finished captures with `aural_live_seal`.
+- Build a portable `.aural` store into a fresh path with `aural_build` (`profile="musical"` by default, `"signal"` for fast spectral/loudness measurement, or `"dj_prep"` for single-pass percussive beat-grid prep). Inspect with `aural_inspect`, page bounded intervals with `aural_query`, inspect embedded source records with `aural_detail`, audit levels/silences with `aural_render_audit` and verify integrity with `aural_validate`. See [inside an `.aural` store](../../docs/aural-format.md).
+- Summarize tempo and detect `3:4`, `4:3`, `3:2` or `5:8` metric folds with `aural_tempo_summary`, `check_tempo_fold_sanity` and `detect_tempo_fold_autocorr`. Measure straight vs. triplet feel and brightness with `aural_groove_feel`, check quarter-note downbeat parity with `score_bar1_beat1_parity` / `verify_kick_step0_lock`, and rank evolving cue windows with `aural_cue_candidates`. See [rhythm, harmony and comparisons](../../docs/aural-analysis.md).
+- Compare two recordings' chroma with `aural_harmonic_compatibility`, enrich a child edition (`aural_enrich` with `triad_v1` or split-register `jazz_v1`), compare sibling editions bar by bar (`aural_compare_editions`), attach/export polyphonic scores (`aural_score_attach`, `aural_score_export`), attach/search timed passages (`aural_passage_attach`, `aural_passage_search`), and bridge with Pocket Core stores via `aural_to_material` and `material_to_aural_score`. See [scores, passages and bridges](../../docs/aural-scores-and-bridges.md).
+- Audit overlapping layers and transitions with `aural_layer_audit`, `aural_handoff` and `aural_handoff_batch`. For live streams, tail committed windows with `aural_live_read` and seal finished captures with `aural_live_seal`.
 - Enrich record bags with verified AURAL measurements using `create_aural_record_bag` (never overwriting caller notes) and cluster feel/brightness chapters with `cluster_groove_chapters`. Measurements and hypotheses never establish beat one, key proof or listening approval.
+
+## Chalk multi-part transcription and notation
+
+Use [Chalk](../../docs/chalk.md) when turning aligned multitrack stems or a mixed stereo recording into inspectable multi-part note hypotheses and engraved draft notation inside an `.aural` edition:
+
+- Separate parts explicitly with `chalk_separate` (`mode="sam"` using `peel`/`hybrid`/`parallel` strategies with hallucination gating, or opt-in zero-ML `deterministic_hpss_register` / `deterministic_hpss_stereo_register`). Never fall back silently if `mode="sam"` fails preflight.
+- Transcribe into an immutable `.aural` draft (`pocket.chalk-transcription/v1`) with `chalk_transcribe` (monophonic YIN/VQT, polyphonic iterative harmonic subtraction, multiband drums, optional Basic Pitch ONNX / custom subprocess adapters, or `tonal_focus=True` for Lead/Harmony/Bass splits).
+- Inspect parts, tuning offset, `suppressed_bleed`, `conflicts` and quantization residuals with `chalk_inspect`. Export hypothesis-labeled MIDI, ABC, MusicXML 4.0 and optional PDF/`.mscz` to a fresh folder with `chalk_export`.
+- Promote a draft into an authored `pocket.aural-score/v1` child edition (and optional Pocket Core MIDI bridge) only via `chalk_promote` with explicit caller attribution after review.
 
 ## Harmony, voicings, playable zones, stems and DSP
 

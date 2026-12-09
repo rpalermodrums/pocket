@@ -8,7 +8,8 @@
 > recording untouched.
 >
 > **Reach for it when** you need reproducible offline sample-rate conversion or
-> pitch-locked tempo warping (for example, preparing slot media for the
+> pitch-locked tempo warping (for example, converting a 44.1 kHz recording to
+> 48 kHz, matching tempo for a practice loop or preparing slot media for the
 > [offline set builder](set-builder.md)), or when you want to inspect which
 > local DSP backends are available. **You need** nothing extra for
 > `catmull_rom_cubic/v1`, local `ffmpeg` (with `libsoxr` / `librubberband`) for

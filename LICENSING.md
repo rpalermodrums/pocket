@@ -76,7 +76,7 @@ Commercial licensing: TODO: commercial licensing contact
 Pocket is dual licensed: the same code is available under two licenses. The AGPL
 is for everyone. The commercial license is for people who build closed
 products. Commercial licenses help pay for Pocket's maintenance, so the core can
-stay free for the musicians it's made for. Pocket's core will always be
+stay free for the music makers it's made for. Pocket's core will always be
 available under an open source license.
 
 Contributors sign a [contributor license agreement](CLA.md) so that the project

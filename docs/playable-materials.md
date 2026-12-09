@@ -48,7 +48,7 @@ Generated files alone do not establish a playable instrument.
 ## Load a fresh receiver in Live
 
 Coordinate ownership of the running Live instance before opening a set. Use a
-new project so another musician's active work remains available. The initial
+new project so another music maker's active work remains available. The initial
 receiver recipe targets Live 12.4.7 and uses one Simpler per zone in a Drum Rack.
 The [Live rack manual](https://www.ableton.com/en/live-manual/12/instrument-drum-and-effect-racks/)
 describes receive keys, play keys, and choke groups. The
@@ -93,7 +93,7 @@ record. Check the following behaviors in that project:
 - Save a new project with **Collect All and Save**, reopen it, and check every pad,
   dependency, and imported clip again.
 
-Keep technical observations separate from actual musician playing and listening.
+Keep technical observations separate from actual human playing and listening.
 An audible response alone does not establish the exact velocity, choke, gate, or
 save/reopen contract.
 
@@ -104,7 +104,7 @@ unchanged trigger times and source slices.
 
 ## Record and recover an editable phrase
 
-Let Live and the musician's controller handle playback and MIDI recording.
+Let Live and the music maker's controller handle playback and MIDI recording.
 Duplicate the original clip before improvising. Record a variation, preserve it,
 and export its MIDI into a new file. Keep audio or saved project evidence as
 separate files when available. Baste remains read-only and is not the recorder.
@@ -129,7 +129,7 @@ and retains the existing editor's provenance and controller guards.
 
 Export the extracted sample material into another package. Load its trigger MIDI
 onto the same verified receiver, keeping the original and recorded clips.
-Compare the phrases in context and record the musician's bounded keep or change
+Compare the phrases in context and record the music maker's bounded keep or change
 decision. The package, host check, recorded performance, and musical decision are
 four separate records. This workflow qualifies neither realtime agent scheduling
 nor automatic Serum, Splice, or Serato Studio control.

@@ -1,12 +1,13 @@
 # Your first experiment
 
-In a few minutes you'll install Pocket, have it make a short test recording, and
-watch it do three things: repeat two passages, render an alternative, and find
-exactly where a cue lands in time. You don't need a DAW, a model, an account or
-any music of your own.
+> **In brief.** Install Pocket, generate a short test recording, repeat two
+> passages, render an alternative and ask exactly where a cue lands on the
+> second pass. Everything runs locally in a few minutes with no DAW, model,
+> account or audio files of your own.
 
-This experiment shows how the tools fit together. The tones are test signals, so
-it says nothing about whether any music sounds good.
+This experiment shows how Pocket's tools fit together. The tones are test
+signals, so it says nothing about whether any music sounds good. For the bigger
+picture before diving in, see [Why Pocket](why-pocket.md).
 
 ## What you need
 
@@ -108,21 +109,23 @@ ready-made command for this experiment. The page runs on macOS and Linux.
 
 ## Where to go next
 
-- [Key ideas](concepts.md): stores, receipts, clocks and the kinds of evidence,
-  in plain terms.
+- [Key ideas](concepts.md): stores, AURAL editions, clocks and the four kinds
+  of evidence, in plain terms.
+- [AURAL](aural.md): Pocket's portable SQLite evidence backbone for whole
+  recordings — signal bands, loudness, rhythm, harmony, scores, lyrics and
+  cross-edition comparisons.
 - [Use Pocket with an agent](agents.md): connect an AI assistant over MCP.
-- [Musical context and practice](musical-context.md): everything this experiment
-  used, in depth.
-- [Peek](peek.md) and [AURAL](aural.md): inspect a single passage or package
-  whole-recording timing, loudness, groove feel and harmony into a portable
-  `.aural` store.
-- [MIDI and sound tools](midi.md), [Harmony and voicings](harmony.md) and
-  [Playable sample zones](playable-materials.md): create, voice, audition and
-  export MIDI and sample-trigger material.
-- [Offline Live set builder](set-builder.md), [Stem isolation](stems.md) and
-  [DSP adapters](dsp-adapters.md): assemble `.als` sets, isolate stems and run
-  explicit offline resampling or time-stretching (`pip install -e '.[dsp]'` for
-  optional `pedalboard` effects).
+- [Chalk](chalk.md) and [Peek](peek.md): transcribe multi-part recordings into
+  MusicXML, ABC and MIDI, or quickly inspect one bounded passage without
+  writing files.
+- [Musical context and practice](musical-context.md): everything this
+  experiment used, in depth.
+- [Harmony and voicings](harmony.md), [MIDI and sound tools](midi.md) and
+  [Playable sample zones](playable-materials.md): author progressions, edit
+  MIDI with locks, render reference audio and prepare sample kits.
+- [Stem isolation](stems.md) and [Explicit DSP adapters](dsp-adapters.md):
+  carve stems or run opt-in versioned resampling and time-stretching
+  (`pip install -e '.[dsp]'` for optional `pedalboard` effects).
 - [All guides](README.md).
 
 When you move on to your own music, keep it under `private/`, keep the original
