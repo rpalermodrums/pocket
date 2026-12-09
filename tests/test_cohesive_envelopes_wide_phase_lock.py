@@ -358,3 +358,100 @@ def test_e2e_cohesive_set_build_studio_grid_opener_bloom_and_preview_full_parity
     tail_prev = prev_mono[cut_frame + int(0.3 * prev_sr) : cut_frame + int(2.5 * prev_sr)]
     tail_prev_db = 20.0 * math.log10(float(np.sqrt(np.mean(tail_prev**2) + 1e-18)))
     assert tail_prev_db > -45.0, f"Expected rough preview chapter_breath wet tail > -45 dBFS, got {tail_prev_db:.2f}"
+
+
+def test_cohesive_chapter_breath_preserves_opposite_side_sculpt_hpf_and_fade_in(tmp_path: Path):
+    """Under envelope_profile='cohesive', a slot entering via sculpt and exiting via chapter_breath keeps its sculpt pre-swap HPF and fade-in."""
+    sr = 24000
+    bpm = 120.0
+    tpl = write_minimal_template_als(tmp_path / "tpl.als")
+    wav_silent = _write_silence_wav(tmp_path / "silent.wav", duration_s=24.0, sr=sr)
+
+    # Slot 1 has strong 70 Hz sub + 800 Hz mid so we can measure sculpt pre-swap HPF (240 Hz) and fade-in directly
+    n = round(24.0 * sr)
+    t = np.arange(n, dtype=np.float64) / sr
+    sig_b = 0.48 * np.sin(2.0 * math.pi * 70.0 * t) + 0.30 * np.sin(2.0 * math.pi * 800.0 * t)
+    wav_b = tmp_path / "slot1_sub_mid.wav"
+    sf.write(str(wav_b), np.column_stack([sig_b, sig_b]), sr, subtype="PCM_24")
+
+    slots = [
+        {
+            "deck": "A",
+            "label": "Silent Opener",
+            "source_path": str(wav_silent),
+            "source_start_sec": 0.0,
+            "native_bpm": bpm,
+            "duration_beats": 32.0,
+            "overlap_from_prev": 0.0,
+            "transition_mode": "sculpt",
+        },
+        {
+            "deck": "B",
+            "label": "Sculpt-In Chapter-Out",
+            "source_path": str(wav_b),
+            "source_start_sec": 0.0,
+            "native_bpm": bpm,
+            "duration_beats": 32.0,
+            "overlap_from_prev": 16.0,
+            "swap_beats": 8.0,
+            "fade_in_beats": 8.0,
+            "transition_mode": "sculpt",
+        },
+        {
+            "deck": "A",
+            "label": "Silent Chapter Target",
+            "source_path": str(wav_silent),
+            "source_start_sec": 0.0,
+            "native_bpm": bpm,
+            "duration_beats": 24.0,
+            "overlap_from_prev": 0.0,
+            "transition_mode": "chapter_breath",
+            "free_time_unwarped": True,
+        },
+    ]
+
+    build_dir = tmp_path / "build"
+    set_build_als(
+        template_als_path=str(tpl),
+        output_dir=str(build_dir),
+        project_name="SculptChapterCohesive",
+        slots=slots,
+        tempo_bpm=bpm,
+        metric_mod_indices=[2],
+        envelope_profile="cohesive",
+        strict_energy_floor=False,
+    )
+    aud_dir = tmp_path / "audition"
+    plan = set_audition_plan(
+        build_manifest_path=str(build_dir / "build_manifest.json"),
+        output_dir=str(aud_dir),
+        render_rough_preview=True,
+        render_full_set=True,
+        dsp_profile="catmull_rom_cubic/v1",
+    )
+
+    # Full-set render: Slot 1 enters at beat 16 (8.0s), swap at beat 24 (12.0s), chapter_breath cut at beat 48 (24.0s).
+    full_pcm, full_sr = sf.read(plan["full_set_render_path"], dtype="float64", always_2d=True)
+    full_mono = np.mean(full_pcm, axis=1)
+    # Pre-swap (8.5..11.0s) must have 70 Hz sub attenuated by sculpt's 240 Hz HPF + entrance fade vs post-swap body (14.0..18.0s)
+    sub_pre_full = _band_rms(full_mono[int(8.5 * full_sr) : int(11.0 * full_sr)], full_sr, 45.0, 120.0)
+    sub_post_full = _band_rms(full_mono[int(14.0 * full_sr) : int(18.0 * full_sr)], full_sr, 45.0, 120.0)
+    hpf_atten_full_db = 20.0 * math.log10((sub_post_full + 1e-12) / (sub_pre_full + 1e-12))
+    assert hpf_atten_full_db >= 14.0, f"Full-set lost sculpt pre-swap HPF on chapter-adjacent slot: {hpf_atten_full_db:.2f} dB"
+
+    # Cohesive chapter_breath wet exhale tail must still fire past 24.0s
+    tail_full = full_mono[int(24.3 * full_sr) : int(26.5 * full_sr)]
+    tail_full_db = 20.0 * math.log10(float(np.sqrt(np.mean(tail_full**2) + 1e-18)))
+    assert tail_full_db > -45.0, f"Full-set missing cohesive chapter_breath wet tail: {tail_full_db:.2f} dBFS"
+
+    # Rough preview parity: transition 1 (sculpt) must ALSO keep sculpt pre-swap HPF on Deck B!
+    handoff_doc = json.loads(Path(plan["handoff_batch_manifest_path"]).read_text(encoding="utf-8"))
+    deck_b_path = next(d["path"] for d in handoff_doc["decks"] if d["id"] == "B")
+    deck_b_pcm, prev_sr = sf.read(deck_b_path, dtype="float64", always_2d=True)
+    deck_b_mono = np.mean(deck_b_pcm, axis=1)
+    tr1_swap_f = int(handoff_doc["cues"][0]["frame"])
+    sub_pre_prev = _band_rms(deck_b_mono[tr1_swap_f - int(3.0 * prev_sr) : tr1_swap_f - int(0.5 * prev_sr)], prev_sr, 45.0, 120.0)
+    sub_post_prev = _band_rms(deck_b_mono[tr1_swap_f + int(0.5 * prev_sr) : tr1_swap_f + int(3.0 * prev_sr)], prev_sr, 45.0, 120.0)
+    hpf_atten_prev_db = 20.0 * math.log10((sub_post_prev + 1e-12) / (sub_pre_prev + 1e-12))
+    assert hpf_atten_prev_db >= 14.0, f"Rough preview lost sculpt pre-swap HPF on chapter-adjacent slot: {hpf_atten_prev_db:.2f} dB"
+

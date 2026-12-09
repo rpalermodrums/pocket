@@ -1460,7 +1460,6 @@ def _render_rough_preview_prints(
             use_4b = (
                 _uses_4band_overlap(mode if s_idx > 0 else None, in_ov)
                 or _uses_4band_overlap(next_mode, out_ov)
-                or (eff_profile == "cohesive" and (mode == "chapter_breath" or next_mode == "chapter_breath"))
             )
             if use_4b:
                 in_style = mode if (s_idx > 0 and mode in _FOUR_BAND_MODES) else None
@@ -1500,10 +1499,18 @@ def _render_rough_preview_prints(
                         in_m = b_sub < (s_start + fin_b)
                         if np.any(in_m):
                             vol[in_m] = 0.20 + 0.65 * np.clip((b_sub[in_m] - s_start) / fin_b, 0.0, 1.0)
+                if eff_profile == "cohesive" and s_idx > 0 and mode == "chapter_breath" and in_ov <= 0.0:
+                    in_m = b_sub < (s_start + 0.15)
+                    if np.any(in_m):
+                        vol[in_m] *= np.clip((b_sub[in_m] - s_start) / 0.15, 0.0, 1.0)
                 if fout_b > 0.0:
                     out_m = b_sub > (s_end - fout_b)
                     if np.any(out_m):
                         vol[out_m] = 0.85 * np.clip((s_end - b_sub[out_m]) / fout_b, 0.0, 1.0)
+                if eff_profile == "cohesive" and next_slot is not None and next_mode == "chapter_breath" and out_ov <= 0.0:
+                    out_m = b_sub > (s_end - 0.15)
+                    if np.any(out_m):
+                        vol[out_m] *= np.clip((s_end - b_sub[out_m]) / 0.15, 0.0, 1.0)
                 if next_slot is not None and next_mode in ("hardcut", "stark", "chapter_breath"):
                     cut_b = float(next_slot["arr_start_beat"])
                     vol[b_sub >= cut_b] = 0.0
@@ -1821,7 +1828,6 @@ def _render_full_set_print(
         use_4b_full = (
             _uses_4band_overlap(mode if idx > 0 else None, in_ov)
             or _uses_4band_overlap(next_mode, out_ov)
-            or (eff_profile == "cohesive" and (mode == "chapter_breath" or next_mode == "chapter_breath"))
         )
         if use_4b_full:
             in_style = mode if (idx > 0 and mode in _FOUR_BAND_MODES) else None
@@ -1852,10 +1858,18 @@ def _render_full_set_print(
                     in_m = b_sub < (s_start + fin_b)
                     if np.any(in_m):
                         vol[in_m] *= 0.20 + 0.80 * np.clip((b_sub[in_m] - s_start) / fin_b, 0.0, 1.0)
+            if eff_profile == "cohesive" and idx > 0 and mode == "chapter_breath" and in_ov <= 0.0:
+                in_m = b_sub < (s_start + 0.15)
+                if np.any(in_m):
+                    vol[in_m] *= np.clip((b_sub[in_m] - s_start) / 0.15, 0.0, 1.0)
             if fout_b > 0.0:
                 out_m = b_sub > (s_end - fout_b)
                 if np.any(out_m):
                     vol[out_m] *= np.clip((s_end - b_sub[out_m]) / fout_b, 0.0, 1.0)
+            if eff_profile == "cohesive" and next_slot is not None and next_mode == "chapter_breath" and out_ov <= 0.0:
+                out_m = b_sub > (s_end - 0.15)
+                if np.any(out_m):
+                    vol[out_m] *= np.clip((s_end - b_sub[out_m]) / 0.15, 0.0, 1.0)
             if next_slot is not None and next_mode in ("hardcut", "stark", "chapter_breath"):
                 vol[b_sub >= float(next_slot["arr_start_beat"])] = 0.0
             hpf_vec = np.full(len(b_sub), _DEFAULT_HPF_HZ, dtype=np.float64)
