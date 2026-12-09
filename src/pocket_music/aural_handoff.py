@@ -1170,9 +1170,9 @@ def _sustained_harmonic_chroma(mono: np.ndarray, rate: int) -> tuple[np.ndarray,
     """Compute short-window HPSS sustained-only chroma resistant to 50-100 ms percussive bursts."""
     if len(mono) < 256:
         return np.zeros(12, dtype=np.float64), None, 0.0, -120.0
-    stride = max(1, round(rate / 12000.0))
-    ds = mono[::stride]
-    ds_sr = rate / float(stride)
+    from .aural_harmony import _decimate_anti_aliased
+
+    ds, ds_sr = _decimate_anti_aliased(mono, rate, target_sr=16000.0)
     win = min(2048, len(ds))
     if win < 256:
         return np.zeros(12, dtype=np.float64), None, 0.0, -120.0
@@ -1186,23 +1186,53 @@ def _sustained_harmonic_chroma(mono: np.ndarray, rate: int) -> tuple[np.ndarray,
     valid = (freqs >= 55.0) & (freqs <= min(2400.0, ds_sr * 0.45))
     if not np.any(valid):
         return np.zeros(12, dtype=np.float64), None, 0.0, -120.0
-    f_sel = freqs[valid]
-    pc = np.round(69.0 + 12.0 * np.log2(np.maximum(f_sel, 1e-6) / 440.0)).astype(int) % 12
     hann = np.hanning(win)
-    spec = np.column_stack([np.abs(np.fft.rfft(ds[s : s + win] * hann))[valid] for s in starts])
-    h_spec = median_filter(spec, size=(1, min(15, spec.shape[1]))) if spec.shape[1] >= 5 else spec
-    frame_ms = 2.0 * np.sum(h_spec**2, axis=0) / (win**2 * 0.375)
+    full_spec = np.column_stack([np.abs(np.fft.rfft(ds[s : s + win] * hann)) for s in starts])
+    h_full = median_filter(full_spec, size=(1, min(15, full_spec.shape[1]))) if full_spec.shape[1] >= 5 else full_spec
+    h_band = h_full[valid]
+    frame_ms = 2.0 * np.sum(h_band**2, axis=0) / (win**2 * 0.375)
     sust_dbfs = round(10.0 * math.log10(max(float(np.median(frame_ms)), 1e-12)), 2)
 
-    scale_ref = max(float(np.percentile(h_spec, 95)), 1e-9)
-    h_log = np.log1p(12.0 * h_spec / scale_ref)
-
-    chromas = np.zeros((spec.shape[1], 12), dtype=np.float64)
-    for k in range(12):
-        mask = pc == k
+    # Equal-octave semitone pooling (5 complete octaves C2..B6) + local 1-octave median dB whitening.
+    hi_cap = min(2400.0, ds_sr * 0.42)
+    m_start = 36
+    m_hi_limit = math.floor(69.0 + 12.0 * math.log2(max(hi_cap, 120.0) / 440.0))
+    n_octaves = (m_hi_limit - m_start + 1) // 12
+    if n_octaves < 1:
+        return np.zeros(12, dtype=np.float64), None, 0.0, sust_dbfs
+    n_semi = n_octaves * 12
+    pad = 6
+    n_core_pad = n_semi + 2 * pad
+    nyq_safe = ds_sr * 0.46
+    semi_spec = np.zeros((n_core_pad, full_spec.shape[1]), dtype=np.float64)
+    for k in range(n_core_pad):
+        m = m_start - pad + k
+        fc = 440.0 * (2.0 ** ((m - 69.0) / 12.0))
+        lo = fc * (2.0 ** (-0.42 / 12.0))
+        hi = fc * (2.0 ** (0.42 / 12.0))
+        if hi > nyq_safe or lo <= 0.0:
+            continue
+        mask = (freqs >= lo) & (freqs <= hi)
         if np.any(mask):
-            chromas[:, k] = np.mean(h_log[mask], axis=0)
-    chromas = np.maximum(0.0, chromas - np.min(chromas, axis=1, keepdims=True))
+            semi_spec[k] = np.sqrt(np.mean(h_full[mask] ** 2, axis=0))
+        else:
+            b = int(np.argmin(np.abs(freqs - fc)))
+            semi_spec[k] = h_full[b]
+
+    frame_peaks = np.max(h_full, axis=0)
+    dyn_floor = np.maximum(frame_peaks * 1e-2, 1e-12)[None, :]
+    semi_db = 20.0 * np.log10(np.maximum(semi_spec, dyn_floor))
+    floor_db = median_filter(semi_db, size=(13, 1), mode="nearest")
+    sal = np.maximum(0.0, (semi_db - floor_db)[pad : pad + n_semi] - 2.0)
+
+    chromas = np.zeros((full_spec.shape[1], 12), dtype=np.float64)
+    for k in range(n_semi):
+        chromas[:, (m_start + k) % 12] += sal[k]
+    row_sums = np.sum(chromas, axis=1, keepdims=True)
+    active = row_sums[:, 0] >= 3.5
+    chromas[active] /= row_sums[active]
+    chromas[~active] = 0.0
+
     vec = np.median(chromas, axis=0)
     norm = float(np.linalg.norm(vec))
     if norm <= 1e-12:
