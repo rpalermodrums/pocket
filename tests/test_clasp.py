@@ -607,6 +607,21 @@ def test_community_app_mount_csrf_injection_and_sdk_serving(tmp_path: Path):
         thread.join(timeout=2)
 
 
+def test_all_registered_provider_path_parameters_are_scoped():
+    from pocket_music.clasp import _is_path_key
+    from pocket_music.clasp_schemas import build_provider_registry
+
+    registry = build_provider_registry()
+    missed = []
+    for name, spec in registry.items():
+        for param in spec.signature.parameters:
+            if param == "profile" or param.endswith("_profile"):
+                continue
+            if any(tok in param for tok in ("path", "dir", "root", "file", "als", "executable")) and not _is_path_key(param):
+                missed.append((name, param))
+    assert missed == [], f"Unscoped path-like provider parameters: {missed}"
+
+
 def test_aural_harmonic_compatibility_scopes_aural_path_a_and_b(clasp_env):
     server, _, _, ws_outside = clasp_env
     status, body, _ = _call(
