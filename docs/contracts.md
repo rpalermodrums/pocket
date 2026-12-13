@@ -5,13 +5,17 @@
 > opt into structured errors that say how to fix a refused call, and retry safely
 > after something goes wrong.
 
-Python, flat CLI commands and registered MCP tools call the same providers,
-listed in `PUBLIC_CAPABILITIES`. Discover supported artifact schemas and
-profiles with `capabilities_list`. There is no general HTTP API. The local
+Python, flat CLI commands, registered MCP tools and the local loopback
+[Clasp](clasp.md) gateway all call the same providers listed in
+`PUBLIC_CAPABILITIES`. Discover supported artifact schemas and profiles with
+`capabilities_list`. Pocket has no remote HTTP service; Clasp serves local
+micro-apps strictly on `127.0.0.1` (`pocket.clasp/v1`) using live Draft 2020-12
+input schemas and `pocket.error/v3` refusals. The standalone
 [workspace](workspace.md) and [practice review page](practice-review.md) serve
-their own browser routes, which are separate from the provider contracts
-exported here. The website's [provider reference](https://rpalermodrums.github.io/pocket/reference/)
-shows the same contracts in a browsable form.
+their own dedicated browser routes, which are separate from the Python/CLI/MCP
+provider contracts exported here. The website's
+[provider reference](https://rpalermodrums.github.io/pocket/reference/) shows
+the same contracts in a browsable form.
 
 With the optional `agent` extra installed, generate contracts into a new folder:
 

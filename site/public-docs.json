@@ -42,6 +42,10 @@
       "target": "docs/baste.md"
     },
     {
+      "source": "docs/clasp.md",
+      "target": "docs/clasp.md"
+    },
+    {
       "source": "docs/compatibility.md",
       "target": "docs/compatibility.md"
     },
@@ -281,6 +285,9 @@
         },
         {
           "Use Pocket with an agent": "docs/agents.md"
+        },
+        {
+          "Clasp: local gateway": "docs/clasp.md"
         },
         {
           "All guides": "docs/README.md"

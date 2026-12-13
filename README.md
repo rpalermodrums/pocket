@@ -71,6 +71,7 @@ step.
 | Tool | What it's for | Needs |
 |---|---|---|
 | [AURAL](docs/aural.md) | Pocket's evidence backbone: package whole-recording signal, loudness, rhythm, harmony, scores, lyrics and signal audits into one portable `.aural` SQLite file | Local audio |
+| [Clasp](docs/clasp.md) | Local loopback gateway (`pocket clasp`) exposing schema-validated, workspace-scoped providers, byte-range audio streaming and `--app-dir` micro-app hosting | Local workspace |
 | [Peek](docs/peek.md) | Look inside one bounded passage: attacks, pulse candidates, tempo drift and tonal hints, with no files written | Local audio |
 | [Stem isolation](docs/stems.md) | Carve stems with zero-phase EQ/Mid-Side filtering or run isolated offline SAM Audio separation | Local audio; own model for ML |
 | [Explicit DSP adapters](docs/dsp-adapters.md) | Opt-in versioned resampling, pitch-preserving time-stretching, quantized pre-roll warping and offline effects | Optional `ffmpeg` or `dsp` extra |

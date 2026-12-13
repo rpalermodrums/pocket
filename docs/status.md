@@ -78,15 +78,22 @@ selection, alongside optional [recording acquisition](acquisition.md),
 [Spotify](spotify-bridge.md) and [music embeddings](music-embeddings.md)
 adapters.
 
+**Clasp local gateway (no DAW needed).**
+[Clasp](clasp.md) (`pocket clasp --workspace ...`) provides Pocket's thin
+loopback-only (`127.0.0.1`) gateway boundary (`pocket.clasp/v1`) with strict
+Draft 2020-12 input schema validation, explicit workspace path/symlink scoping,
+read-only and domain policy flags, human-vs-agent attribution enforcement,
+`pocket.error/v3` refusals, byte-range workspace audio streaming, a browser ES
+module SDK (`/clasp/v1/client.mjs`) and `--app-dir` micro-app mounting.
+
 ## What's next
 
 - Real-world evaluation by music makers of [practice review](practice-review.md)
   and [AURAL](aural.md) cross-edition workflows, recording attributed listening
   reports where tools help or fall short.
-- Designing and building **Clasp**, the local gateway layer described in
-  [Architecture](architecture.md#layer-3-clasp-planned-does-not-exist-yet), so
-  focused official and community micro-apps can talk to Pocket through one
-  explicit boundary.
+- Building focused official **micro-applications** on top of [Clasp](clasp.md)
+  (Layer 4) so musicians can inspect AURAL editions, compare chord voicings and
+  explore providers directly in the browser.
 - Expanding qualified native DAW and audio-derived profiles only where backed
   by explicit evidence (see [roadmap milestones](midi-capabilities.md#roadmap-milestones)).
 
