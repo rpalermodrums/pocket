@@ -607,6 +607,102 @@ def test_community_app_mount_csrf_injection_and_sdk_serving(tmp_path: Path):
         thread.join(timeout=2)
 
 
+def test_aural_harmonic_compatibility_scopes_aural_path_a_and_b(clasp_env):
+    server, _, _, ws_outside = clasp_env
+    status, body, _ = _call(
+        server,
+        "/clasp/v1/providers/aural_harmonic_compatibility",
+        data={
+            "arguments": {
+                "aural_path_a": str(ws_outside / "outside_a.aural"),
+                "aural_path_b": "tone.aural",
+            }
+        },
+    )
+    assert status == 403
+    _assert_valid_v3_error(body)
+    assert body["code"] == "invalid_arguments"
+
+    status, body, _ = _call(
+        server,
+        "/clasp/v1/providers/aural_harmonic_compatibility",
+        data={
+            "arguments": {
+                "aural_path_a": "tone.aural",
+                "aural_path_b": "../outside/outside_b.aural",
+            }
+        },
+    )
+    assert status == 403
+    _assert_valid_v3_error(body)
+    assert body["code"] == "invalid_arguments"
+
+
+def test_overlapping_readonly_workspace_blocks_writes_via_parent(tmp_path: Path):
+    parent = tmp_path / "studio"
+    child_ro = parent / "library"
+    child_ro.mkdir(parents=True)
+    _write_sine_wav(parent / "lead.wav")
+
+    config = ClaspConfig(
+        workspaces=(
+            ClaspWorkspace("default", parent.resolve(), read_only=False),
+            ClaspWorkspace("library", child_ro.resolve(), read_only=True),
+        ),
+        include_builtin_apps=False,
+    )
+    server, thread = _serve(config)
+    try:
+        # Relative path through writable parent targeting read-only child
+        status, body, _ = _call(
+            server,
+            "/clasp/v1/providers/aural_build",
+            data={"arguments": {"path": "lead.wav", "output_path": "library/blocked.aural", "profile": "signal"}},
+        )
+        assert status == 403
+        _assert_valid_v3_error(body)
+        assert body["code"] == "unsupported_profile"
+        assert not (child_ro / "blocked.aural").exists()
+
+        # Absolute path targeting read-only child
+        status, body, _ = _call(
+            server,
+            "/clasp/v1/providers/aural_build",
+            data={"arguments": {"path": "lead.wav", "output_path": str(child_ro / "blocked2.aural"), "profile": "signal"}},
+        )
+        assert status == 403
+        _assert_valid_v3_error(body)
+        assert body["code"] == "unsupported_profile"
+        assert not (child_ro / "blocked2.aural").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_write_token_file_tightens_existing_permissions(tmp_path: Path):
+    import os
+    import stat
+
+    from pocket_music.clasp import _write_token_file
+
+    token_file = tmp_path / "clasp.token"
+    token_file.write_text("old-token\n", encoding="utf-8")
+    os.chmod(token_file, 0o644)
+    _write_token_file(token_file, "fresh-secret")
+    mode = stat.S_IMODE(token_file.stat().st_mode)
+    assert mode == 0o600
+    assert token_file.read_text(encoding="utf-8") == "fresh-secret\n"
+
+    # Symlink target must be refused
+    target = tmp_path / "real.token"
+    target.write_text("keep", encoding="utf-8")
+    link = tmp_path / "link.token"
+    link.symlink_to(target)
+    with pytest.raises(OSError):
+        _write_token_file(link, "should-fail")
+
+
 def test_parse_workspace_spec(tmp_path: Path):
     ws = tmp_path / "demo"
     ws.mkdir()

@@ -18,11 +18,11 @@ from __future__ import annotations
 import copy
 import hmac
 import json
-import mimetypes
 import os
 import re
 import secrets
 import signal
+import stat
 import sys
 import threading
 import time
@@ -71,6 +71,10 @@ _PATH_EXACT_KEYS = frozenset({
     "saved_als",
     "roots",
     "plugin_roots",
+    "aural_path_a",
+    "aural_path_b",
+    "python_executable",
+    "executable",
 })
 _PATH_SUFFIXES = ("_path", "_paths", "_dir", "_dirs", "_root", "_roots", "_file", "_files")
 _WRITE_DEST_KEYS = frozenset({
@@ -300,7 +304,7 @@ def discover_builtin_apps() -> tuple[ClaspAppMount, ...]:
 
 
 def _is_path_key(key: str) -> bool:
-    return key in _PATH_EXACT_KEYS or key.endswith(_PATH_SUFFIXES)
+    return key in _PATH_EXACT_KEYS or key.endswith(_PATH_SUFFIXES) or "_path_" in key
 
 
 def _sanitize_error_message(message: str, workspaces: tuple[ClaspWorkspace, ...]) -> str:
@@ -501,34 +505,44 @@ class ClaspGateway:
                 f"Path argument '{field_name}' must be a non-empty valid path",
                 hint="Supply a relative path inside your authorized Clasp workspace.",
             )
-        candidate = Path(raw).expanduser()
-        matched_ws: ClaspWorkspace | None = None
-        if candidate.is_absolute():
-            resolved = candidate.resolve(strict=False)
-            for ws in self.config.workspaces:
-                if resolved.is_relative_to(ws.root):
-                    matched_ws = ws
-                    break
+        if os.path.isabs(raw):
+            resolved_str = os.path.realpath(os.path.normpath(raw))
         else:
-            resolved = (default_ws.root / candidate).resolve(strict=False)
-            if resolved.is_relative_to(default_ws.root):
-                matched_ws = default_ws
+            default_root_str = os.path.realpath(str(default_ws.root))
+            resolved_str = os.path.realpath(os.path.normpath(os.path.join(default_root_str, raw)))
+            if not (resolved_str == default_root_str or resolved_str.startswith(default_root_str + os.sep)):
+                raise ClaspRefusal(
+                    403,
+                    "invalid_arguments",
+                    f"Path argument '{field_name}' escapes authorized Clasp workspace",
+                    hint="Supply paths strictly inside an authorized Clasp workspace root.",
+                )
 
-        if matched_ws is None:
+        # Check every authorized workspace containing this path so an overlapping
+        # read-only mount inside a writable parent can never be bypassed.
+        containing: list[ClaspWorkspace] = []
+        for ws in self.config.workspaces:
+            ws_root_str = os.path.realpath(str(ws.root))
+            if resolved_str == ws_root_str or resolved_str.startswith(ws_root_str + os.sep):
+                containing.append(ws)
+
+        if not containing:
             raise ClaspRefusal(
                 403,
                 "invalid_arguments",
                 f"Path argument '{field_name}' escapes authorized Clasp workspace",
                 hint="Supply paths strictly inside an authorized Clasp workspace root.",
             )
-        if is_write_dest and matched_ws.read_only:
-            raise ClaspRefusal(
-                403,
-                "unsupported_profile",
-                f"Workspace '{matched_ws.alias}' is mounted read-only; cannot write '{field_name}'",
-                hint="Target a writable workspace alias or restart Clasp without ':ro' on that workspace.",
-            )
-        return str(resolved)
+        if is_write_dest:
+            ro_matches = [ws for ws in containing if ws.read_only]
+            if ro_matches:
+                raise ClaspRefusal(
+                    403,
+                    "unsupported_profile",
+                    f"Workspace '{ro_matches[0].alias}' is mounted read-only; cannot write '{field_name}'",
+                    hint="Target a writable workspace alias or restart Clasp without ':ro' on that workspace.",
+                )
+        return resolved_str
 
     def _scope_value(
         self,
@@ -802,15 +816,27 @@ class ClaspGateway:
         bounded_depth = max(0, min(max_depth, MAX_LISTING_DEPTH))
         bounded_limit = max(1, min(limit, MAX_LISTING_ENTRIES))
 
-        base = (ws.root / subpath).resolve(strict=False) if subpath else ws.root
-        if not base.is_relative_to(ws.root):
-            raise ClaspRefusal(
-                403,
-                "invalid_arguments",
-                "Directory listing escapes authorized Clasp workspace",
-                hint="Pass a relative 'dir' inside the chosen workspace.",
-            )
-        if not base.exists() or not base.is_dir():
+        ws_root_str = os.path.realpath(str(ws.root))
+        if subpath:
+            if "\x00" in subpath or os.path.isabs(subpath):
+                raise ClaspRefusal(
+                    403,
+                    "invalid_arguments",
+                    "Directory listing escapes authorized Clasp workspace",
+                    hint="Pass a relative 'dir' inside the chosen workspace.",
+                )
+            base_str = os.path.realpath(os.path.normpath(os.path.join(ws_root_str, subpath)))
+            if not (base_str == ws_root_str or base_str.startswith(ws_root_str + os.sep)):
+                raise ClaspRefusal(
+                    403,
+                    "invalid_arguments",
+                    "Directory listing escapes authorized Clasp workspace",
+                    hint="Pass a relative 'dir' inside the chosen workspace.",
+                )
+        else:
+            base_str = ws_root_str
+        base = Path(base_str)
+        if not os.path.isdir(base_str):
             raise ClaspRefusal(
                 404,
                 "io_error",
@@ -884,17 +910,19 @@ class ClaspGateway:
         clean = unquote(relpath).lstrip("/")
         if not clean or "\x00" in clean:
             raise ClaspRefusal(400, "invalid_arguments", "Missing audio file path")
-        target = (ws.root / clean).resolve(strict=False)
-        if not target.is_relative_to(ws.root):
+        ws_root_str = os.path.realpath(str(ws.root))
+        full = os.path.realpath(os.path.normpath(os.path.join(ws_root_str, clean)))
+        if not full.startswith(ws_root_str + os.sep):
             raise ClaspRefusal(
                 403,
                 "invalid_arguments",
                 "Media path escapes authorized Clasp workspace",
                 hint="Request audio files strictly inside an authorized workspace.",
             )
-        if not target.exists() or not target.is_file():
+        if not os.path.isfile(full):
             raise ClaspRefusal(404, "io_error", "Audio file not found in workspace")
-        content_type = _AUDIO_EXTENSIONS.get(target.suffix.lower())
+        ext = os.path.splitext(full)[1].lower()
+        content_type = _AUDIO_EXTENSIONS.get(ext)
         if content_type is None:
             raise ClaspRefusal(
                 403,
@@ -902,7 +930,13 @@ class ClaspGateway:
                 "Only verified local audio formats can be streamed from /workspace/media",
                 hint="Stream .wav, .flac, .ogg, .mp3, .m4a or .aiff files from the workspace.",
             )
-        return target, content_type
+        return Path(full), content_type
+
+
+def _safe_header_value(value: str) -> str:
+    if "\r" in value or "\n" in value:
+        raise PocketError("HTTP header values must not contain CR or LF characters", code="invalid_request")
+    return value
 
 
 def _send_clasp(
@@ -913,15 +947,16 @@ def _send_clasp(
     headers: tuple[tuple[str, str], ...] = (),
 ) -> None:
     payload = body if isinstance(body, bytes) else json.dumps(body, allow_nan=False).encode("utf-8")
+    safe_ct = _safe_header_value(content_type)
     handler.send_response(status)
-    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Type", safe_ct)
     handler.send_header("Content-Length", str(len(payload)))
     handler.send_header("Cache-Control", "no-store")
     handler.send_header("X-Content-Type-Options", "nosniff")
     handler.send_header("Referrer-Policy", "no-referrer")
     handler.send_header("Content-Security-Policy", CLASP_CSP)
     for name, value in headers:
-        handler.send_header(name, value)
+        handler.send_header(_safe_header_value(name), _safe_header_value(value))
     handler.end_headers()
     if handler.command != "HEAD":
         handler.wfile.write(payload)
@@ -964,19 +999,25 @@ def _serve_static_file(
     clean = unquote(relpath).lstrip("/")
     if not clean:
         clean = "index.html"
-    target = (root / clean).resolve(strict=False)
-    if not target.is_relative_to(root) or not target.is_file():
+    if "\x00" in clean or os.path.isabs(clean):
         _send_v3_error(handler, 404, "io_error", "Static asset not found")
         return
-    content_type = _STATIC_CONTENT_TYPES.get(target.suffix.lower())
+    root_str = os.path.realpath(str(root))
+    full = os.path.realpath(os.path.normpath(os.path.join(root_str, clean)))
+    if not full.startswith(root_str + os.sep):
+        _send_v3_error(handler, 404, "io_error", "Static asset not found")
+        return
+    ext = os.path.splitext(full)[1].lower()
+    content_type = _STATIC_CONTENT_TYPES.get(ext)
     if content_type is None:
-        guessed, _ = mimetypes.guess_type(target.name)
-        if guessed not in _STATIC_CONTENT_TYPES.values():
-            _send_v3_error(handler, 403, "unsupported_profile", "Disallowed static asset type")
-            return
-        content_type = guessed
-    data = target.read_bytes()
-    if target.suffix.lower() == ".html":
+        _send_v3_error(handler, 403, "unsupported_profile", "Disallowed static asset type")
+        return
+    if not os.path.isfile(full):
+        _send_v3_error(handler, 404, "io_error", "Static asset not found")
+        return
+    with open(full, "rb") as stream:
+        data = stream.read()
+    if ext == ".html":
         data = _inject_csrf_meta(data, csrf_token)
     _send_clasp(handler, 200, data, content_type=content_type)
 
@@ -1232,7 +1273,7 @@ def make_clasp_server(config: ClaspConfig, *, host: str = "127.0.0.1", port: int
                         return
                     if len(parts) == 1:
                         self.send_response(302)
-                        self.send_header("Location", f"/apps/{app_id}/")
+                        self.send_header("Location", f"/apps/{mount.app_id}/")
                         self.end_headers()
                         return
                     sub = parts[1] or mount.entry
@@ -1271,9 +1312,15 @@ def make_clasp_server(config: ClaspConfig, *, host: str = "127.0.0.1", port: int
 
 def _write_token_file(path: str | Path, token: str) -> None:
     target = Path(path).expanduser()
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(target, flags, 0o600)
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PocketError("Token file must be a regular file", code="invalid_arguments")
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        os.ftruncate(fd, 0)
         os.write(fd, (token + "\n").encode("utf-8"))
     finally:
         os.close(fd)
