@@ -273,16 +273,30 @@ def load_app_mount(app_id: str, directory: str | Path, *, builtin: bool = False)
     )
 
 
+def discover_apps_dir(directory: str | Path, *, builtin: bool = False) -> tuple[ClaspAppMount, ...]:
+    """Discover every static micro-app folder (containing index.html) inside ``directory``."""
+    root = Path(directory).expanduser().resolve()
+    if not root.exists() or not root.is_dir():
+        raise PocketError(
+            "Apps directory must already exist as a folder",
+            code="io_error",
+            hint="Pass --apps-dir pointing to an existing folder containing micro-app subdirectories.",
+        )
+    mounts: list[ClaspAppMount] = []
+    for child in sorted(root.iterdir()):
+        if child.name.startswith(".") or child.is_symlink():
+            continue
+        if child.is_dir() and (child / "index.html").is_file():
+            mounts.append(load_app_mount(child.name, child, builtin=builtin))
+    return tuple(mounts)
+
+
 def discover_builtin_apps() -> tuple[ClaspAppMount, ...]:
     """Discover built-in official micro-apps shipped under ``web/clasp/apps/``."""
     apps_dir = _WEB_ROOT / "apps"
     if not apps_dir.is_dir():
         return ()
-    mounts: list[ClaspAppMount] = []
-    for child in sorted(apps_dir.iterdir()):
-        if child.is_dir() and (child / "index.html").is_file():
-            mounts.append(load_app_mount(child.name, child, builtin=True))
-    return tuple(mounts)
+    return discover_apps_dir(apps_dir, builtin=True)
 
 
 def _is_path_key(key: str) -> bool:
@@ -1201,6 +1215,11 @@ def make_clasp_server(config: ClaspConfig, *, host: str = "127.0.0.1", port: int
                     if rel == "pip.svg" and not (_WEB_ROOT / rel).is_file():
                         _serve_static_file(self, _WEB_ROOT.parent, "pip.svg", csrf_token=gateway.config.csrf_token)
                         return
+                    if rel == "AtkinsonHyperlegibleNext.ttf" and not (_WEB_ROOT / rel).is_file():
+                        repo_fonts = Path(__file__).resolve().parents[2] / "assets" / "fonts"
+                        if (repo_fonts / rel).is_file():
+                            _serve_static_file(self, repo_fonts, rel, csrf_token=gateway.config.csrf_token)
+                            return
                     _serve_static_file(self, _WEB_ROOT, rel, csrf_token=gateway.config.csrf_token)
                     return
                 if path.startswith("/apps/"):
@@ -1268,6 +1287,7 @@ def start_clasp(
     allowed_domains: list[str] | tuple[str, ...] | None = None,
     allowed_providers: list[str] | tuple[str, ...] | None = None,
     app_dirs: list[str] | tuple[str, ...] = (),
+    apps_dirs: list[str] | tuple[str, ...] = (),
     actor_kind_policy: Literal["any", "human_only", "agent_only"] = "any",
     token_file: str | None = None,
     agent_token_file: str | None = None,
@@ -1276,6 +1296,8 @@ def start_clasp(
     """Start the blocking loopback Clasp gateway until interrupted (Ctrl-C)."""
     parsed_workspaces = tuple(parse_workspace_spec(spec, idx) for idx, spec in enumerate(workspaces))
     mounts: list[ClaspAppMount] = []
+    for apps_root in apps_dirs:
+        mounts.extend(discover_apps_dir(apps_root, builtin=False))
     for raw_app in app_dirs:
         if "=" not in raw_app:
             raise PocketError(

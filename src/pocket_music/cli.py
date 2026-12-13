@@ -237,6 +237,8 @@ def parser() -> argparse.ArgumentParser:
                        help="Restrict gateway to specific provider name(s) (repeatable)")
     clasp.add_argument("--app-dir", action="append", dest="app_dirs", default=[],
                        help="Mount a local static micro-app as <app_id>=<directory> (repeatable)")
+    clasp.add_argument("--apps-dir", action="append", dest="apps_dirs", default=[],
+                       help="Mount every micro-app subfolder containing index.html inside this directory (repeatable)")
     clasp.add_argument("--actor-kind-policy", choices=("any", "human_only", "agent_only"), default="any",
                        help="Enforce attribution actor_kind policy across provider calls")
     clasp.add_argument("--token-file", help="Write the per-process bearer token to this path (mode 0600)")
@@ -292,6 +294,7 @@ def _dispatch(args: argparse.Namespace):
             allowed_domains=args.allow_domains,
             allowed_providers=args.allow_providers,
             app_dirs=args.app_dirs,
+            apps_dirs=args.apps_dirs,
             actor_kind_policy=args.actor_kind_policy,
             token_file=args.token_file,
             agent_token_file=args.agent_token_file,

@@ -43,6 +43,7 @@ serves until `Ctrl-C`.
 | `--allow-domain DOMAIN` | Restrict calls to one or more Pocket capability domains (repeatable) |
 | `--allow-provider NAME` | Restrict calls to an explicit allowlist of provider names (repeatable) |
 | `--app-dir ID=DIR` | Mount a local static micro-app at `/apps/<id>/` (repeatable) |
+| `--apps-dir DIR` | Mount every micro-app subfolder containing `index.html` inside `DIR` (repeatable) |
 | `--actor-kind-policy` | Enforce `any` (default), `human_only` or `agent_only` attribution across calls |
 | `--token-file PATH` | Write the per-process bearer token (`0600`) for non-browser local clients |
 | `--agent-token-file PATH` | Write a separate agent-scoped bearer token (`0600`) that refuses `actor_kind: "human"` |
@@ -126,7 +127,7 @@ const info = await clasp.info();
 const audio = await clasp.call("identify_audio", { path: "takes/chorus.wav" });
 ```
 
-Mount your folder with `pocket clasp --workspace ./my-music --app-dir my-tuner=./my-tuner`.
+Mount a single app folder with `pocket clasp --workspace ./my-music --app-dir my-tuner=./my-tuner`, or mount an entire directory of micro-apps (such as a separate `pocket-apps` checkout) with `pocket clasp --workspace ./my-music --apps-dir ../pocket-apps/apps`.
 
 ## Security boundary and limits
 

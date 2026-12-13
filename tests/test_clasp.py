@@ -616,6 +616,26 @@ def test_parse_workspace_spec(tmp_path: Path):
     assert parsed.read_only is True
 
 
+def test_discover_apps_dir_mounts_subfolders_and_skips_symlinks(tmp_path: Path):
+    from pocket_music.clasp import discover_apps_dir
+
+    apps_root = tmp_path / "apps"
+    apps_root.mkdir()
+    for name in ("alpha", "beta"):
+        sub = apps_root / name
+        sub.mkdir()
+        (sub / "index.html").write_text(f"<!doctype html><html><body>{name}</body></html>", encoding="utf-8")
+    (apps_root / ".hidden").mkdir()
+    (apps_root / ".hidden" / "index.html").write_text("hidden", encoding="utf-8")
+    outside = tmp_path / "outside-app"
+    outside.mkdir()
+    (outside / "index.html").write_text("outside", encoding="utf-8")
+    (apps_root / "linked").symlink_to(outside)
+
+    mounts = discover_apps_dir(apps_root)
+    assert [m.app_id for m in mounts] == ["alpha", "beta"]
+
+
 def test_cli_clasp_parser_options(tmp_path: Path):
     from pocket_music.cli import parser
 
@@ -625,6 +645,8 @@ def test_cli_clasp_parser_options(tmp_path: Path):
         "clasp",
         "--workspace",
         f"studio={ws}",
+        "--apps-dir",
+        str(ws),
         "--port",
         "0",
         "--read-only",
@@ -635,6 +657,7 @@ def test_cli_clasp_parser_options(tmp_path: Path):
     ])
     assert parsed.command == "clasp"
     assert parsed.workspace == [f"studio={ws}"]
+    assert parsed.apps_dirs == [str(ws)]
     assert parsed.read_only is True
     assert parsed.allow_domains == ["audio"]
     assert parsed.actor_kind_policy == "human_only"

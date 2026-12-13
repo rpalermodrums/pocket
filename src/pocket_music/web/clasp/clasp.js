@@ -44,7 +44,7 @@ async function render() {
       const empty = document.createElement("div");
       empty.className = "clasp-empty";
       empty.textContent =
-        "No micro-apps are mounted yet. Pass --app-dir <id>=<folder> when starting pocket clasp, or connect a local client to /clasp/v1/.";
+        "No micro-apps are mounted yet. Pass --apps-dir <folder> or --app-dir <id>=<folder> when starting pocket clasp, or connect a local client to /clasp/v1/.";
       appsEl.replaceChildren(empty);
     } else {
       appsEl.replaceChildren(
