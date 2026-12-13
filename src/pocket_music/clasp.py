@@ -817,6 +817,7 @@ class ClaspGateway:
         bounded_limit = max(1, min(limit, MAX_LISTING_ENTRIES))
 
         ws_root_str = os.path.realpath(str(ws.root))
+        base_str = ws_root_str
         if subpath:
             if "\x00" in subpath or os.path.isabs(subpath):
                 raise ClaspRefusal(
@@ -825,16 +826,18 @@ class ClaspGateway:
                     "Directory listing escapes authorized Clasp workspace",
                     hint="Pass a relative 'dir' inside the chosen workspace.",
                 )
-            base_str = os.path.realpath(os.path.normpath(os.path.join(ws_root_str, subpath)))
-            if not (base_str == ws_root_str or base_str.startswith(ws_root_str + os.sep)):
-                raise ClaspRefusal(
-                    403,
-                    "invalid_arguments",
-                    "Directory listing escapes authorized Clasp workspace",
-                    hint="Pass a relative 'dir' inside the chosen workspace.",
-                )
-        else:
-            base_str = ws_root_str
+            candidate = os.path.realpath(os.path.normpath(os.path.join(ws_root_str, subpath)))
+            if candidate == ws_root_str:
+                base_str = ws_root_str
+            else:
+                if not candidate.startswith(ws_root_str + os.sep):
+                    raise ClaspRefusal(
+                        403,
+                        "invalid_arguments",
+                        "Directory listing escapes authorized Clasp workspace",
+                        hint="Pass a relative 'dir' inside the chosen workspace.",
+                    )
+                base_str = candidate
         base = Path(base_str)
         if not os.path.isdir(base_str):
             raise ClaspRefusal(
