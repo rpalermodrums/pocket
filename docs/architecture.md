@@ -2,11 +2,11 @@
 
 > **In brief.** Pocket is designed as a four-layer local ecosystem: **AURAL**
 > (portable SQLite recording evidence), **Pocket** (the composable provider
-> library for Python, CLI and MCP), **Clasp** (the planned local gateway
+> library for Python, CLI and MCP), **Clasp** (the thin local loopback gateway
 > boundary where applications talk to the stack), and **Apps** (focused
-> official and community micro-applications). Today, AURAL and Pocket are built
-> and usable directly, alongside two narrow local browser pages; Clasp and the
-> broader micro-app layer are planned next steps.
+> official and community micro-applications). Today, AURAL, Pocket and Clasp
+> are built and usable locally, alongside two narrow browser pages and custom
+> `--app-dir` micro-app mounting.
 
 Pocket's goal is a genre-agnostic toolkit for music makers and their AI agents
 across analysis, transcription, practice, composition and performance. Every
@@ -44,23 +44,24 @@ MIDI material, harmony progressions, sample zones, practice renders and
 listening reports. Live discovery (`capabilities_list`) always reports what is
 actually installed on your machine.
 
-### Layer 3 · Clasp *(planned — does not exist yet)*
+### Layer 3 · Clasp *(built today)*
 
-**Clasp** is the planned thin local gateway boundary where external
-applications will interact with Pocket. Instead of importing internal Python
-modules or mutating files on disk directly, micro-applications will send all
-traffic through Clasp, which will enforce the same contracts Pocket already
+**[Clasp](clasp.md)** (`pocket.clasp/v1`) is the thin local loopback gateway
+boundary where external applications interact with Pocket. Instead of importing
+internal Python modules or mutating files on disk directly, micro-applications
+send traffic through Clasp, which enforces the same contracts Pocket already
 uses on CLI and MCP:
 
-- Live capability discovery (`capabilities_list`) and explicit profile checks
-- Schema-validated JSON requests and idempotent `request_id` replay/conflict rules
-- Explicit store/path scoping so an app can touch only authorized workspaces
-- Attribution enforcement (keeping `actor_kind: "human"` vs. `"agent"` distinct)
-- Structured `pocket.error/v3` refusals with corrective hints
+- Live capability discovery (`GET /clasp/v1/capabilities`) and explicit policy checks (`--read-only`, `--allow-domain`)
+- Draft 2020-12 strict JSON Schema validation (`additionalProperties: false`, zero silent coercion) and idempotent `request_id` replay/conflict rules
+- Explicit workspace path scoping (`--workspace`, including `:ro` roots and symlink escape checks) so an app can touch only authorized directories
+- Attribution enforcement (keeping `actor_kind: "human"` vs. `"agent"` distinct, including agent-scoped bearer tokens that refuse human attribution)
+- Structured `pocket.error/v3` refusals with corrective hints and read-only byte-range audio streaming inside authorized workspaces
 
-> **Current status:** Clasp does **not** exist yet, and Pocket currently
-> exposes **no general HTTP API**. Today, scripts use Python or the `pocket`
-> CLI, and AI agents connect over local stdio MCP (`pocket-mcp`).
+> **Current status:** Clasp runs strictly on `127.0.0.1` via `pocket clasp`
+> with zero extra runtime dependencies, serves a browser ES module SDK at
+> `/clasp/v1/client.mjs`, and mounts local micro-apps via `--app-dir`. It is a
+> local loopback boundary, not a remote HTTP service.
 
 ### Layer 4 · Apps *(local pages today; broader ecosystem planned)*
 
@@ -107,6 +108,7 @@ Four invariants hold across every subsystem:
 | Subsystem | Key modules | Responsibility |
 |---|---|---|
 | **Identity & contracts** | `assets.py`, `artifact_store.py`, `capabilities.py`, `cli.py`, `mcp_server.py`, `error_contracts.py` | Complete-file SHA-256 audio identity, immutable stores, request journals, live `capabilities_list` discovery, Python/CLI/MCP parity and opt-in `v2`/`v3` structured errors |
+| **Clasp local gateway** | `clasp.py`, `clasp_schemas.py`, `loopback.py`, `web/clasp/*` | Loopback-only (`127.0.0.1`) schema-validated gateway (`pocket.clasp/v1`), workspace path/symlink scoping, human-vs-agent attribution policy, read-only byte-range workspace audio streaming, `/clasp/v1/client.mjs` SDK and `--app-dir` static micro-app mounting |
 | **AURAL backbone** | `aural_store.py`, `aural_build.py`, `aural_signal.py`, `aural_drum_grid.py`, `aural_harmony.py`, `aural_jazz_harmony.py`, `aural_enrich.py`, `aural_compare.py`, `aural_score.py`, `aural_score_export.py`, `aural_passages.py`, `aural_handoff.py`, `aural_live.py`, `aural_bridge.py`, `aural_tools.py` | Portable `.aural` SQLite editions covering v1/v2 spectral bands, ITU-R BS.1770-4 loudness, rhythm grids, tempo-fold checks, groove feel, split-register chord hypotheses, bar-by-bar edition diffs, authored polyphonic scores, MIDI/ABC/MusicXML export, timed passages, multi-source signal audits, live capture sealing and bidirectional Pocket Core bridges |
 | **Bounded audio inspection & hypotheses** | `peek.py`, `rhythm_continuity.py`, `audio_regions.py`, `audio_hypotheses.py`, `audio_pulse_hypotheses.py`, `audio_note_hypotheses.py`, `audio_hypothesis_jobs.py` | Zero-file bounded passage analysis, streaming region captures, deterministic and optional local-model pulse/note hypotheses, attributed corrections and owned cancellable POSIX workers |
 | **Stem isolation & offline DSP** | `stem_isolation.py`, `stem_sam_runner.py`, `dsp_adapters.py` | Deterministic zero-phase EQ/Mid-Side stem carving, isolated-subprocess SAM Audio / custom-adapter separation with Metal/MLX preflight, and opt-in versioned resampling, pitch-preserving time-stretching, quantized pre-roll warping and optional `pedalboard` effects |

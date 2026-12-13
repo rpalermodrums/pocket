@@ -15,6 +15,9 @@ experiment**.
   four kinds of evidence, in plain terms, plus a glossary.
 - [Use Pocket with an agent](agents.md): connect an AI assistant over MCP and
   give it the playbook.
+- [Clasp: local gateway](clasp.md): run Pocket's loopback gateway boundary for
+  official and community micro-apps with workspace scoping, strict schemas and
+  `pocket.error/v3`.
 
 ## AURAL
 

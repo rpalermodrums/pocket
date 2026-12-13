@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import math
+import struct
 from fractions import Fraction
 
 import numpy as np
@@ -40,6 +41,20 @@ AUDIO_SCHEMA = "pocket.render-audio/v1"
 PROFILE = "deterministic-reference-synth/v1"
 TIMBRE_PRESET = "epiano_rhodes_trio_v1"
 SUPPORTED_RATES = (22050, 44100, 48000)
+
+
+def _encode_double_wav(buf: np.ndarray, sample_rate: int) -> bytes:
+    """Encode float64 PCM as deterministic IEEE-754 WAV without a timestamped PEAK chunk."""
+    arr = np.ascontiguousarray(buf, dtype="<f8")
+    frames, channels = arr.shape
+    pcm = arr.tobytes()
+    block_align = channels * 8
+    byte_rate = sample_rate * block_align
+    fmt_chunk = struct.pack("<4sIHHIIHH", b"fmt ", 16, 3, channels, sample_rate, byte_rate, block_align, 64)
+    fact_chunk = struct.pack("<4sII", b"fact", 4, frames)
+    data_chunk = struct.pack("<4sI", b"data", len(pcm)) + pcm
+    riff_size = 4 + len(fmt_chunk) + len(fact_chunk) + len(data_chunk)
+    return struct.pack("<4sI4s", b"RIFF", riff_size, b"WAVE") + fmt_chunk + fact_chunk + data_chunk
 
 
 def _midi_to_hz(midi_note: int, cents_offset: float = 0.0) -> float:
@@ -391,9 +406,7 @@ def midi_reference_render(
                 hint="Peak amplitude >= 1.0; lower headroom_gain_db (default -12.0 dB) to prevent reference-synth clipping.",
             )
 
-        wav_io = io.BytesIO()
-        sf.write(wav_io, buf, sample_rate, subtype="DOUBLE", format="WAV")
-        wav_bytes = wav_io.getvalue()
+        wav_bytes = _encode_double_wav(buf, sample_rate)
         plan = {
             "settings": {"sample_rate": sample_rate, "channels": channels},
             "expected_frames": total_frames,

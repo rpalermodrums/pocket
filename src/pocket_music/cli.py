@@ -222,6 +222,29 @@ def parser() -> argparse.ArgumentParser:
     review.add_argument("--session-dir", required=True, help="Directory for this review's small handle index")
     review.add_argument("--reports-file", help="Optional JSON list of existing feedback handles or receipts to show")
     review.add_argument("--port", type=int, default=0, help="Loopback port; 0 chooses a free port")
+    clasp = commands.add_parser("clasp", help="Serve Pocket's local loopback Clasp gateway for micro-apps; Ctrl-C stops it")
+    clasp.add_argument(
+        "--workspace",
+        action="append",
+        required=True,
+        help="Authorized workspace directory as PATH, ALIAS=PATH or ALIAS=PATH:ro (repeatable)",
+    )
+    clasp.add_argument("--port", type=int, default=0, help="Loopback port on 127.0.0.1; 0 chooses a free port")
+    clasp.add_argument("--read-only", action="store_true", help="Allow only read-only providers through the gateway")
+    clasp.add_argument("--allow-domain", action="append", dest="allow_domains",
+                       help="Restrict providers to specific domain(s) (repeatable)")
+    clasp.add_argument("--allow-provider", action="append", dest="allow_providers",
+                       help="Restrict gateway to specific provider name(s) (repeatable)")
+    clasp.add_argument("--app-dir", action="append", dest="app_dirs", default=[],
+                       help="Mount a local static micro-app as <app_id>=<directory> (repeatable)")
+    clasp.add_argument("--apps-dir", action="append", dest="apps_dirs", default=[],
+                       help="Mount every micro-app subfolder containing index.html inside this directory (repeatable)")
+    clasp.add_argument("--actor-kind-policy", choices=("any", "human_only", "agent_only"), default="any",
+                       help="Enforce attribution actor_kind policy across provider calls")
+    clasp.add_argument("--token-file", help="Write the per-process bearer token to this path (mode 0600)")
+    clasp.add_argument("--agent-token-file", help="Write the agent-scoped bearer token to this path (mode 0600)")
+    clasp.add_argument("--print-token", action="store_true",
+                       help="Include bearer_token and agent_token in the startup JSON line")
     return root
 
 
@@ -261,6 +284,22 @@ def _dispatch(args: argparse.Namespace):
         from .practice_review import start_practice_review
         start_practice_review(args.store_root, args.comparison_file, args.session_dir,
                               reports_file=args.reports_file, port=args.port)
+        return None
+    if args.command == "clasp":
+        from .clasp import start_clasp
+        start_clasp(
+            args.workspace,
+            port=args.port,
+            read_only=args.read_only,
+            allowed_domains=args.allow_domains,
+            allowed_providers=args.allow_providers,
+            app_dirs=args.app_dirs,
+            apps_dirs=args.apps_dirs,
+            actor_kind_policy=args.actor_kind_policy,
+            token_file=args.token_file,
+            agent_token_file=args.agent_token_file,
+            print_token=args.print_token,
+        )
         return None
     if args.command == "identify":
         return identify_audio(args.path)
@@ -309,7 +348,7 @@ def _dispatch(args: argparse.Namespace):
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
-        artifact_output = (args.command in {"stitch", "thread-export", "workspace", "practice-review", "baste-device"} or
+        artifact_output = (args.command in {"stitch", "thread-export", "workspace", "practice-review", "clasp", "baste-device"} or
                            (args.command in _SPEC_OPERATIONS and
                             _SPEC_OPERATIONS[args.command][args.action][2] is not None))
         response_path = None if artifact_output else getattr(args, "output", None)

@@ -53,9 +53,10 @@ local and composable:
    review, harmony and MIDI, playable sample zones, stem isolation, opt-in
    offline DSP, optional Ableton Live adapters and a dedicated corner for set
    planning.
-3. **Clasp *(planned — does not exist yet)*** — A thin local gateway boundary
-   so external applications can send structured requests to Pocket without
-   importing internal modules or bypassing store and attribution rules.
+3. **[Clasp](clasp.md) *(built today)*** — A thin local loopback gateway
+   boundary (`pocket.clasp/v1`) so focused micro-applications can send
+   schema-validated, workspace-scoped requests to Pocket without importing
+   internal modules or bypassing store and attribution rules.
 4. **Apps *(local pages today; broader ecosystem planned)*** — Small, focused
    official and community-built micro-applications (such as listening benches,
    voicing explorers, transcription reviewers or crate planners) that stay

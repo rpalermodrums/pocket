@@ -67,8 +67,11 @@ def test_reference_render_determinism_clipping_guard_preview_and_compare(tmp_pat
 
     r_base = midi_reference_render(store, "req-ren-base", mat_base, tm, sample_rate=48000, channels=2)
     r_base_2 = midi_reference_render(store, "req-ren-base-2", mat_base, tm, sample_rate=48000, channels=2)
-    # Bit-for-bit identical audio hash across independent deterministic renders
+    # Bit-for-bit identical audio hash across independent deterministic renders (no PEAK timestamp chunk)
     assert r_base["artifacts"]["audio"]["sha256"] == r_base_2["artifacts"]["audio"]["sha256"]
+    from pocket_music.artifact_store import read_bytes
+
+    assert b"PEAK" not in read_bytes(r_base["artifacts"]["audio"], store)[:128]
     assert r_base["artifacts"]["audio"]["artifact_schema"] == "pocket.render-audio/v1"
     assert r_base["coverage"]["production_audio"] is False
     assert r_base["coverage"]["exact_source_pcm"] is False
