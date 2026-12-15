@@ -128,11 +128,11 @@ def generate_reference(destination, root, revision):
         f'[`{revision[:12]}`](https://github.com/rpalermodrums/pocket/tree/{revision}), so it always matches the code.', '',
         'Only inputs are described: receipts are open JSON dictionaries whose fields depend on the call. '
         'Call `capabilities_list` to see current profiles and prerequisites on your own installation. '
-        'The local workspace and practice review pages have their own browser routes; there is no general HTTP API. '
+        'Pocket has no remote HTTP service; the local workspace, practice review page and loopback-only [Clasp](../docs/clasp.md) gateway run strictly on `127.0.0.1`. '
         'New to the vocabulary? Start with [key ideas](../docs/concepts.md).', '',
         '[Download complete contracts](installed-contracts.json) · [Download all MCP tools](mcp-tools.json)', '',
         f'{len(names)} providers, and {len(data["mcp_tools"])} MCP registrations in total, including tool-family and compatibility names.', '',
-        '<label for="provider-filter">Find a provider</label><input id="provider-filter" name="q" type="search" spellcheck="false" placeholder="Try aural, chalk, harmony, context…"><p id="provider-count" role="status" aria-live="polite"></p>', '']
+        '<label for="provider-filter">Find a provider</label><input id="provider-filter" name="q" type="search" spellcheck="false" placeholder="Try aural, chalk, clasp, harmony…"><p id="provider-count" role="status" aria-live="polite"></p>', '']
     from html import escape
     for row in data['registered_providers']:
         text += [f'<details class="provider" id="{row["name"]}"><summary><code>{row["name"]}</code> <span>{escape(row["description"])}</span></summary><div class="provider-body">',

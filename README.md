@@ -71,7 +71,7 @@ step.
 | Tool | What it's for | Needs |
 |---|---|---|
 | [AURAL](docs/aural.md) | Pocket's evidence backbone: package whole-recording signal, loudness, rhythm, harmony, scores, lyrics and signal audits into one portable `.aural` SQLite file | Local audio |
-| [Clasp](docs/clasp.md) | Local loopback gateway (`pocket clasp`) exposing schema-validated, workspace-scoped providers, byte-range audio streaming and `--app-dir` micro-app hosting | Local workspace |
+| [Clasp](docs/clasp.md) | Local loopback gateway (`pocket clasp`) exposing schema-validated, workspace-scoped providers, byte-range audio streaming and `--app-dir` / `--apps-dir` micro-app hosting | Local workspace |
 | [Peek](docs/peek.md) | Look inside one bounded passage: attacks, pulse candidates, tempo drift and tonal hints, with no files written | Local audio |
 | [Chalk](docs/chalk.md) | Separate, label, transcribe, quantize and engrave multi-part recordings into `.aural` editions and multi-staff MusicXML, ABC and MIDI | Local audio; own model for ML separation |
 | [Stem isolation](docs/stems.md) | Carve stems with zero-phase EQ/Mid-Side filtering or run isolated offline SAM Audio separation | Local audio; own model for ML |
@@ -91,7 +91,7 @@ step.
 
 | Tool | What it's for | Needs |
 |---|---|---|
-| [Thread](docs/thread.md) | Follow the clips and sources through a saved Ableton Live set | A saved `.als` |
+| [Thread](docs/thread.md) | Follow the clips and sources through a saved Ableton Live set and verify four-gate Live 12 `.als` XML integrity | A saved `.als` |
 | [Stitch](docs/stitch.md) | Compare exact renders of a transition, with notes on what you heard | Rendered audio |
 | [Baste](docs/baste.md) | Take a read-only look at the Live session that's open right now | Live 12 Suite, macOS |
 | [Pipette](docs/pipette.md) | Carry one kept trial into a new project without disturbing the original | A Stitch trial |
@@ -102,7 +102,7 @@ step.
 |---|---|---|
 | [Weave](docs/weave.md) | Sketch several possible orders for a [record bag](docs/record-bag.md) | A record bag |
 | [Whisker](docs/whisker.md) | Propose what could come next, in a session you share with an agent | A record bag |
-| [Offline Live set builder](docs/set-builder.md) | Build a declarative `.als` DJ set with tempo terraces and four-band handoffs, then stage transition audits | A template `.als` |
+| [Offline Live set builder](docs/set-builder.md) | Build a declarative `.als` DJ set with tempo terraces and four-band handoffs, stage transition audits and verify render delivery | A template `.als` |
 | [Shuttle](docs/shuttle.md) | Improvise from a crate with observed Serato controls and hardware takeover | Experimental macOS / Serato / FLX4 profile |
 
 The names come from the pocket itself: it's sewn with thread and stitches,

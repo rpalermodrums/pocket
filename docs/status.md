@@ -3,9 +3,10 @@
 > **In brief.** Pocket is free and open source under AGPL-3.0-only
 > ([licensing](../LICENSING.md)), public and in early development
 > (`0.5.0.dev0`). Most of the toolkit — AURAL whole-recording stores, Chalk
-> transcription and notation, musical context and practice review, harmony and
-> MIDI tools, stem isolation and explicit offline DSP — works locally with no
-> DAW required. Ableton Live adapters are optional and narrowly qualified.
+> transcription and notation, Clasp local micro-app hosting, musical context
+> and practice review, harmony and MIDI tools, stem isolation and explicit
+> offline DSP — works locally with no DAW required. Ableton Live adapters are
+> optional and narrowly qualified.
 
 The package version is `0.5.0.dev0`, a development version (`0.4.0` was the
 last release under the MIT License). The [changelog](../CHANGELOG.md) separates
@@ -19,18 +20,22 @@ project.
 
 **AURAL evidence backbone (no DAW needed).** Portable `.aural` SQLite editions
 (`pocket.aural/v1`) store whole-recording signal bands, ITU-R BS.1770-4
-loudness, drum/onset grids, tempo-fold checks, groove feel, split-register
-chord hypotheses, bar-by-bar sibling edition comparisons, authored polyphonic
-scores (with MIDI, ABC and MusicXML 4.0 export), timed lyrics/annotations,
-multi-source signal audits, live capture sealing and bidirectional bridges with
-Pocket's MIDI and harmony stores. See [what AURAL is](aural.md).
+loudness, drum/onset grids, tempo-fold and phrase grid-stability checks
+(`analyze_grid_stability`), groove feel, split-register chord hypotheses and
+integer semitone pitch-shift rankings (`recommend_harmonic_pitch_shift`),
+bar-by-bar sibling edition comparisons, authored polyphonic scores (with MIDI,
+ABC and MusicXML 4.0 export), timed lyrics/annotations, multi-source
+layer/overlap-flam/handoff audits (`aural_layer_audit`, `measure_overlap_flams`,
+`aural_handoff`), live capture sealing and bidirectional bridges with Pocket's
+MIDI and harmony stores. See [what AURAL is](aural.md).
 
 **Bounded audio analysis, transcription and stems (no DAW needed).**
 [Peek](peek.md) inspects single bounded passages without writing files.
 [Chalk](chalk.md) orchestrates multi-part source separation, role/clef
-classification, monophonic/polyphonic/drum transcription, feel-aware MDL
-quantization and grand-staff engraving into `.aural` hypothesis editions and
-MusicXML/ABC/MIDI/PDF exports before explicit human promotion.
+classification, monophonic/polyphonic/drum transcription (`tonal_focus`,
+`horns_focus`, SHA-256-verified & crop-rebased `aural_reconcile`), feel-aware
+MDL quantization and grand-staff engraving into `.aural` hypothesis editions
+and MusicXML/ABC/MIDI/PDF exports before explicit human promotion.
 [Stem isolation](stems.md) provides zero-phase EQ/Mid-Side carving
 (`stem_extract_eq`) and isolated offline SAM Audio / custom-adapter separation
 (`stem_model_inspect`, `stem_separate_sam`).
@@ -67,16 +72,19 @@ pre-roll warping, and optional `pedalboard` offline effect chains via the
 reproducible across machines.
 
 **Ableton Live adapters (optional, narrow and supervised).**
-[Thread](thread.md), [Stitch](stitch.md), [Baste](baste.md) and
+[Thread](thread.md) (including four-gate offline `.als` XML verification via
+`validate_als_integrity`), [Stitch](stitch.md), [Baste](baste.md) and
 [Pipette](pipette.md) work with Ableton Live 12 under explicit, narrow profiles.
 Check `capabilities_list` and [what's supported](midi-capabilities.md) for what
 is implemented vs. natively qualified on your environment.
 
 **Sets, crates and live play (dedicated corner).**
-[Record bags](record-bag.md) (including optional AURAL enrichment),
+[Record bags](record-bag.md) (including optional AURAL enrichment and read-only
+`audit_crate_candidates` byte-SHA hygiene checks),
 [Weave](weave.md), [Whisker](whisker.md), the local [workspace](workspace.md),
 the [offline Live set builder and audition review](set-builder.md)
-(`set_build_als`, `set_audition_plan`, `set_audition_review`) and experimental
+(`set_build_als`, `set_audition_plan`, `set_audition_review`,
+`verify_render_delivery`) and experimental
 [Shuttle](shuttle.md) support crate planning, DJ-set construction and live
 selection, alongside optional [recording acquisition](acquisition.md),
 [Spotify](spotify-bridge.md) and [music embeddings](music-embeddings.md)
@@ -88,7 +96,8 @@ loopback-only (`127.0.0.1`) gateway boundary (`pocket.clasp/v1`) with strict
 Draft 2020-12 input schema validation, explicit workspace path/symlink scoping,
 read-only and domain policy flags, human-vs-agent attribution enforcement,
 `pocket.error/v3` refusals, byte-range workspace audio streaming, a browser ES
-module SDK (`/clasp/v1/client.mjs`) and `--app-dir` micro-app mounting.
+module SDK (`/clasp/v1/client.mjs`), and `--app-dir` / `--apps-dir` micro-app
+mounting.
 
 ## What's next
 
@@ -96,8 +105,9 @@ module SDK (`/clasp/v1/client.mjs`) and `--app-dir` micro-app mounting.
   [Chalk](chalk.md) transcription accuracy across diverse ensembles, and
   [AURAL](aural.md) cross-edition workflows, recording attributed listening
   reports where tools help or fall short.
-- Building focused official **micro-applications** on top of [Clasp](clasp.md)
-  (Layer 4) so musicians can inspect AURAL editions, compare chord voicings and
+- Growing focused official and community **micro-applications** on top of
+  [Clasp](clasp.md) (Layer 4, mounted via `--apps-dir` or `--app-dir`) so music
+  makers can inspect AURAL editions, compare chord voicings, audition stems and
   explore providers directly in the browser.
 - Expanding qualified native DAW and audio-derived profiles only where backed
   by explicit evidence (see [roadmap milestones](midi-capabilities.md#roadmap-milestones)).

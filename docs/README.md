@@ -30,8 +30,9 @@ whole-recording evidence.
   layers, build profiles (`musical`, `signal`, `dj_prep`), core query/audit
   tools and live capture sealing.
 - [Rhythm, harmony and comparisons](aural-analysis.md): tempo summaries,
-  tempo-fold checks, groove feel, downbeat parity, split-register chord
-  hypotheses, bar-by-bar edition diffs and multi-source signal audits.
+  tempo-fold checks, groove feel, grid stability, downbeat parity,
+  split-register chord hypotheses, semitone pitch-shift ranking, bar-by-bar
+  edition diffs and multi-source layer/flam/handoff audits.
 - [Scores, passages and bridges](aural-scores-and-bridges.md): authored
   polyphonic scores, Standard MIDI/ABC/MusicXML export, timed lyrics and
   bidirectional bridges with Pocket Core MIDI and harmony stores.
@@ -80,8 +81,8 @@ These work anywhere Python runs. No DAW is needed.
 
 Optional adapters for Ableton Live 12. Each guide lists its setup.
 
-- [Thread](thread.md): read a saved set. See its clips, their sources and where
-  each moment of the arrangement comes from.
+- [Thread](thread.md): read a saved set, map arrangement time to source frames,
+  and run four-gate offline Live 12 `.als` XML integrity checks.
 - [Stitch](stitch.md): compare exact renders of a transition, and prepare a
   single controlled change as a separate Live project.
 - [Listening notes](feedback.md): find earlier notes about a Stitch trial,
@@ -107,7 +108,8 @@ records. They propose and audit; you decide.
   next-record choices.
 - [Offline Live set builder](set-builder.md): assemble a declarative `.als` DJ
   set with tempo terraces, two-endpoint overlap phase checks and four-band
-  register handoffs, then stage and audit transition windows.
+  register handoffs, stage and audit transition windows, and verify bounce
+  delivery (`verify_render_delivery`).
 - [Shuttle](shuttle.md): improvise from a crate with observed Serato controls
   and hardware takeover (experimental macOS profile).
 
@@ -116,7 +118,9 @@ records. They propose and audit; you decide.
 Each of these needs its own setup and is never used unless you ask for it.
 
 - [Recording acquisition](acquisition.md): fetch one explicitly chosen,
-  authorized recording URL (or bounded archival excerpt) with strict checks.
+  authorized recording URL (or bounded archival excerpt) with strict checks, or
+  scan local folders read-only for byte duplicates and crate hygiene
+  (`audit_crate_candidates`).
 - [Spotify](spotify-bridge.md): import a playlist's catalog, or create a new
   private playlist from a reviewed plan.
 - [Music embeddings](music-embeddings.md): an optional local model for coarse
