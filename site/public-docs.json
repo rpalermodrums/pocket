@@ -14,20 +14,64 @@
       "target": "docs/acquisition.md"
     },
     {
+      "source": "docs/agents.md",
+      "target": "docs/agents.md"
+    },
+    {
       "source": "docs/architecture.md",
       "target": "docs/architecture.md"
+    },
+    {
+      "source": "docs/aural.md",
+      "target": "docs/aural.md"
+    },
+    {
+      "source": "docs/aural-format.md",
+      "target": "docs/aural-format.md"
+    },
+    {
+      "source": "docs/aural-analysis.md",
+      "target": "docs/aural-analysis.md"
+    },
+    {
+      "source": "docs/aural-scores-and-bridges.md",
+      "target": "docs/aural-scores-and-bridges.md"
     },
     {
       "source": "docs/baste.md",
       "target": "docs/baste.md"
     },
     {
+      "source": "docs/chalk.md",
+      "target": "docs/chalk.md"
+    },
+    {
+      "source": "docs/clasp.md",
+      "target": "docs/clasp.md"
+    },
+    {
       "source": "docs/compatibility.md",
       "target": "docs/compatibility.md"
     },
     {
+      "source": "docs/concepts.md",
+      "target": "docs/concepts.md"
+    },
+    {
       "source": "docs/contracts.md",
       "target": "docs/contracts.md"
+    },
+    {
+      "source": "docs/dsp-adapters.md",
+      "target": "docs/dsp-adapters.md"
+    },
+    {
+      "source": "docs/ecosystem.md",
+      "target": "docs/ecosystem.md"
+    },
+    {
+      "source": "docs/ecosystem-companions.md",
+      "target": "docs/ecosystem-companions.md"
     },
     {
       "source": "docs/feedback.md",
@@ -36,6 +80,10 @@
     {
       "source": "docs/getting-started.md",
       "target": "docs/getting-started.md"
+    },
+    {
+      "source": "docs/harmony.md",
+      "target": "docs/harmony.md"
     },
     {
       "source": "docs/midi-capabilities.md",
@@ -66,6 +114,14 @@
       "target": "docs/pipette.md"
     },
     {
+      "source": "docs/playable-materials.md",
+      "target": "docs/playable-materials.md"
+    },
+    {
+      "source": "docs/practice-review.md",
+      "target": "docs/practice-review.md"
+    },
+    {
       "source": "docs/record-bag.md",
       "target": "docs/record-bag.md"
     },
@@ -78,8 +134,16 @@
       "target": "docs/releases/0.4.0.md"
     },
     {
+      "source": "docs/releases/0.5.0.md",
+      "target": "docs/releases/0.5.0.md"
+    },
+    {
       "source": "docs/selection-interfaces.md",
       "target": "docs/selection-interfaces.md"
+    },
+    {
+      "source": "docs/set-builder.md",
+      "target": "docs/set-builder.md"
     },
     {
       "source": "docs/set-map.md",
@@ -88,6 +152,10 @@
     {
       "source": "docs/set-workshop.md",
       "target": "docs/set-workshop.md"
+    },
+    {
+      "source": "docs/shuttle.md",
+      "target": "docs/shuttle.md"
     },
     {
       "source": "docs/site-maintenance.md",
@@ -100,6 +168,10 @@
     {
       "source": "docs/status.md",
       "target": "docs/status.md"
+    },
+    {
+      "source": "docs/stems.md",
+      "target": "docs/stems.md"
     },
     {
       "source": "docs/stitch.md",
@@ -126,6 +198,10 @@
       "target": "docs/whisker.md"
     },
     {
+      "source": "docs/why-pocket.md",
+      "target": "docs/why-pocket.md"
+    },
+    {
       "source": "docs/workspace.md",
       "target": "docs/workspace.md"
     },
@@ -150,8 +226,26 @@
       "target": "skills/pocket/SKILL.md"
     },
     {
+      "source": "LICENSING.md",
+      "target": "licensing.md"
+    },
+    {
       "source": "LICENSE",
-      "target": "license.md"
+      "target": "license.md",
+      "title": "GNU Affero General Public License"
+    },
+    {
+      "source": "LICENSE-EXCEPTION.md",
+      "target": "license-exception.md"
+    },
+    {
+      "source": "NOTICE",
+      "target": "notice.md",
+      "title": "Notices"
+    },
+    {
+      "source": "CLA.md",
+      "target": "cla.md"
     }
   ],
   "assets": [
@@ -162,6 +256,26 @@
     {
       "source": "assets/pip.svg",
       "target": "assets/pip.svg"
+    },
+    {
+      "source": "assets/ecosystem-layers.svg",
+      "target": "assets/ecosystem-layers.svg"
+    },
+    {
+      "source": "assets/evidence-flow.svg",
+      "target": "assets/evidence-flow.svg"
+    },
+    {
+      "source": "assets/ecosystem-studio.mjs",
+      "target": "assets/ecosystem-studio.mjs"
+    },
+    {
+      "source": "assets/musical-ecosystem-architecture-atlas.pdf",
+      "target": "assets/musical-ecosystem-architecture-atlas.pdf"
+    },
+    {
+      "source": "assets/social-card.png",
+      "target": "assets/social-card.png"
     },
     {
       "source": "assets/fonts/AtkinsonHyperlegibleNext.ttf",
@@ -175,79 +289,176 @@
   "theme": [
     "site/theme/main.html",
     "site/theme/style.css",
-    "site/theme/app.js"
+    "site/theme/app.js",
+    "site/theme/404.html"
   ],
   "nav": [
     {
       "Home": "index.md"
     },
     {
-      "Documentation": [
+      "Pocket": [
         {
-          "Getting started": "docs/getting-started.md"
+          "Why Pocket": "docs/why-pocket.md"
+        },
+        {
+          "Your first experiment": "docs/getting-started.md"
+        },
+        {
+          "Key ideas": "docs/concepts.md"
+        },
+        {
+          "Use Pocket with an agent": "docs/agents.md"
+        },
+        {
+          "Clasp: local gateway": "docs/clasp.md"
         },
         {
           "All guides": "docs/README.md"
-        },
-        {
-          "Work with an agent": "skills/pocket/SKILL.md"
         }
       ]
     },
     {
-      "Core tools": [
+      "AURAL": [
         {
-          "Context & practice": "docs/musical-context.md"
+          "What AURAL is": "docs/aural.md"
         },
         {
-          "Inspect audio": "docs/peek.md"
+          "Inside an .aural store": "docs/aural-format.md"
         },
         {
-          "MIDI & sound": "docs/midi.md"
+          "Rhythm, harmony & comparisons": "docs/aural-analysis.md"
         },
         {
-          "Feedback": "docs/feedback.md"
+          "Scores, passages & bridges": "docs/aural-scores-and-bridges.md"
         }
       ]
     },
     {
-      "Adapters": [
+      "Ecosystem": [
         {
-          "Selection": "docs/selection-interfaces.md"
+          "Ecosystem & interactive map": "docs/ecosystem.md"
+        },
+        {
+          "Companion suites": "docs/ecosystem-companions.md"
+        }
+      ]
+    },
+    {
+      "Audio analysis & transcription": [
+        {
+          "Peek: inspect one passage": "docs/peek.md"
+        },
+        {
+          "Chalk: transcription & notation": "docs/chalk.md"
+        },
+        {
+          "Stem isolation": "docs/stems.md"
+        },
+        {
+          "Explicit DSP adapters": "docs/dsp-adapters.md"
+        }
+      ]
+    },
+    {
+      "Practice & listening": [
+        {
+          "Musical context & practice": "docs/musical-context.md"
+        },
+        {
+          "Practice review": "docs/practice-review.md"
+        }
+      ]
+    },
+    {
+      "MIDI, harmony & sound": [
+        {
+          "Harmony & voicings": "docs/harmony.md"
+        },
+        {
+          "MIDI & sound tools": "docs/midi.md"
+        },
+        {
+          "Playable sample zones": "docs/playable-materials.md"
+        },
+        {
+          "What's supported": "docs/midi-capabilities.md"
+        }
+      ]
+    },
+    {
+      "Ableton Live": [
+        {
+          "Thread: read a saved set": "docs/thread.md"
+        },
+        {
+          "Stitch: compare a transition": "docs/stitch.md"
+        },
+        {
+          "Listening notes": "docs/feedback.md"
+        },
+        {
+          "Baste: observe the open set": "docs/baste.md"
+        },
+        {
+          "Pipette: keep a trial": "docs/pipette.md"
+        }
+      ]
+    },
+    {
+      "Sets & crates": [
+        {
+          "Choosing records": "docs/selection-interfaces.md"
+        },
+        {
+          "Record bags": "docs/record-bag.md"
+        },
+        {
+          "Weave: plan a set": "docs/weave.md"
+        },
+        {
+          "Whisker: what's next": "docs/whisker.md"
         },
         {
           "Local workspace": "docs/workspace.md"
         },
         {
-          "Saved sets": "docs/thread.md"
+          "Offline Live set builder": "docs/set-builder.md"
         },
         {
-          "Native comparisons": "docs/stitch.md"
+          "Shuttle: live crate play": "docs/shuttle.md"
+        }
+      ]
+    },
+    {
+      "Optional connections": [
+        {
+          "Recording acquisition": "docs/acquisition.md"
         },
         {
-          "Observe Live": "docs/baste.md"
+          "Spotify": "docs/spotify-bridge.md"
         },
         {
-          "Keep a trial": "docs/pipette.md"
+          "Music embeddings": "docs/music-embeddings.md"
         }
       ]
     },
     {
       "Reference": [
         {
-          "Callable providers": "reference/index.md"
+          "Provider reference": "reference/index.md"
         },
         {
           "Contracts & errors": "docs/contracts.md"
         },
         {
-          "Capabilities & limits": "docs/midi-capabilities.md"
-        },
-        {
           "Architecture": "docs/architecture.md"
         },
         {
-          "Compatibility": "docs/compatibility.md"
+          "Name changes": "docs/compatibility.md"
+        },
+        {
+          "Agent skill": "skills/pocket/SKILL.md"
         }
       ]
     },
@@ -260,19 +471,31 @@
           "Changelog": "CHANGELOG.md"
         },
         {
+          "Release notes 0.5": "docs/releases/0.5.0.md"
+        },
+        {
+          "Release notes 0.4": "docs/releases/0.4.0.md"
+        },
+        {
+          "Release notes 0.2": "docs/releases/0.2.0.md"
+        },
+        {
           "Contributing": "CONTRIBUTING.md"
         },
         {
-          "Conduct": "CODE_OF_CONDUCT.md"
+          "Code of conduct": "CODE_OF_CONDUCT.md"
         },
         {
           "Security": "SECURITY.md"
         },
         {
-          "Site maintenance": "docs/site-maintenance.md"
+          "Maintaining the site": "docs/site-maintenance.md"
         },
         {
-          "License": "license.md"
+          "Licensing": "licensing.md"
+        },
+        {
+          "License text": "license.md"
         }
       ]
     }

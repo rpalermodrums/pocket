@@ -1,5 +1,15 @@
 # Weave
 
+> **In brief.** Weave interlaces a crate of records into possible sets. Give it
+> a [record bag](record-bag.md) and a brief, such as "an hour-long warm-up
+> that includes these two records", and it proposes several routes. One stays close to
+> your notes, and the others explore. You can tell it which pairings to avoid
+> and ask for another attempt. Every route is a hypothesis to try, not a
+> verdict on what will work.
+>
+> **You need** a record bag. Weave doesn't listen to audio or build a Live
+> arrangement.
+
 Weave explores several possible orders from a sealed [record bag](record-bag.md).
 Every route is a musical hypothesis. It does not audition records, create an
 Ableton arrangement or validate beat, phrase, key or audible transition quality.
@@ -59,10 +69,18 @@ URI and identified audio SHA when available; unknown audio identity stays null.
 ## Constraints and exploration
 
 Anchors must occur in the supplied **relative order**. They are not fixed opening,
-closing or time positions. Exclusions, unavailable entries, required local audio
-and directed `avoid_pairs` remain hard constraints. A pair `["a", "b"]` forbids
-only that adjacency in that direction. Contradictory constraints fail before any
-plan is written. Each route contains unique tracks, with a maximum of 100.
+closing or time positions. Optional brief constraints give more shape when you
+want it: `opener_track_id` and `closer_track_id` pin the opening and closing
+slots, `chapter_waypoints` pin or require named waypoint tracks by 1-based
+`position` or normalized `route_progress` (`0`–`1`) with optional `label` tags,
+`tempo_arc` constrains attributed BPM progression (`climb`, `arch` or
+`monotonic_descent`), and `harmonic_character` (`consonant`, `modal_jazz` or
+`monk_tension`) forwards harmonic-relation scoring into Whisker. Exclusions,
+unavailable entries, required local audio and directed `avoid_pairs` remain hard
+constraints. A pair `["a", "b"]` forbids only that adjacency in that direction.
+Contradictory constraints (including colliding pins or impossible tempo arcs)
+fail before any plan is written. Each route contains unique tracks, with a
+maximum of 100.
 
 The same bag, brief, seed, feedback history and provider version yield the same
 route contents. Creation timestamps identify separate saved attempts. Different
@@ -97,7 +115,7 @@ still produce candidates with weak or missing supporting annotations.
 ## Duration and feedback
 
 The ledger separates full recording duration from estimated performance time.
-Local decoded frame counts take precedence over catalogue duration. Known lengths
+Local decoded frame counts take precedence over catalog duration. Known lengths
 use the requested `performance_fraction` (default 0.75), with a separately shown
 estimated overlap (default 20 seconds, bounded by the two estimated performances).
 Unknown lengths stay unknown in the full-track total; any planning allocation is

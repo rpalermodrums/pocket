@@ -1,5 +1,16 @@
 # Thread
 
+> **In brief.** Thread follows the thread through a saved Ableton Live set. It
+> reads the `.als` file and tells you what's in it: tracks, clips, the audio
+> files behind them, warp markers, devices, tempo and automation. It also maps
+> any moment in the arrangement back to the exact position in the source
+> recording it came from. It never opens Live or changes the set, and it can't
+> tell you how the set sounds.
+>
+> **Reach for it when** you need to know which recording plays at 3:12 in a set,
+> or you want exact source frames to hand to [Peek](peek.md). **You need** a
+> saved Live 12 set.
+
 Thread reads saved Ableton Live 12 intent. It does not open Live, alter a set,
 execute an instrument, or establish what a listener hears.
 
@@ -195,4 +206,35 @@ Generated query tests cover cross-process handles, invalidation after same-size
 source writes with restored mtime, file replacement, symlink retargeting, newly
 appearing media, cache corruption, changing-tempo natural regions, warped
 pickups, MIDI/layers, ambiguous targets, event/byte truncation and complete-frame
-boundaries. Production acceptance artifacts remain private and outside Git.
+boundaries. Real sets used for acceptance checks are not committed to the repository.
+
+## Offline Live 12 XML integrity check (`validate_als_integrity`)
+
+`validate_als_integrity(path, *, check_media=True, check_overlaps=True, check_envelopes=True, check_sample_volume=True)`
+runs a read-only four-gate structural audit (`pocket.als-integrity/v1`) on a
+saved `.als` file (gzip or raw XML) before opening it in Ableton Live 12:
+
+1. **Leaf `<Value>` gate:** Flags any non-leaf XML container carrying a `Value`
+   attribute (a common cause of Live 12 `"The file ... is corrupt"` load
+   refusals).
+2. **Sibling `Id` uniqueness & contiguous `<Devices>` gate:** Verifies unique
+   `Id` attributes across sibling elements anywhere in the document and
+   contiguous device indices.
+3. **`NextPointeeId` headroom & unique `PointeeId` gate:** Confirms every
+   `<PointeeId Value="..."/>` is unique and strictly below `<NextPointeeId>`
+   with safe headroom (`min_pointee_headroom=5000`) for native Live session edits.
+4. **Media, clip-overlap, tempo-drift, envelope, `SampleVolume` & solo-filter gate:**
+   Checks project-folder sample resolution, same-track arrangement clip overlaps,
+   cross-deck tempo drift inside overlaps, strictly non-decreasing finite
+   `AutomationEnvelope` timestamps/values (`gate4_envelope_monotonicity`),
+   finite arrangement clip `SampleVolume` values within Live's `[0.0, 2.0]`
+   bounds (`gate4_sample_volume_bounds`), and sustained EQ8 HPF/LPF linear
+   automation leaks across non-overlapping solo clip interiors
+   (`gate4_solo_filter_drift`, warning by default or enforced with
+   `strict_solo_filters=True`, while ignoring intentional track-wide static HPF
+   aux lanes).
+
+`set_build_als` runs `validate_als_integrity` automatically before sealing a
+generated set. Passing `validate_als_integrity` establishes offline XML and
+media-path hygiene only; opening and rendering in Ableton Live remains a
+separate native observation.
