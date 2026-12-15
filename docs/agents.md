@@ -21,7 +21,7 @@ python -m pip install -e '.[agent,midi,dsp]'   # also enables optional pedalboar
 
 ## 2. Connect your agent
 
-Pocket speaks [MCP](concepts.md#one-implementation-three-ways-in), the open
+Pocket speaks [MCP](concepts.md#one-implementation-four-ways-in), the open
 standard many AI assistants use to call local tools. The server runs on your own
 machine and communicates over standard input and output. Nothing is hosted, and
 no audio is uploaded.

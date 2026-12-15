@@ -40,8 +40,8 @@ def test_cli_retained_model_query_and_missing_optional_runtime(fixture, tmp_path
     while True:
         page = capabilities_list(domain='audio', limit=50, cursor=cursor)
         rows.extend(page['capabilities'])
-        cursor = page.get('next_cursor')
-        if not cursor:
+        cursor = page['next_cursor']
+        if cursor is None:
             break
     by_name = {row['public_tool']: row for row in rows}
     assert by_name['audio_pulse_hypotheses']['status'] == 'requires_optional_setup'

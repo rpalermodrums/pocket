@@ -614,12 +614,26 @@ def test_all_registered_provider_path_parameters_are_scoped():
     registry = build_provider_registry()
     missed = []
     for name, spec in registry.items():
-        for param in spec.signature.parameters:
-            if param in ("profile", "reconcile_als") or param.endswith("_profile"):
+        for param, param_obj in spec.signature.parameters.items():
+            if param == "profile" or param.endswith("_profile"):
+                continue
+            if param_obj.annotation in (bool, "bool"):
                 continue
             if any(tok in param for tok in ("path", "dir", "root", "file", "als", "executable")) and not _is_path_key(param):
                 missed.append((name, param))
     assert missed == [], f"Unscoped path-like provider parameters: {missed}"
+
+
+def test_audit_crate_candidates_scopes_paths_list(clasp_env):
+    server, _, _, ws_outside = clasp_env
+    status, body, _ = _call(
+        server,
+        "/clasp/v1/providers/audit_crate_candidates",
+        data={"arguments": {"paths": ["tone.wav", str(ws_outside / "outside.wav")]}},
+    )
+    assert status == 403
+    _assert_valid_v3_error(body)
+    assert body["code"] == "invalid_arguments"
 
 
 def test_aural_harmonic_compatibility_scopes_aural_path_a_and_b(clasp_env):

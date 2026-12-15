@@ -5,8 +5,8 @@
 > library for Python, CLI and MCP), **Clasp** (the thin local loopback gateway
 > boundary where applications talk to the stack), and **Apps** (focused
 > official and community micro-applications). Today, AURAL, Pocket and Clasp
-> are built and usable locally, alongside two narrow browser pages and custom
-> `--app-dir` micro-app mounting.
+> are built and usable locally, alongside Pocket's two built-in loopback pages
+> and `--app-dir` / `--apps-dir` micro-app mounting.
 
 Pocket's goal is a genre-agnostic toolkit for music makers and their AI agents
 across analysis, transcription, practice, composition and performance. Every
@@ -17,7 +17,7 @@ motivation, read [Why Pocket](why-pocket.md); for everyday vocabulary, read
 
 ## The four-layer ecosystem
 
-![The four-layer Pocket ecosystem: AURAL at the foundation, Pocket providers above it, Clasp (planned local gateway boundary) in the middle, and official and community micro-apps at the top.](../assets/ecosystem-layers.svg)
+![The four-layer Pocket ecosystem: AURAL at the foundation, Pocket providers above it, Clasp (loopback-only local gateway boundary on 127.0.0.1) in the middle, and official and community micro-apps at the top.](../assets/ecosystem-layers.svg)
 
 Each layer has a strict boundary so tools stay small, testable and replaceable:
 
@@ -35,9 +35,9 @@ without modifying the parent.
 ### Layer 2 · Pocket *(built today)*
 
 **Pocket** (`pocket_music`) is the local Python package of composable,
-single-purpose providers. Python imports, the `pocket` CLI and the `pocket-mcp`
-server are three doors into the exact same functions — never three separate
-implementations. Alongside AURAL editions, Pocket manages immutable
+single-purpose providers. Python imports, the `pocket` CLI, the `pocket-mcp`
+server and the loopback [Clasp](clasp.md) gateway are four doors into the exact
+same functions — never separate implementations. Alongside AURAL editions, Pocket manages immutable
 content-addressed **artifact stores** (`store_root/artifacts/<sha256>/`) with
 idempotent request journals (`requests/<request_id>/`) for musical contexts,
 MIDI material, harmony progressions, sample zones, practice renders and
@@ -60,25 +60,29 @@ uses on CLI and MCP:
 
 > **Current status:** Clasp runs strictly on `127.0.0.1` via `pocket clasp`
 > with zero extra runtime dependencies, serves a browser ES module SDK at
-> `/clasp/v1/client.mjs`, and mounts local micro-apps via `--app-dir`. It is a
-> local loopback boundary, not a remote HTTP service.
+> `/clasp/v1/client.mjs`, and mounts single micro-apps via `--app-dir` or
+> entire micro-app directories (such as a separate `pocket-apps` checkout) via
+> `--apps-dir`. It is a local loopback boundary, not a remote HTTP service.
 
-### Layer 4 · Apps *(local pages today; broader ecosystem planned)*
+### Layer 4 · Apps *(local pages and `--apps-dir` mounts today; broader ecosystem growing)*
 
 **Apps** are small, focused interfaces built for one musical job — official
 tools maintained alongside Pocket as well as community-built micro-applications
-(such as a chord-voicing bench, transcription verifier, practice looper or
-crate planner). Because an app sends all musical traffic through Clasp, it
-stays lightweight, UI-focused and free of duplicated DSP, clock math or
-store-validation logic.
+(such as an AURAL edition explorer, chord-voicing bench, stem audition bench,
+pad-kit slicer or transcription reviewer). Because an app sends all musical
+traffic through Clasp, it stays lightweight, UI-focused and free of duplicated
+DSP, clock math or store-validation logic.
 
-Today, Pocket ships two narrow, single-purpose loopback pages that run directly
-on `127.0.0.1` on top of Pocket's Python providers:
+Today, Pocket ships two narrow, single-purpose loopback pages directly inside
+this repository, and mounts external micro-app suites on `127.0.0.1` through
+`pocket clasp --apps-dir`:
 
 - [`pocket practice-review`](practice-review.md) — play a retained comparison
   and save attributed human listening reports.
 - [`pocket workspace`](workspace.md) — browse a record bag, compare Weave
   routes and run a shared Whisker session.
+- [`pocket clasp --apps-dir ...`](clasp.md#mounting-a-community-micro-app) — host
+  focused browser micro-apps over the `pocket.clasp/v1` loopback boundary.
 
 Both pages preview how focused micro-apps keep listening and authoring clear
 without turning Pocket into a monolith.
@@ -108,15 +112,15 @@ Four invariants hold across every subsystem:
 | Subsystem | Key modules | Responsibility |
 |---|---|---|
 | **Identity & contracts** | `assets.py`, `artifact_store.py`, `capabilities.py`, `cli.py`, `mcp_server.py`, `error_contracts.py` | Complete-file SHA-256 audio identity, immutable stores, request journals, live `capabilities_list` discovery, Python/CLI/MCP parity and opt-in `v2`/`v3` structured errors |
-| **Clasp local gateway** | `clasp.py`, `clasp_schemas.py`, `loopback.py`, `web/clasp/*` | Loopback-only (`127.0.0.1`) schema-validated gateway (`pocket.clasp/v1`), workspace path/symlink scoping, human-vs-agent attribution policy, read-only byte-range workspace audio streaming, `/clasp/v1/client.mjs` SDK and `--app-dir` static micro-app mounting |
-| **AURAL backbone** | `aural_store.py`, `aural_build.py`, `aural_signal.py`, `aural_drum_grid.py`, `aural_harmony.py`, `aural_jazz_harmony.py`, `aural_enrich.py`, `aural_compare.py`, `aural_score.py`, `aural_score_export.py`, `aural_passages.py`, `aural_handoff.py`, `aural_live.py`, `aural_bridge.py`, `aural_tools.py` | Portable `.aural` SQLite editions covering v1/v2 spectral bands, ITU-R BS.1770-4 loudness, rhythm grids, tempo-fold checks, groove feel, split-register chord hypotheses, bar-by-bar edition diffs, authored polyphonic scores, MIDI/ABC/MusicXML export, timed passages, multi-source signal audits, live capture sealing and bidirectional Pocket Core bridges |
+| **Clasp local gateway** | `clasp.py`, `clasp_schemas.py`, `loopback.py`, `web/clasp/*` | Loopback-only (`127.0.0.1`) schema-validated gateway (`pocket.clasp/v1`), workspace path/symlink scoping, human-vs-agent attribution policy, read-only byte-range workspace audio streaming, `/clasp/v1/client.mjs` SDK and `--app-dir` / `--apps-dir` static micro-app mounting |
+| **AURAL backbone** | `aural_store.py`, `aural_build.py`, `aural_signal.py`, `aural_drum_grid.py`, `aural_harmony.py`, `aural_jazz_harmony.py`, `aural_enrich.py`, `aural_compare.py`, `aural_score.py`, `aural_score_export.py`, `aural_passages.py`, `aural_handoff.py`, `aural_live.py`, `aural_bridge.py`, `aural_tools.py` | Portable `.aural` SQLite editions covering v1/v2 spectral bands, ITU-R BS.1770-4 loudness, rhythm grids, tempo-fold & grid-stability checks, groove feel, split-register chord hypotheses & semitone pitch-shift ranking, bar-by-bar edition diffs, authored polyphonic scores, MIDI/ABC/MusicXML export, timed passages, multi-source layer/flam/handoff audits, live capture sealing and bidirectional Pocket Core bridges |
 | **Bounded audio inspection & hypotheses** | `peek.py`, `rhythm_continuity.py`, `audio_regions.py`, `audio_hypotheses.py`, `audio_pulse_hypotheses.py`, `audio_note_hypotheses.py`, `audio_hypothesis_jobs.py` | Zero-file bounded passage analysis, streaming region captures, deterministic and optional local-model pulse/note hypotheses, attributed corrections and owned cancellable POSIX workers |
-| **Chalk transcription & notation** | `chalk.py`, `chalk_separation.py`, `chalk_analysis.py`, `chalk_dsp.py`, `chalk_engrave.py`, `chalk_bp_runner.py` | Multi-part separation orchestration with hallucination gating and bleed arbitration, musical profile inference, monophonic/polyphonic/drum transcription, feel-aware MDL quantization, grand-staff engraving, MusicXML/ABC/MIDI/PDF export and explicit promotion to authored scores |
+| **Chalk transcription & notation** | `chalk.py`, `chalk_separation.py`, `chalk_analysis.py`, `chalk_dsp.py`, `chalk_reconcile.py`, `chalk_engrave.py`, `chalk_bp_runner.py` | Dedicated `chalk` domain: multi-part separation orchestration with hallucination gating and bleed arbitration, musical profile inference, monophonic/polyphonic/drum transcription (`tonal_focus`, `horns_focus`), SHA-256-verified & crop-rebased AURAL reconciliation, feel-aware MDL quantization, grand-staff engraving, MusicXML/ABC/MIDI/PDF export and explicit promotion to authored scores |
 | **Stem isolation & offline DSP** | `stem_isolation.py`, `stem_sam_runner.py`, `dsp_adapters.py` | Deterministic zero-phase EQ/Mid-Side stem carving, isolated-subprocess SAM Audio / custom-adapter separation with Metal/MLX preflight, and opt-in versioned resampling, pitch-preserving time-stretching, quantized pre-roll warping and optional `pedalboard` effects |
 | **Musical context & practice review** | `musical_context.py`, `time_maps.py`, `interpretations.py`, `context_edits.py`, `practice_audio.py`, `practice_comparisons.py`, `practice_envelopes.py`, `practice_previews.py`, `practice_review.py` | Source-bound clocks, occurrences, internal anchors, exact original-rate practice renders, join envelopes, declared PCM16 browser previews and the loopback listening review page |
 | **MIDI, harmony & sample zones** | `material.py`, `midi_*.py`, `harmony_*.py`, `midi_reference_render.py`, `curves.py`, `sample_material.py`, `performance.py`, `instrument_*.py` | Immutable rational-time MIDI material, enharmonic spelling, chord progressions, deterministic voicing proposals, pure NumPy/SciPy reference synthesis, control curves, per-note expression plans, playable sample zones and recorded MIDI performance extraction |
-| **Ableton Live adapters** | `thread.py`, `thread_queries.py`, `source_frames.py`, `stitch.py`, `feedback.py`, `baste.py`, `pipette.py`, `native_candidates.py`, `native_midi.py` | Read saved `.als` sets, map arrangement time to complete inward source frames, run transition trials with scoped feedback, observe open sessions read-only via Max for Live, promote kept trials, and run narrowly qualified supervised MIDI read/write workflows |
-| **Sets, crates & optional adapters** | `record_bag.py`, `weave.py`, `whisker.py`, `workspace.py`, `set_build_als.py`, `set_audition.py`, `shuttle*.py`, `acquisition.py`, `spotify_bridge.py`, `music_embeddings.py` | Sealed record bags (including AURAL enrichment), route planning, revision-checked next-record sessions, local workspace UI, offline `.als` DJ-set building and audition review, experimental Serato live play, strict recording acquisition and optional Spotify/CLAP adapters |
+| **Ableton Live adapters** | `thread.py`, `thread_queries.py`, `source_frames.py`, `stitch.py`, `feedback.py`, `baste.py`, `pipette.py`, `native_candidates.py`, `native_midi.py` | Read saved `.als` sets, run four-gate Live 12 `.als` XML integrity checks (`validate_als_integrity`), map arrangement time to complete inward source frames, run transition trials with scoped feedback, observe open sessions read-only via Max for Live, promote kept trials, and run narrowly qualified supervised MIDI read/write workflows |
+| **Sets, crates & optional adapters** | `record_bag.py`, `weave.py`, `whisker.py`, `workspace.py`, `set_build_als.py`, `set_audition.py`, `shuttle*.py`, `acquisition.py`, `spotify_bridge.py`, `music_embeddings.py` | Sealed record bags (including AURAL enrichment & `audit_crate_candidates` byte-SHA hygiene), route planning, revision-checked next-record sessions, local workspace UI, offline `.als` DJ-set building, reconciled/master-only audition review & bounce delivery checks (`verify_render_delivery`), experimental Serato live play, strict recording acquisition and optional Spotify/CLAP adapters |
 
 ## Native boundaries and local-first privacy
 
