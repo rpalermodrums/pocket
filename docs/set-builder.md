@@ -144,6 +144,13 @@ review = set_audition_review(
   FLAC `> 2 GiB` container safety, clean stream-accumulator resets on
   mid-stream `ffmpeg` fallback decoding, and optional macOS CoreAudio tail-seek
   decodability (`check_coreaudio_seek=True`).
+- **`audit_transition_structure`** (`pocket.transition-structure/v1`): Runs a
+  read-only per-bar (`ALL / SUB / HI`) structural and spectral-clash preflight
+  directly on source slots before rendering — flagging delayed incoming dramatic
+  downbeat drops (`delayed_incoming_drop`), outgoing late-overlap energy surges
+  (`outgoing_late_surge_flag`), and simultaneous `> 5 kHz` upper-register
+  percussion competition (`upper_register_competition_flag`), without
+  authorizing automatic edits.
 
 ## Keeping evidence honest
 

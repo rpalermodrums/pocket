@@ -28,6 +28,7 @@ from .errors import PocketError
 PLAN_SCHEMA = "pocket.set-audition-plan/v1"
 REVIEW_SCHEMA = "pocket.set-audition-review/v1"
 DELIVERY_VERIFY_SCHEMA = "pocket.render-delivery/v1"
+TRANSITION_STRUCTURE_SCHEMA = "pocket.transition-structure/v1"
 HANDOFF_MANIFEST_SCHEMA = "pocket.aural-handoff-manifest/v1"
 _GIB2_BYTES = 2_147_483_647  # Signed 32-bit byte-offset cliff for FLAC / macOS CoreAudio
 _SAFE_FLAC_WARN_BYTES = 2_097_152_000  # 2,000 MiB warning threshold
@@ -3434,3 +3435,224 @@ def set_audition_review(
     }
     (out_dir / "audition_review.json").write_text(json.dumps(review, indent=2, sort_keys=True), encoding="utf-8")
     return review
+
+
+def _measure_bar_band_profile(
+    audio_path: Path,
+    start_sec: float,
+    native_bpm: float,
+    n_bars: int,
+) -> list[dict]:
+    """Measure per-bar (4-beat) ALL, SUB (<=120 Hz), and HI (>=5 kHz) RMS dBFS."""
+    if n_bars <= 0:
+        return []
+    bsec = 60.0 / float(native_bpm)
+    bar_s = 4.0 * bsec
+    total_s = n_bars * bar_s
+    with sf.SoundFile(str(audio_path)) as af:
+        sr = int(af.samplerate)
+        pad_s = 0.25
+        t0 = max(0.0, start_sec - pad_s)
+        t1 = min(float(af.frames) / float(sr), start_sec + total_s + pad_s)
+        f0 = int(round(t0 * sr))
+        f1 = int(round(t1 * sr))
+        if f1 - f0 < max(128, int(round(0.25 * sr))):
+            return []
+        af.seek(f0)
+        pcm = af.read(f1 - f0, dtype="float64", always_2d=True)
+    mono = np.mean(pcm, axis=1)
+    nyq = 0.5 * sr
+    sub_cut = min(120.0, nyq * 0.4)
+    sos_sub = butter(4, sub_cut, btype="lowpass", fs=sr, output="sos")
+    sub = sosfiltfilt(sos_sub, mono) if len(mono) > 32 else mono
+    hi_cut = min(5000.0, nyq * 0.80)
+    if hi_cut >= 1500.0 and hi_cut < nyq * 0.95 and len(mono) > 32:
+        sos_hi = butter(4, hi_cut, btype="highpass", fs=sr, output="sos")
+        hi = sosfiltfilt(sos_hi, mono)
+    else:
+        hi = np.zeros_like(mono)
+
+    def _rms(arr: np.ndarray) -> float:
+        if len(arr) == 0:
+            return -120.0
+        return 20.0 * math.log10(max(math.sqrt(float(np.mean(arr * arr))), 1e-12))
+
+    rows: list[dict] = []
+    for bi in range(n_bars):
+        bt = start_sec + bi * bar_s
+        a = int(round((bt - t0) * sr))
+        b = int(round((bt + bar_s - t0) * sr))
+        if a < 0 or b > len(mono) or b <= a:
+            continue
+        rows.append({
+            "bar": bi,
+            "beat_offset": round(bi * 4.0, 3),
+            "source_sec": round(bt, 4),
+            "all_dbfs": round(_rms(mono[a:b]), 2),
+            "sub_dbfs": round(_rms(sub[a:b]), 2),
+            "hi_dbfs": round(_rms(hi[a:b]), 2),
+        })
+    return rows
+
+
+def audit_transition_structure(
+    slots: list[dict],
+    *,
+    scan_intro_bars: int = 10,
+    drop_all_step_db: float = 5.0,
+    drop_sub_step_db: float = 10.0,
+    drop_min_all_dbfs: float = -22.0,
+    outgoing_surge_db: float = 3.5,
+    upper_hi_min_dbfs: float = -34.0,
+    upper_hi_max_diff_db: float = 9.0,
+    default_bpm: float = 124.0,
+) -> dict:
+    """Read-only structural and spectral-clash preflight across consecutive transition boundaries.
+
+    Inspects per-bar (4-beat) ALL / SUB (<=120 Hz) / HI (>=5 kHz) energy directly from source
+    recordings to flag three recurring DJ/arrangement traps before rendering:
+      1. ``delayed_incoming_drop``: incoming track enters 1..N bars before a dramatic downbeat drop
+         (surfaces exact bar/beat offset and source_sec so the builder can land on or align to it),
+      2. ``outgoing_late_surge``: outgoing track surges back up late in an overlap while incoming
+         is still quiet,
+      3. ``upper_register_competition``: both tracks carry active >5 kHz percussion simultaneously
+         across the overlap window.
+
+    Strictly read-only and evidence-only; never mutates slot timing, overlap, or audio.
+    """
+    if not isinstance(slots, list) or len(slots) < 2:
+        raise PocketError("audit_transition_structure requires a list of at least 2 slot dicts")
+    if isinstance(scan_intro_bars, bool) or not isinstance(scan_intro_bars, int) or scan_intro_bars < 2:
+        raise PocketError("scan_intro_bars must be an integer >= 2")
+    if not (math.isfinite(drop_all_step_db) and drop_all_step_db > 0):
+        raise PocketError("drop_all_step_db must be > 0")
+    if not (math.isfinite(drop_sub_step_db) and drop_sub_step_db > 0):
+        raise PocketError("drop_sub_step_db must be > 0")
+    if not (math.isfinite(outgoing_surge_db) and outgoing_surge_db > 0):
+        raise PocketError("outgoing_surge_db must be > 0")
+    if not (math.isfinite(default_bpm) and 20.0 <= default_bpm <= 400.0):
+        raise PocketError("default_bpm must be between 20 and 400")
+
+    transitions: list[dict] = []
+    for idx in range(len(slots) - 1):
+        sa = slots[idx]
+        sb = slots[idx + 1]
+        if not isinstance(sa, dict) or not isinstance(sb, dict):
+            raise PocketError("Each slot entry must be a dict")
+        pa = Path(str(sa.get("source_path") or "")).expanduser().resolve()
+        pb = Path(str(sb.get("source_path") or "")).expanduser().resolve()
+        if not pa.is_file():
+            raise PocketError(f"slot[{idx}].source_path not found: {pa}")
+        if not pb.is_file():
+            raise PocketError(f"slot[{idx + 1}].source_path not found: {pb}")
+
+        bpm_a = float(sa.get("native_bpm") or default_bpm)
+        bpm_b = float(sb.get("native_bpm") or default_bpm)
+        dur_a_b = float(sa.get("duration_beats") or 32.0)
+        dur_b_raw = sb.get("duration_beats")
+        dur_b_b = float(dur_b_raw) if dur_b_raw is not None else 0.0
+        ss_a = float(sa.get("source_start_sec", 0.0) or 0.0)
+        ss_b = float(sb.get("source_start_sec", 0.0) or 0.0)
+        ov_b = float(sb.get("overlap_from_prev", 0.0) or 0.0)
+
+        # Bound intro scan to incoming slot's selected duration so unplayed events beyond
+        # duration_beats are never flagged as delayed drops; measure full overlap coverage
+        # independently of scan_intro_bars so long overlaps (e.g. 64b) are never truncated.
+        dur_b_bars = max(1, int(math.floor(dur_b_b / 4.0 + 1e-6))) if dur_b_b > 0.0 else None
+        intro_bars_n = min(scan_intro_bars, dur_b_bars) if dur_b_bars is not None else scan_intro_bars
+        ov_bars = max(0, int(round(ov_b / 4.0)))
+        ov_in_bars_n = min(ov_bars, dur_b_bars) if (dur_b_bars is not None and ov_bars > 0) else ov_bars
+        total_in_bars_n = max(intro_bars_n, ov_in_bars_n)
+        all_in_bars = _measure_bar_band_profile(pb, ss_b, bpm_b, total_in_bars_n)
+        in_bars = all_in_bars[:intro_bars_n]
+        in_ov_bars = all_in_bars[:ov_in_bars_n] if ov_in_bars_n > 0 else []
+
+        out_ov_bars: list[dict] = []
+        if ov_bars > 0:
+            out_start_s = ss_a + max(0.0, dur_a_b - ov_bars * 4.0) * (60.0 / bpm_a)
+            out_ov_bars = _measure_bar_band_profile(pa, out_start_s, bpm_a, ov_bars)
+
+        # 1. Delayed incoming dramatic drop detection (bars 1..intro_bars_n-1 within selected slot).
+        delayed_drop: dict | None = None
+        if len(in_bars) >= 2:
+            best_score = 0.0
+            for k in range(1, len(in_bars)):
+                prev_all = in_bars[k - 1]["all_dbfs"]
+                prev_sub = in_bars[k - 1]["sub_dbfs"]
+                cur_all = in_bars[k]["all_dbfs"]
+                cur_sub = in_bars[k]["sub_dbfs"]
+                d_all = cur_all - prev_all
+                d_sub = cur_sub - prev_sub
+                if cur_all >= drop_min_all_dbfs and (d_all >= drop_all_step_db or d_sub >= drop_sub_step_db):
+                    score = max(d_all, 0.5 * d_sub)
+                    if score > best_score:
+                        best_score = score
+                        delayed_drop = {
+                            "drop_bar_offset": k,
+                            "drop_beats_offset": round(k * 4.0, 3),
+                            "drop_source_sec": in_bars[k]["source_sec"],
+                            "all_step_db": round(d_all, 2),
+                            "sub_step_db": round(d_sub, 2),
+                            "bar_all_dbfs": cur_all,
+                            "bar_sub_dbfs": cur_sub,
+                        }
+
+        # 2. Outgoing late-overlap energy surge detection (uses full incoming overlap profile).
+        outgoing_late_surge_flag = False
+        outgoing_surge_delta_db = 0.0
+        if len(out_ov_bars) >= 4:
+            half = len(out_ov_bars) // 2
+            early_out = float(np.mean([r["all_dbfs"] for r in out_ov_bars[:half]]))
+            late_peak_out = max(r["all_dbfs"] for r in out_ov_bars[half:])
+            outgoing_surge_delta_db = round(late_peak_out - early_out, 2)
+            in_ov_slice = in_ov_bars[: len(out_ov_bars)]
+            in_mean = float(np.mean([r["all_dbfs"] for r in in_ov_slice])) if in_ov_slice else -120.0
+            if outgoing_surge_delta_db >= outgoing_surge_db and (late_peak_out - in_mean) >= 2.0:
+                outgoing_late_surge_flag = True
+
+        # 3. Simultaneous upper-register (>5 kHz) hat/cymbal competition across the full overlap.
+        upper_comp_flag = False
+        out_hi_med: float | None = None
+        in_hi_med: float | None = None
+        if ov_bars > 0 and out_ov_bars and in_ov_bars:
+            n_cmp = min(len(out_ov_bars), len(in_ov_bars))
+            out_hi_med = round(float(np.median([r["hi_dbfs"] for r in out_ov_bars[:n_cmp]])), 2)
+            in_hi_med = round(float(np.median([r["hi_dbfs"] for r in in_ov_bars[:n_cmp]])), 2)
+            if (
+                min(out_hi_med, in_hi_med) >= upper_hi_min_dbfs
+                and abs(out_hi_med - in_hi_med) <= upper_hi_max_diff_db
+            ):
+                upper_comp_flag = True
+
+        transitions.append({
+            "transition_id": f"T{idx + 1:02d}",
+            "outgoing_index": idx,
+            "incoming_index": idx + 1,
+            "outgoing_label": sa.get("label") or pa.name,
+            "incoming_label": sb.get("label") or pb.name,
+            "overlap_beats": ov_b,
+            "delayed_incoming_drop_flag": delayed_drop is not None,
+            "delayed_incoming_drop": delayed_drop,
+            "outgoing_late_surge_flag": outgoing_late_surge_flag,
+            "outgoing_surge_delta_db": outgoing_surge_delta_db,
+            "upper_register_competition_flag": upper_comp_flag,
+            "outgoing_overlap_hi_dbfs": out_hi_med,
+            "incoming_overlap_hi_dbfs": in_hi_med,
+            "incoming_intro_bars": in_bars,
+            "outgoing_overlap_bars": out_ov_bars,
+        })
+
+    return {
+        "schema": TRANSITION_STRUCTURE_SCHEMA,
+        "transition_count": len(transitions),
+        "delayed_incoming_drop_count": sum(1 for t in transitions if t["delayed_incoming_drop_flag"]),
+        "outgoing_late_surge_count": sum(1 for t in transitions if t["outgoing_late_surge_flag"]),
+        "upper_register_competition_count": sum(1 for t in transitions if t["upper_register_competition_flag"]),
+        "transitions": transitions,
+        "automatic_edit_authorized": False,
+        "read_only": True,
+        "verdict_policy": (
+            "Structural and spectral-clash transition preflight reports measured source energy only; "
+            "never authorizes automatic cue, overlap, or EQ edits."
+        ),
+    }

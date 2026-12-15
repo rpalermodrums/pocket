@@ -528,12 +528,19 @@ def validate_als_integrity(
     check_tempo_drift: bool = True,
     check_envelopes: bool = True,
     check_sample_volume: bool = True,
+    check_solo_filter_drift: bool = True,
     strict_devices: bool = True,
+    strict_solo_filters: bool = False,
     min_pointee_headroom: int = 5000,
     tempo_drift_tolerance_bpm: float = 0.05,
+    solo_hpf_warn_hz: float = 65.0,
+    solo_lpf_warn_hz: float = 12000.0,
+    solo_filter_min_beats: float = 48.0,
+    solo_filter_edge_pad_beats: float = 32.0,
 ) -> dict:
     """Validate Live 12 structural integrity gates (XML containers, list IDs, Pointee headroom,
-    media, overlaps, envelope monotonicity/finiteness, and clip SampleVolume bounds).
+    media, overlaps, envelope monotonicity/finiteness, clip SampleVolume bounds, and leaked
+    solo-body EQ8 HPF/LPF filter ramps).
 
     Read-only structural verification. Never modifies the saved .als file or media.
     """
@@ -544,16 +551,24 @@ def validate_als_integrity(
         or not isinstance(check_tempo_drift, bool)
         or not isinstance(check_envelopes, bool)
         or not isinstance(check_sample_volume, bool)
+        or not isinstance(check_solo_filter_drift, bool)
         or not isinstance(strict_devices, bool)
+        or not isinstance(strict_solo_filters, bool)
     ):
         raise PocketError(
-            'check_overlaps, check_tempo_drift, check_envelopes, check_sample_volume and strict_devices must be booleans'
+            'check_overlaps, check_tempo_drift, check_envelopes, check_sample_volume, check_solo_filter_drift, strict_devices and strict_solo_filters must be booleans'
         )
     if isinstance(min_pointee_headroom, bool) or not isinstance(min_pointee_headroom, int) or min_pointee_headroom < 0:
         raise PocketError('min_pointee_headroom must be an integer >= 0')
     tol_bpm = finite(tempo_drift_tolerance_bpm, 'tempo_drift_tolerance_bpm')
     if tol_bpm < 0:
         raise PocketError('tempo_drift_tolerance_bpm must be >= 0')
+    hpf_warn_hz = finite(solo_hpf_warn_hz, 'solo_hpf_warn_hz')
+    lpf_warn_hz = finite(solo_lpf_warn_hz, 'solo_lpf_warn_hz')
+    min_solo_b = finite(solo_filter_min_beats, 'solo_filter_min_beats')
+    edge_pad_b = finite(solo_filter_edge_pad_beats, 'solo_filter_edge_pad_beats')
+    if hpf_warn_hz <= 0 or lpf_warn_hz <= 0 or min_solo_b <= 0 or edge_pad_b < 0:
+        raise PocketError('solo filter drift thresholds must be positive (edge_pad >= 0)')
 
     set_path = Path(path).expanduser().resolve()
     try:
@@ -930,6 +945,217 @@ def validate_als_integrity(
                 'message': 'One or more arrangement AudioClips have non-finite or out-of-range SampleVolume (expected [0.0, 2.0])',
             })
 
+    # Gate 4g: Unanchored solo-body EQ8 HPF/LPF linear ramp leak detection.
+    # Catches silent sub-draining HPF ramps (e.g. 32 -> 136 Hz) or LPF leaks across solo clip
+    # interiors while ignoring intentional track-wide static HPF lanes (e.g. 240-280 Hz aux weaves)
+    # and short DJ sweeps (< solo_filter_min_beats).
+    solo_filter_drifts: list[dict] = []
+    solo_filter_spans_checked = 0
+    if check_solo_filter_drift:
+        def _extract_env_pts(tr_el: ET.Element, target_id: str) -> list[tuple[float, float]]:
+            out: list[tuple[float, float]] = []
+            for env in tr_el.findall('./AutomationEnvelopes/Envelopes/AutomationEnvelope'):
+                pid_el = env.find('./EnvelopeTarget/PointeeId')
+                if pid_el is None or pid_el.attrib.get('Value') != target_id:
+                    continue
+                for fe in env.findall('./Automation/Events/FloatEvent'):
+                    try:
+                        t_v = float(fe.attrib['Time'])
+                        v_v = float(fe.attrib['Value'])
+                    except (KeyError, ValueError):
+                        continue
+                    if t_v < -1000.0 or not (math.isfinite(t_v) and math.isfinite(v_v)):
+                        continue
+                    out.append((t_v, v_v))
+                break
+            out.sort(key=lambda pair: pair[0])
+            return out
+
+        def _subtract_intervals(span: tuple[float, float], cuts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+            rem = [span]
+            for c0, c1 in cuts:
+                nxt: list[tuple[float, float]] = []
+                for r0, r1 in rem:
+                    if c1 <= r0 or c0 >= r1:
+                        nxt.append((r0, r1))
+                    else:
+                        if c0 > r0:
+                            nxt.append((r0, c0))
+                        if c1 < r1:
+                            nxt.append((c1, r1))
+                rem = nxt
+            return rem
+
+        # Collect per-track EQ8 HPF/LPF envelopes and arrangement clips.
+        track_filter_meta: list[dict] = []
+        for idx, tr in enumerate(audio_tracks):
+            tname = str(_value(tr, 'Name/EffectiveName', _value(tr, 'Name/UserName', f'Track{idx + 1}')))
+            eq8 = tr.find('./DeviceChain/DeviceChain/Devices/Eq8')
+            hp_pts: list[tuple[float, float]] = []
+            lp_pts: list[tuple[float, float]] = []
+            hp_manual: float | None = None
+            lp_manual: float | None = None
+            if eq8 is not None:
+                hp_at = eq8.find('./Bands.0/ParameterA/Freq/AutomationTarget')
+                if hp_at is not None and 'Id' in hp_at.attrib:
+                    hp_pts = _extract_env_pts(tr, hp_at.attrib['Id'])
+                hp_m = _number(eq8, 'Bands.0/ParameterA/Freq/Manual')
+                if hp_m is not None:
+                    hp_manual = float(hp_m)
+                lp_at = eq8.find('./Bands.7/ParameterA/Freq/AutomationTarget')
+                if lp_at is not None and 'Id' in lp_at.attrib:
+                    lp_pts = _extract_env_pts(tr, lp_at.attrib['Id'])
+                lp_m = _number(eq8, 'Bands.7/ParameterA/Freq/Manual')
+                if lp_m is not None:
+                    lp_manual = float(lp_m)
+            clips_tr: list[tuple[float, float, str]] = []
+            for clip in tr.findall('./DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events/AudioClip'):
+                cs = _number(clip, 'CurrentStart')
+                ce = _number(clip, 'CurrentEnd')
+                if cs is not None and ce is not None and float(ce) > float(cs):
+                    clips_tr.append((float(cs), float(ce), str(_value(clip, 'Name', '?'))))
+            # Classify full-range decks (tracks whose HPF baseline is <= hpf_warn_hz) for cross-deck overlap exclusion.
+            hp_base = hp_pts[0][1] if hp_pts else (hp_manual if hp_manual is not None else 32.0)
+            is_fullrange = (hp_base <= hpf_warn_hz) or (hp_pts and min(v for _, v in hp_pts) <= hpf_warn_hz)
+            track_filter_meta.append({
+                'idx': idx,
+                'name': tname,
+                'hp_pts': hp_pts,
+                'lp_pts': lp_pts,
+                'hp_manual': hp_manual,
+                'lp_manual': lp_manual,
+                'clips': clips_tr,
+                'is_fullrange': bool(is_fullrange),
+            })
+
+        sample_step = 2.0
+        for tm in track_filter_meta:
+            if not tm['clips']:
+                continue
+            other_deck_clips: list[tuple[float, float]] = [
+                (c0, c1)
+                for om in track_filter_meta
+                if om['idx'] != tm['idx'] and om['is_fullrange']
+                for (c0, c1, _) in om['clips']
+            ]
+            for c0, c1, cname in tm['clips']:
+                inner0 = c0 + edge_pad_b
+                inner1 = c1 - edge_pad_b
+                if inner1 - inner0 < min_solo_b:
+                    continue
+                solo_spans = _subtract_intervals((inner0, inner1), other_deck_clips)
+                for s0, s1 in solo_spans:
+                    if s1 - s0 < min_solo_b:
+                        continue
+                    solo_filter_spans_checked += 1
+                    n_steps = max(2, int((s1 - s0) / sample_step) + 1)
+                    beats_grid = [s0 + (s1 - s0) * (k / (n_steps - 1)) for k in range(n_steps)]
+                    step_len = (s1 - s0) / max(n_steps - 1, 1)
+
+                    # Check HPF drift (only when track is full-range OR envelope actively ramps across solo interior).
+                    if tm['hp_pts']:
+                        vals_hp = [_eval_tempo_points(tm['hp_pts'], b) for b in beats_grid]
+                        span_var_hp = max(vals_hp) - min(vals_hp)
+                        if tm['is_fullrange'] or span_var_hp >= 5.0:
+                            run_start: float | None = None
+                            run_vals: list[float] = []
+                            for b_cur, v_cur in zip(beats_grid, vals_hp):
+                                if v_cur > hpf_warn_hz:
+                                    if run_start is None:
+                                        run_start = b_cur
+                                    run_vals.append(v_cur)
+                                else:
+                                    if run_start is not None:
+                                        run_dur = (len(run_vals) - 1) * step_len
+                                        if run_dur >= min_solo_b:
+                                            solo_filter_drifts.append({
+                                                'track': tm['name'],
+                                                'clip': cname,
+                                                'filter': 'eq8_hpf',
+                                                'beat_start': round(run_start, 2),
+                                                'beat_end': round(run_start + run_dur, 2),
+                                                'duration_beats': round(run_dur, 2),
+                                                'min_hz': round(min(run_vals), 2),
+                                                'max_hz': round(max(run_vals), 2),
+                                                'threshold_hz': hpf_warn_hz,
+                                            })
+                                        run_start = None
+                                        run_vals = []
+                            if run_start is not None:
+                                run_dur = (len(run_vals) - 1) * step_len
+                                if run_dur >= min_solo_b:
+                                    solo_filter_drifts.append({
+                                        'track': tm['name'],
+                                        'clip': cname,
+                                        'filter': 'eq8_hpf',
+                                        'beat_start': round(run_start, 2),
+                                        'beat_end': round(run_start + run_dur, 2),
+                                        'duration_beats': round(run_dur, 2),
+                                        'min_hz': round(min(run_vals), 2),
+                                        'max_hz': round(max(run_vals), 2),
+                                        'threshold_hz': hpf_warn_hz,
+                                    })
+
+                    # Check LPF drift (depressed below lpf_warn_hz across >= min_solo_b beats).
+                    if tm['lp_pts']:
+                        lp_base = tm['lp_pts'][0][1]
+                        vals_lp = [_eval_tempo_points(tm['lp_pts'], b) for b in beats_grid]
+                        span_var_lp = max(vals_lp) - min(vals_lp)
+                        if lp_base >= lpf_warn_hz or max(v for _, v in tm['lp_pts']) >= lpf_warn_hz or span_var_lp >= 500.0:
+                            run_start = None
+                            run_vals = []
+                            for b_cur, v_cur in zip(beats_grid, vals_lp):
+                                if v_cur < lpf_warn_hz:
+                                    if run_start is None:
+                                        run_start = b_cur
+                                    run_vals.append(v_cur)
+                                else:
+                                    if run_start is not None:
+                                        run_dur = (len(run_vals) - 1) * step_len
+                                        if run_dur >= min_solo_b:
+                                            solo_filter_drifts.append({
+                                                'track': tm['name'],
+                                                'clip': cname,
+                                                'filter': 'eq8_lpf',
+                                                'beat_start': round(run_start, 2),
+                                                'beat_end': round(run_start + run_dur, 2),
+                                                'duration_beats': round(run_dur, 2),
+                                                'min_hz': round(min(run_vals), 2),
+                                                'max_hz': round(max(run_vals), 2),
+                                                'threshold_hz': lpf_warn_hz,
+                                            })
+                                        run_start = None
+                                        run_vals = []
+                            if run_start is not None:
+                                run_dur = (len(run_vals) - 1) * step_len
+                                if run_dur >= min_solo_b:
+                                    solo_filter_drifts.append({
+                                        'track': tm['name'],
+                                        'clip': cname,
+                                        'filter': 'eq8_lpf',
+                                        'beat_start': round(run_start, 2),
+                                        'beat_end': round(run_start + run_dur, 2),
+                                        'duration_beats': round(run_dur, 2),
+                                        'min_hz': round(min(run_vals), 2),
+                                        'max_hz': round(max(run_vals), 2),
+                                        'threshold_hz': lpf_warn_hz,
+                                    })
+
+        if solo_filter_drifts:
+            finding = {
+                'gate': 'gate4_solo_filter_drift',
+                'count': len(solo_filter_drifts),
+                'examples': solo_filter_drifts[:10],
+                'message': (
+                    f'Detected {len(solo_filter_drifts)} sustained EQ8 HPF/LPF filter drift(s) >= {min_solo_b:.0f} beats '
+                    'across solo clip interiors (possible unanchored linear automation ramp)'
+                ),
+            }
+            if strict_solo_filters:
+                errors.append(finding)
+            else:
+                warnings.append(finding)
+
     return {
         'schema': ALS_INTEGRITY_SCHEMA,
         'path': str(set_path),
@@ -949,6 +1175,7 @@ def validate_als_integrity(
             'gate4_overlap_tempo_drift': (len(overlap_tempo_drifts) == 0) if check_tempo_drift else None,
             'gate4_envelope_monotonicity': (len(envelope_violations) == 0) if check_envelopes else None,
             'gate4_sample_volume_bounds': (len(sample_volume_violations) == 0) if check_sample_volume else None,
+            'gate4_solo_filter_drift': (len(solo_filter_drifts) == 0) if check_solo_filter_drift else None,
         },
         'metrics': {
             'max_any_id': max_any_id,
@@ -961,6 +1188,8 @@ def validate_als_integrity(
             'envelopes_checked': envelopes_checked,
             'envelope_events_checked': envelope_events_checked,
             'clips_volume_checked': clips_volume_checked,
+            'solo_filter_spans_checked': solo_filter_spans_checked,
+            'solo_filter_drifts': len(solo_filter_drifts),
         },
         'errors': errors,
         'warnings': warnings,

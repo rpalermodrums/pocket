@@ -223,12 +223,16 @@ saved `.als` file (gzip or raw XML) before opening it in Ableton Live 12:
 3. **`NextPointeeId` headroom & unique `PointeeId` gate:** Confirms every
    `<PointeeId Value="..."/>` is unique and strictly below `<NextPointeeId>`
    with safe headroom (`min_pointee_headroom=5000`) for native Live session edits.
-4. **Media, clip-overlap, tempo-drift, envelope & `SampleVolume` gate:** Checks
-   project-folder sample resolution, same-track arrangement clip overlaps,
+4. **Media, clip-overlap, tempo-drift, envelope, `SampleVolume` & solo-filter gate:**
+   Checks project-folder sample resolution, same-track arrangement clip overlaps,
    cross-deck tempo drift inside overlaps, strictly non-decreasing finite
-   `AutomationEnvelope` timestamps/values (`gate4_envelope_monotonicity`), and
+   `AutomationEnvelope` timestamps/values (`gate4_envelope_monotonicity`),
    finite arrangement clip `SampleVolume` values within Live's `[0.0, 2.0]`
-   bounds (`gate4_sample_volume_bounds`).
+   bounds (`gate4_sample_volume_bounds`), and sustained EQ8 HPF/LPF linear
+   automation leaks across non-overlapping solo clip interiors
+   (`gate4_solo_filter_drift`, warning by default or enforced with
+   `strict_solo_filters=True`, while ignoring intentional track-wide static HPF
+   aux lanes).
 
 `set_build_als` runs `validate_als_integrity` automatically before sealing a
 generated set. Passing `validate_als_integrity` establishes offline XML and
