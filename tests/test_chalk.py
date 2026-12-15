@@ -1237,3 +1237,80 @@ def test_chalk_aural_first_reconciliation_and_solo_horn_continuity(tmp_path):
     assert rec["parts"][0]["name"] == "Tenor Sax"
     assert rec["parts"][0]["quantized_note_count"] >= 6
 
+
+def test_chalk_reconcile_cache_identity_and_cropped_timeline(tmp_path):
+    """Verify AURAL cache identity checks and cropped-passage timeline rebasing."""
+    import pytest
+
+    from pocket_music.chalk_reconcile import (
+        ensure_aural_store,
+        reconcile_stem_notes_with_aural,
+    )
+    from pocket_music.errors import PocketError
+
+    # 1. Identity verification in ensure_aural_store (work_dir & explicit aural_path)
+    t_short = np.arange(SR, dtype=np.float64) / SR
+    wav_a = tmp_path / "stem_a.wav"
+    wav_b = tmp_path / "stem_b.wav"
+    sf.write(wav_a, (0.4 * np.sin(2.0 * np.pi * 440.0 * t_short)).astype(np.float32), SR, subtype="PCM_24")
+    sf.write(wav_b, (0.4 * np.sin(2.0 * np.pi * 554.37 * t_short)).astype(np.float32), SR, subtype="PCM_24")
+
+    cache_dir = str(tmp_path / "cache")
+    a_store_1, created_1 = ensure_aural_store(str(wav_a), work_dir=cache_dir, label="horn", profile="dj_prep")
+    assert created_1 is True
+    a_store_2, created_2 = ensure_aural_store(str(wav_a), work_dir=cache_dir, label="horn", profile="dj_prep")
+    assert created_2 is False
+    assert a_store_2 == a_store_1
+
+    # Different audio under the same label must not reuse wav_a's cached store
+    b_store, created_b = ensure_aural_store(str(wav_b), work_dir=cache_dir, label="horn", profile="dj_prep")
+    assert created_b is True
+    assert b_store != a_store_1
+
+    # Explicit aural_path pointing to a different recording must be refused
+    with pytest.raises(PocketError):
+        ensure_aural_store(str(wav_b), aural_path=a_store_1, profile="dj_prep")
+
+    # 2. Cropped-passage timeline rebasing after a 2.0 s silent intro
+    dur = 4.0
+    n_samples = int(dur * SR)
+    horn = np.zeros(n_samples, dtype=np.float64)
+    pitches = [62, 64, 67, 69]  # D4, E4, G4, A4 at 120 BPM starting at t=2.0s
+    for idx, midi_p in enumerate(pitches):
+        t0 = 2.0 + idx * 0.5
+        t1 = t0 + 0.42
+        i0, i1 = round(t0 * SR), round(t1 * SR)
+        tt = np.arange(i1 - i0, dtype=np.float64) / SR
+        f0 = 440.0 * (2.0 ** ((midi_p - 69) / 12.0))
+        env = np.minimum(1.0, tt / 0.015) * np.minimum(1.0, (tt[-1] - tt) / 0.02 + 1e-6)
+        horn[i0:i1] += 0.42 * env * (
+            np.sin(2.0 * np.pi * f0 * tt)
+            + 0.45 * np.sin(2.0 * np.pi * 2.0 * f0 * tt)
+            + 0.25 * np.sin(2.0 * np.pi * 3.0 * f0 * tt)
+        )
+
+    cropped_wav = tmp_path / "silent_intro_horn.wav"
+    sf.write(cropped_wav, horn.astype(np.float32), SR, subtype="PCM_24")
+    cropped_aural, _ = ensure_aural_store(str(cropped_wav), work_dir=cache_dir, label="cropped_horn", profile="dj_prep")
+
+    crop_start = round(2.0 * SR)
+    crop_end = round(4.0 * SR)
+    rec = reconcile_stem_notes_with_aural(
+        str(cropped_wav),
+        stem_id="horn",
+        prompt="tenor_sax",
+        stem_aural_path=cropped_aural,
+        master_clock={"tempo_bpm": 120.0, "origin_seconds": 0.0},
+        backend="deterministic",
+        max_voices=1,
+        start_frame=crop_start,
+        end_frame=crop_end,
+    )
+    act = rec["activity"]
+    assert act["active_count"] >= 10
+    assert all(0.0 <= w["start_sec"] <= w["end_sec"] <= 2.05 for w in act["windows"])
+    all_notes = [n for p in rec["parts"] for n in p["notes"]]
+    assert len(all_notes) >= 3
+    assert all(n.start_frame >= round(1.9 * SR) and n.end_frame <= crop_end + round(0.1 * SR) for n in all_notes)
+
+

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """AURAL-first cross-referenced transcription reconciliation for Chalk.
 
 Implements the multi-stage AURAL cross-referencing workflow:
@@ -29,6 +30,7 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import stft
 
+from .assets import identify_audio
 from .aural_build import aural_build
 from .aural_drum_grid import aural_tempo_summary
 from .aural_store import aural_inspect, aural_query
@@ -57,6 +59,23 @@ __all__ = [
 ]
 
 
+def _verify_aural_source(aural_path: str, asset: dict[str, Any]) -> bool:
+    """Return True iff ``aural_path`` is a valid AURAL store matching ``asset`` identity and geometry."""
+    try:
+        info = aural_inspect(path=aural_path)
+    except Exception:
+        return False
+    src = info.get("source")
+    if not isinstance(src, dict):
+        return False
+    return (
+        src.get("sha256") == asset["sha256"]
+        and int(src.get("sample_rate", -1)) == int(asset["sample_rate"])
+        and int(src.get("channels", -1)) == int(asset["channels"])
+        and int(src.get("frames", -1)) == int(asset["frames"])
+    )
+
+
 def ensure_aural_store(
     audio_path: str,
     *,
@@ -65,27 +84,48 @@ def ensure_aural_store(
     label: str = "master",
     profile: str = "dj_prep",
 ) -> tuple[str, bool]:
-    """Ensure a ``.aural`` store exists for ``audio_path`` and return ``(path, created)``."""
+    """Ensure a ``.aural`` store exists for ``audio_path`` and return ``(path, created)``.
+
+    Verifies recording identity (SHA-256) and geometry (sample_rate, channels, frames)
+    before reusing any existing store. Explicit ``aural_path`` mismatches raise
+    ``PocketError``; ``work_dir`` caches are keyed by recording identity so different
+    recordings sharing a label never collide or overwrite prior stores.
+    """
+    resolved_audio = str(Path(audio_path).expanduser().resolve())
+    asset = identify_audio(resolved_audio)
+    short_hash = str(asset["sha256"])[:16]
+
     if aural_path is not None:
         ap = Path(aural_path).expanduser().resolve()
         if ap.exists():
+            if not _verify_aural_source(str(ap), asset):
+                raise PocketError(
+                    f"AURAL store {ap} does not match recording identity or geometry of {resolved_audio}"
+                )
             return str(ap), False
         ap.parent.mkdir(parents=True, exist_ok=True)
-        aural_build(path=str(Path(audio_path).expanduser().resolve()), output_path=str(ap), profile=profile)
+        aural_build(path=resolved_audio, output_path=str(ap), profile=profile)
         return str(ap), True
 
     if work_dir is not None:
         wd = Path(work_dir).expanduser().resolve()
         wd.mkdir(parents=True, exist_ok=True)
-        target = wd / f"{label}.aural"
-        if target.exists():
-            return str(target), False
-        aural_build(path=str(Path(audio_path).expanduser().resolve()), output_path=str(target), profile=profile)
-        return str(target), True
+        keyed = wd / f"{label}_{short_hash}.aural"
+        if keyed.exists():
+            if _verify_aural_source(str(keyed), asset):
+                return str(keyed), False
+            raise PocketError(
+                f"Cached AURAL store {keyed} does not match recording identity or geometry of {resolved_audio}"
+            )
+        legacy = wd / f"{label}.aural"
+        if legacy.exists() and _verify_aural_source(str(legacy), asset):
+            return str(legacy), False
+        aural_build(path=resolved_audio, output_path=str(keyed), profile=profile)
+        return str(keyed), True
 
     td = tempfile.mkdtemp(prefix=f"pocket-chalk-aural-{label}-")
-    target = Path(td) / f"{label}.aural"
-    aural_build(path=str(Path(audio_path).expanduser().resolve()), output_path=str(target), profile=profile)
+    target = Path(td) / f"{label}_{short_hash}.aural"
+    aural_build(path=resolved_audio, output_path=str(target), profile=profile)
     return str(target), True
 
 
@@ -339,21 +379,35 @@ def compute_stem_activity_mask(
     stem_aural_path: str,
     residual_audio: np.ndarray | None = None,
     residual_aural_path: str | None = None,
+    start_frame: int = 0,
+    end_frame: int | None = None,
     silence_floor_db: float = -54.0,
     relative_floor_db: float = 28.0,
     bleed_diff_db: float = -10.0,
     bleed_coherence_thresh: float = 0.45,
 ) -> dict[str, Any]:
-    """Build a 100 ms window activity & bleed mask by cross-referencing ``stem.aural`` and ``residual.aural``."""
+    """Build a 100 ms window activity & bleed mask by cross-referencing ``stem.aural`` and ``residual.aural``.
+
+    When ``start_frame`` or ``end_frame`` specifies a cropped passage, AURAL windows
+    are restricted to ``[start_frame, end_frame)`` and rebased onto the passage-local
+    timeline (starting at ``0.0`` s) so coherence and note filtering share one clock.
+    """
     h_mono = _to_mono(stem_audio)
     r_mono = _to_mono(residual_audio) if residual_audio is not None else None
 
-    h_wins, h_sr, _ = query_aural_layer(stem_aural_path, "signal.window")
+    h_wins, h_sr, h_total_frames = query_aural_layer(stem_aural_path, "signal.window")
     r_wins: list[dict[str, Any]] = []
     if residual_aural_path is not None:
         r_wins, _, _ = query_aural_layer(residual_aural_path, "signal.window")
 
     r_by_idx = {int(w["start_frame"]): w["value"] for w in r_wins}
+
+    crop_start_h = max(0, int(round(float(start_frame) * float(h_sr) / float(stem_sr))))
+    if end_frame is not None:
+        crop_end_h = min(h_total_frames, max(crop_start_h, int(round(float(end_frame) * float(h_sr) / float(stem_sr)))))
+    else:
+        crop_end_h = h_total_frames
+    offset_sec = float(start_frame) / float(stem_sr)
 
     # Precompute STFT complex coherence between stem and residual across 150..4000 Hz
     coh_times = np.array([], dtype=np.float64)
@@ -375,6 +429,8 @@ def compute_stem_activity_mask(
     for w in h_wins:
         s0 = int(w["start_frame"])
         s1 = int(w["end_frame"])
+        if s1 <= crop_start_h or s0 >= crop_end_h:
+            continue
         val = w["value"]
         ms = float(val.get("mean_square", 0.0))
         h_db = 10.0 * math.log10(max(ms, 1e-12))
@@ -383,8 +439,12 @@ def compute_stem_activity_mask(
         r_val = r_by_idx.get(s0)
         r_db = 10.0 * math.log10(max(float(r_val.get("mean_square", 0.0)), 1e-12)) if r_val is not None else None
 
-        t0 = s0 / float(h_sr)
-        t1 = s1 / float(h_sr)
+        clamped_s0 = max(s0, crop_start_h)
+        clamped_s1 = min(s1, crop_end_h)
+        if clamped_s1 <= clamped_s0:
+            continue
+        t0 = max(0.0, (clamped_s0 / float(h_sr)) - offset_sec)
+        t1 = max(t0, (clamped_s1 / float(h_sr)) - offset_sec)
         coh = 0.0
         if len(coh_times):
             mask_t = (coh_times >= t0) & (coh_times < t1)
@@ -395,8 +455,8 @@ def compute_stem_activity_mask(
             {
                 "start_sec": t0,
                 "end_sec": t1,
-                "start_frame": s0,
-                "end_frame": s1,
+                "start_frame": clamped_s0 - crop_start_h,
+                "end_frame": clamped_s1 - crop_start_h,
                 "stem_db": round(h_db, 2),
                 "res_db": round(r_db, 2) if r_db is not None else None,
                 "flatness": float(val.get("flatness") or 0.0),
@@ -788,19 +848,26 @@ def reconcile_stem_notes_with_aural(
     if max_midi is not None:
         hi_m = int(max_midi)
 
-    # Stage A: Stem AURAL activity & bleed mask + physical rhythm.attack events
+    # Stage A: Stem AURAL activity & bleed mask + physical rhythm.attack events (rebased to passage-local time)
+    offset_sec = float(start_frame) / float(sr)
+    stop_sec = float(stop) / float(sr)
     activity = compute_stem_activity_mask(
         h_mono,
         sr,
         stem_aural_path=stem_aural_path,
         residual_audio=r_mono,
         residual_aural_path=residual_aural_path,
+        start_frame=start_frame,
+        end_frame=stop,
     )
     att_rows, att_sr, _ = query_aural_layer(stem_aural_path, "rhythm.attack")
-    att_times_sec = np.asarray([float(a["start_frame"]) / float(att_sr) for a in att_rows], dtype=np.float64)
-    att_strengths = np.asarray(
-        [float((a.get("value") or {}).get("strength_relative", 0.0)) for a in att_rows], dtype=np.float64
-    )
+    att_pairs: list[tuple[float, float]] = []
+    for a in att_rows:
+        t_att = float(a["start_frame"]) / float(att_sr)
+        if offset_sec <= t_att <= stop_sec:
+            att_pairs.append((t_att - offset_sec, float((a.get("value") or {}).get("strength_relative", 0.0))))
+    att_times_sec = np.asarray([p[0] for p in att_pairs], dtype=np.float64)
+    att_strengths = np.asarray([p[1] for p in att_pairs], dtype=np.float64)
 
     # Stage B: Polyphonic Basic Pitch ONNX probe (full-file ONNX when available, else deterministic fallback)
     eff_ml_cfg = dict(ml_config) if isinstance(ml_config, dict) else ({} if bp_declaration is not None else None)
@@ -853,7 +920,10 @@ def reconcile_stem_notes_with_aural(
     )
 
     bpm = float(master_clock.get("tempo_bpm") or 120.0)
+    beat_sec = 60.0 / max(bpm, 1e-6)
     origin_sec = float(master_clock.get("origin_seconds") or 0.0)
+    local_origin_sec = (origin_sec - offset_sec) % beat_sec
+    local_clock = {**master_clock, "origin_seconds": local_origin_sec}
 
     report: dict[str, Any] = {
         "stem_id": stem_id,
@@ -864,7 +934,7 @@ def reconcile_stem_notes_with_aural(
         "activity_peak_db": activity["peak_db"],
         "activity_active_windows": activity["active_count"],
         "activity_bleed_suppressed_windows": activity["bleed_suppressed_count"],
-        "aural_attack_count": len(att_rows),
+        "aural_attack_count": len(att_pairs),
         "bp_raw_notes": len(bp_raw),
         "bp_active_notes": len(bp_active),
         "bp_bleed_dropped": bp_bleed_dropped,
@@ -888,8 +958,8 @@ def reconcile_stem_notes_with_aural(
         vqt_cov = _active_coverage_ratio(vqt_act, sr, activity)
         yin_oct = _octave_agreement_with_bp(yin_act, bp_active, sr)
         vqt_oct = _octave_agreement_with_bp(vqt_act, bp_active, sr)
-        yin_rms, _ = _best_subdiv_rms_ms(np.asarray([n.start_frame / float(sr) for n in yin_act]), bpm, origin_sec=origin_sec)
-        vqt_rms, _ = _best_subdiv_rms_ms(np.asarray([n.start_frame / float(sr) for n in vqt_act]), bpm, origin_sec=origin_sec)
+        yin_rms, _ = _best_subdiv_rms_ms(np.asarray([n.start_frame / float(sr) for n in yin_act]), bpm, origin_sec=local_origin_sec)
+        vqt_rms, _ = _best_subdiv_rms_ms(np.asarray([n.start_frame / float(sr) for n in vqt_act]), bpm, origin_sec=local_origin_sec)
 
         # Higher score wins: reward active coverage, BP fundamental-octave agreement, and tight grid alignment
         yin_score = 2.0 * yin_cov + 1.5 * yin_oct - (yin_rms / 100.0)
@@ -923,7 +993,7 @@ def reconcile_stem_notes_with_aural(
             sr,
             attack_times_sec=att_times_sec,
             attack_strengths=att_strengths,
-            master_clock=master_clock,
+            master_clock=local_clock,
             max_snap_sec=0.030,
         )
 
@@ -960,7 +1030,7 @@ def reconcile_stem_notes_with_aural(
             sr,
             attack_times_sec=att_times_sec,
             attack_strengths=att_strengths,
-            master_clock=master_clock,
+            master_clock=local_clock,
             max_snap_sec=0.040,
         )
         parts = split_horn_section_voices(
