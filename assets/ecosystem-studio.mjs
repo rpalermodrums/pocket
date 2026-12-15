@@ -1864,21 +1864,31 @@ const REPO_COLOR = {
           item.node.detail.toLowerCase().includes(q) ||
           (item.node.lines || []).some(l => l.toLowerCase().includes(q))
         ).slice(0, 12);
+        searchResults.replaceChildren();
         if (matches.length === 0) {
-          searchResults.innerHTML = `<div class="eco-omni-empty">No schematic nodes matched “${q}”.</div>`;
+          const emptyEl = document.createElement("div");
+          emptyEl.className = "eco-omni-empty";
+          emptyEl.textContent = `No schematic nodes matched “${q}”.`;
+          searchResults.append(emptyEl);
         } else {
-          searchResults.innerHTML = matches.map((m, i) => `
-            <button type="button" data-idx="${i}" class="omni-item eco-omni-item">
-              <span class="eco-omni-text">
-                <strong>${m.node.title}</strong>
-                <span class="eco-mono eco-muted-label">${m.node.tag}</span>
-              </span>
-              <span translate="no" class="eco-badge eco-mono ${(REPO_COLOR[m.node.repo] || REPO_COLOR.bus).pill}">${m.gTitle}</span>
-            </button>
-          `).join("");
-          searchResults.querySelectorAll(".omni-item").forEach(btn => {
+          matches.forEach((m) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "omni-item eco-omni-item";
+            const textWrap = document.createElement("span");
+            textWrap.className = "eco-omni-text";
+            const titleStrong = document.createElement("strong");
+            titleStrong.textContent = m.node.title;
+            const tagSpan = document.createElement("span");
+            tagSpan.className = "eco-mono eco-muted-label";
+            tagSpan.textContent = m.node.tag;
+            textWrap.append(titleStrong, tagSpan);
+            const badge = document.createElement("span");
+            badge.setAttribute("translate", "no");
+            badge.className = `eco-badge eco-mono ${(REPO_COLOR[m.node.repo] || REPO_COLOR.bus).pill}`;
+            badge.textContent = m.gTitle;
+            btn.append(textWrap, badge);
             btn.addEventListener("click", () => {
-              const m = matches[Number(btn.dataset.idx)];
               searchResults.hidden = true;
               searchInput.value = "";
               if (canvasState.graphId !== m.gid) {
@@ -1887,6 +1897,7 @@ const REPO_COLOR = {
                 selectCanvasNode(m.node.id, true, true);
               }
             });
+            searchResults.append(btn);
           });
         }
         searchResults.hidden = false;
