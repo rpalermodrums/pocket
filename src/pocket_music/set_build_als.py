@@ -1557,11 +1557,16 @@ def lock_slot_studio_grid(slot: dict, *, true_bpm: float | None = None) -> dict:
 
     n_bar_idx = max(0, round((st_s - bar1_phi) / bar_s))
     snapped_st = bar1_phi + n_bar_idx * bar_s
-    while snapped_st > bar_s and (dur_s - snapped_st) < (dur_b * spb + 0.1):
+    req_dur_s = dur_b * spb
+    while snapped_st >= bar_s and (dur_s - snapped_st) < (req_dur_s + 0.1):
         snapped_st -= bar_s
 
     t_zero = beat_phi if beat_phi >= 0.002 else 0.0
+    if (dur_s - st_s) >= (req_dur_s - 0.02) and (dur_s - t_zero) < req_dur_s:
+        t_zero = max(0.0, min(t_zero, dur_s - req_dur_s))
     start_beat_idx = max(0, round((snapped_st - t_zero) / spb))
+    while start_beat_idx > 0 and (dur_s - (t_zero + start_beat_idx * spb)) < req_dur_s:
+        start_beat_idx -= 1
     snapped_st = t_zero + start_beat_idx * spb
     max_beats = max(4, math.floor((dur_s - t_zero - 0.01) / spb))
     wms = [[round(t_zero + b * spb, 8), float(b)] for b in range(0, max_beats + 1, 4)]
@@ -2657,23 +2662,28 @@ def set_build_als(
             warp_resid_ms = w_info["median_locked_residual_ms"]
             grid_origin_s = float(w_info.get("origin_seconds", 0.0))
 
-        # Guard against auto-lock skipping valid leading beats [0, first_s) when exact duration fits from src_start_sec.
+        # Guard against auto-lock skipping valid leading beats [src_start_sec, first_s) when exact duration fits.
         if slot.get("warp_markers") is None and clip_warps and not allow_loop:
             sec_per_beat = 60.0 / max(native_bpm, 1.0)
             max_sec = asset["frames"] / max(float(asset["sample_rate"]), 1.0)
             first_s = clip_warps[0][0]
             if (
-                first_s >= 0.45 * sec_per_beat
-                and src_start_sec < first_s
+                first_s > src_start_sec + 1e-4
                 and (src_start_sec + dur_beats * sec_per_beat) <= max_sec + 0.03
             ):
                 max_b_cur = _sec_to_beat_on_markers(max_sec, clip_warps)
                 raw_b_cur = max(0.0, _sec_to_beat_on_markers(src_start_sec, clip_warps))
                 if (raw_b_cur + dur_beats) > max_b_cur + 0.05:
-                    k_pre = max(1, round(first_s / sec_per_beat))
-                    if abs(first_s - k_pre * sec_per_beat) <= 0.06:
-                        pre_s = max(0.0, first_s - k_pre * sec_per_beat)
-                        clip_warps = [(pre_s, 0.0)] + [(s, b + float(k_pre)) for s, b in clip_warps]
+                    raw_lead = (first_s - src_start_sec) / sec_per_beat
+                    k_int = max(1, round(raw_lead))
+                    if abs(raw_lead - k_int) <= 0.12 and (max_b_cur + k_int) >= dur_beats - 0.04:
+                        pre_s = max(float(src_start_sec), first_s - k_int * sec_per_beat)
+                        shift_b = float(k_int)
+                    else:
+                        pre_s = float(src_start_sec)
+                        shift_b = round(raw_lead, 6)
+                    if shift_b > 1e-6 and first_s > pre_s + 1e-6:
+                        clip_warps = [(pre_s, 0.0)] + [(s, round(b + shift_b, 6)) for s, b in clip_warps]
                         grid_origin_s = pre_s
 
         groove_profile = analyze_groove_feel(

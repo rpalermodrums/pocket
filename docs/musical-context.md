@@ -86,10 +86,10 @@ remains an interpretation.
 
 The providers are lazy root exports from `pocket_music`. MCP uses the same
 underscore names. CLI uses hyphens and accepts the same argument object through
-`--spec path.json`. The existing `PUBLIC_CAPABILITIES` registry registers all three
-surfaces; there is no HTTP API for these providers. The loopback
-[practice review page](practice-review.md) is a separate local browser interface
-that calls them.
+`--spec path.json`. The existing `PUBLIC_CAPABILITIES` registry registers Python,
+CLI, MCP and the loopback-only [Clasp](clasp.md) gateway (`127.0.0.1`); Pocket
+has no remote HTTP service. The loopback [practice review page](practice-review.md)
+is a separate local browser interface that calls them.
 
 After you update Pocket, restart any running MCP server so it registers new
 providers. An editable installation picks up Python and CLI changes immediately.

@@ -12,24 +12,26 @@ Pocket is a genre-agnostic library of small, single-purpose operations for
 musical work: analyzing recordings, transcribing parts to notation, building
 practice comparisons, authoring harmony and MIDI, isolating stems, and reading
 or assembling arrangements. Each operation is called a **provider**, and you
-can call every provider three ways. Providers that create something write it as
+can call every provider four ways. Providers that create something write it as
 a new file or immutable artifact. Read-only providers — such as queries,
-`capabilities_list`, [Peek](peek.md) and `aural_query` — write nothing.
-Mutating providers return a **receipt** describing exactly what they did, what
-they covered and what they did not claim.
+`capabilities_list`, [Peek](peek.md), `chalk_inspect` and `aural_query` — write
+nothing. Mutating providers return a **receipt** describing exactly what they
+did, what they covered and what they did not claim.
 
-## One implementation, three ways in
+## One implementation, four ways in
 
 | Interface | What it looks like | Good for |
 |---|---|---|
 | Python | `from pocket_music import context_resolve` | Scripts, notebooks and your own tools |
 | Command line | `pocket context-resolve --spec arguments.json` | The terminal and shell scripts |
 | MCP | the `context_resolve` tool | An AI agent working alongside you |
+| [Clasp](clasp.md) | `POST http://127.0.0.1:<port>/clasp/v1/providers/context_resolve` | Focused local micro-apps in your browser |
 
-All three call the same Python function, so a result never depends on which door
-you came in through. CLI command names use hyphens, and MCP tool names use
-underscores. The CLI and MCP take the same JSON argument object. `capabilities_list`
-(or `pocket capabilities-list`) reports what your installation can do right now.
+All four call the same Python function, so a result never depends on which door
+you came in through. CLI command names use hyphens, and MCP and Clasp provider
+names use underscores. The CLI, MCP and Clasp take the same JSON argument
+object. `capabilities_list` (or `pocket capabilities-list`) reports what your
+installation can do right now.
 
 **MCP**, the Model Context Protocol, is an open standard that lets AI assistants
 call local tools. `pocket-mcp` runs on your own machine and talks to your agent
@@ -209,13 +211,14 @@ sets of records:
 
 ## The tool family
 
-A pocket is sewn with thread and stitches, marked with chalk, and Pip, the
-field mouse who lives in this one, peeks out and feels the way with whiskers.
-The names follow from that.
+A pocket is sewn with thread and stitches, marked with chalk, fastened with a
+clasp, and Pip, the field mouse who lives in this one, peeks out and feels the
+way with whiskers. The names follow from that.
 
 | Tool | In a phrase |
 |---|---|
 | [AURAL](aural.md) | Pocket's evidence backbone: one portable SQLite file for a whole recording |
+| [Clasp](clasp.md) | Pocket's loopback-only (`127.0.0.1`) local gateway for focused micro-applications |
 | [Peek](peek.md) | Look inside one bounded passage without deciding what it means |
 | [Chalk](chalk.md) | Mark out the parts, notes and written notation of a recording without cutting the cloth |
 | [Thread](thread.md) | Follow the clips and sources through a saved Live set |
@@ -243,7 +246,7 @@ tools are named for what they do. See [all guides](README.md).
 | Bar one | The downbeat that begins a bar. It is distinct from the pulse and the phrase start |
 | Capture | Copying an exact passage of a recording into a store, together with its original position |
 | Chalk | Pocket's multi-part audio transcription and notation pipeline, writing draft scores into `.aural` editions |
-| Clasp | Planned local gateway boundary where official and community micro-apps will send structured traffic to Pocket (does not exist yet) |
+| Clasp | Pocket's loopback-only (`127.0.0.1`) local gateway boundary (`pocket.clasp/v1`) where official and community micro-apps send schema-validated, workspace-scoped traffic to Pocket |
 | Comparison | A baseline, its variants and the question you want answered |
 | Context | Pocket's record of which recordings, clocks, occurrences and anchors belong together |
 | Coverage | The part of a receipt or AURAL layer that says what was and was not attempted |

@@ -112,6 +112,8 @@ edit with locks via `midi_transform`, propose voicings with
 - **[Record bags](record-bag.md)** can call `create_aural_record_bag` to fill
   missing acoustic fields from verified `.aural` files without overwriting
   caller annotations or listener notes.
+- **[Stem isolation](stems.md)** can snap EQ-carved boundaries to measured
+  AURAL transients without modifying the source audio.
 
 ## What these bridges do not claim
 

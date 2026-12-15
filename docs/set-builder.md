@@ -122,21 +122,27 @@ review = set_audition_review(
   opt-in offline rough transition previews (`render_rough_preview=True`) and
   full-set audition renders (`render_full_set=True`, supporting open
   crest-preserving headroom at `-18.0 dBFS` RMS / `-1.50 dBFS` ceiling and an
-  explicit `dsp_profile`). Pass `reconcile_als=True` (`als_path=...`) after
-  saving human tweaks inside Ableton Live to reconcile updated clip boundaries
-  and record `reconciled_als_sha256` alongside `original_build_als_sha256`.
+  explicit `dsp_profile`). Pass `reconcile_als=True` after saving human tweaks
+  inside Ableton Live to parse updated `AudioTrack` clip `CurrentStart` /
+  `CurrentEnd` bounds and `MainTrack` / `MasterTrack` tempo manual & automation
+  points directly from the edited `.als` XML (refusing XML entity declarations,
+  clip-count mismatches or reordered slots) so transition windows track actual
+  edited timing, recording `als_reconciled: True`, `original_als_sha256` and
+  `als_reconcile_summary` (`shifted_slot_count`, `tempo_reconciled`).
 - **`set_audition_review`** (`pocket.set-audition-review/v1`): Runs single-hash
   multi-cue physical transition diagnostics (`aural_handoff_batch`) measuring
   four-band ownership, kick-flam lag (`flam_threshold_ms`), low-end collision,
   vocal masking, `master_only=True` broadband/four-band energy-hole and
-  silence-gap checks, and optional branch-to-branch diffs
+  silence-gap checks (after verifying `master_render_sha256` against the
+  physical bounce bytes), and optional branch-to-branch diffs
   (`compare_audition_plan_path`).
 - **`verify_render_delivery`** (`pocket.render-delivery/v1`): Performs a
   read-only start-to-EOF delivery audit on a finished master or stem bounce —
   verifying expected duration, peak ceiling (`ceiling_dbfs`), dead interior or
   premature tail silence (`silence_floor_dbfs`, `max_interior_silence_sec`),
   zero non-finite samples, seam RMS/click step deltas (`seam_times_sec`), 32-bit
-  FLAC `> 2 GiB` container safety, and optional macOS CoreAudio tail-seek
+  FLAC `> 2 GiB` container safety, clean stream-accumulator resets on
+  mid-stream `ffmpeg` fallback decoding, and optional macOS CoreAudio tail-seek
   decodability (`check_coreaudio_seek=True`).
 
 ## Keeping evidence honest

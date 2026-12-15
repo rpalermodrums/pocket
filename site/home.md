@@ -235,9 +235,10 @@ Optional [recording acquisition](../docs/acquisition.md), [Spotify](../docs/spot
 
 ## One tool, three ways in
 
-Every provider is available from Python, from the `pocket` command and to an AI
-agent over [MCP](../docs/agents.md). All three call the same function, so the
-answer never depends on the interface you use.
+Every provider is available from Python, from the `pocket` command, to an AI
+agent over [MCP](../docs/agents.md), and to local micro-apps through
+[Clasp](../docs/clasp.md). All four call the same function, so the answer never
+depends on the interface you use.
 
 <div class="three-ways" markdown>
 <div markdown>
@@ -298,11 +299,12 @@ need a DAW, a model or an account.
 
 Pocket isn't exclusive to any one genre, instrument or DAW. Its four-layer
 [architecture](../docs/architecture.md) pairs the [AURAL](../docs/aural.md)
-evidence backbone and Pocket's composable provider library with **Clasp**, a
-planned local gateway for focused official and community micro-apps. Longer
-term, after version 1, the aim is a responsive, living "band in a box": a
-practice partner that follows the form, comps, trades and adjusts to you in
-real time. Today's tools are the foundation for it: exact time, a portable
-evidence backbone in AURAL, and experiments you can always undo.
+evidence backbone and Pocket's composable provider library with
+**[Clasp](../docs/clasp.md)**, Pocket's loopback-only (`127.0.0.1`) local
+gateway for focused official and community micro-apps. Longer term, after
+version 1, the aim is a responsive, living "band in a box": a practice partner
+that follows the form, comps, trades and adjusts to you in real time. Today's
+tools are the foundation for it: exact time, a portable evidence backbone in
+AURAL, and experiments you can always undo.
 
 [Why Pocket](../docs/why-pocket.md) · [Architecture](../docs/architecture.md) · [Status and direction](../docs/status.md) · [Changelog](../CHANGELOG.md) · [Contributing](../CONTRIBUTING.md) · [GitHub](https://github.com/rpalermodrums/pocket)

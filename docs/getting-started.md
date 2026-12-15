@@ -115,6 +115,7 @@ ready-made command for this experiment. The page runs on macOS and Linux.
   recordings — signal bands, loudness, rhythm, harmony, scores, lyrics and
   cross-edition comparisons.
 - [Use Pocket with an agent](agents.md): connect an AI assistant over MCP.
+- [Clasp](clasp.md): serve Pocket's loopback local gateway and browser micro-apps on `127.0.0.1`.
 - [Chalk](chalk.md) and [Peek](peek.md): transcribe multi-part recordings into
   MusicXML, ABC and MIDI, or quickly inspect one bounded passage without
   writing files.

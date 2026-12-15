@@ -877,7 +877,7 @@ def test_t4_s01_4track_harmonic_weave_open_mastering(tmp_path):
             "reverb_throw": {"rel_start_beat": 52.0, "rel_end_beat": 64.0, "level": 0.18},
         }
         if idx > 0:
-            slot["overlap_from_prev"] = 48.0
+            slot["overlap_from_prev"] = 32.0
             slot["transition_mode"] = "harmonic_weave"
         slots.append(slot)
 
