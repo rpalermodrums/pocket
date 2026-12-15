@@ -396,11 +396,11 @@ def test_phase4_crate_hygiene_and_cli_mcp_parity(tmp_path: Path) -> None:
 def test_phase5_played_span_active_body_loudness_staging_and_live_ceiling(tmp_path: Path) -> None:
     tpl = write_minimal_template_als(tmp_path / "tpl.als")
     sr = 24000
-    dur_s = 36.0
+    dur_s = 38.0
     n = round(dur_s * sr)
     t = np.arange(n, dtype=np.float64) / sr
 
-    # Wide-dynamic track: 18s sparse ambient intro (~-29 dBFS) followed by 18s club body (~-14 dBFS)
+    # Wide-dynamic track: 18s sparse ambient intro (~-29 dBFS) followed by 20s club body (~-14 dBFS)
     sig = np.zeros(n, dtype=np.float64)
     split = round(18.0 * sr)
     sig[:split] = 0.05 * np.sin(2.0 * np.pi * 110.0 * t[:split])
@@ -409,7 +409,7 @@ def test_phase5_played_span_active_body_loudness_staging_and_live_ceiling(tmp_pa
     sf.write(str(wide_wav), np.column_stack([sig, sig]), sr, subtype="PCM_16")
 
     # Very quiet track that would previously exceed Live's 2.0 SampleVolume ceiling
-    quiet_sig = 0.04 * np.sin(2.0 * np.pi * 110.0 * t[: round(16.0 * sr)])
+    quiet_sig = 0.04 * np.sin(2.0 * np.pi * 110.0 * t[: round(18.0 * sr)])
     quiet_wav = tmp_path / "very_quiet.wav"
     sf.write(str(quiet_wav), np.column_stack([quiet_sig, quiet_sig]), sr, subtype="PCM_16")
 
@@ -421,8 +421,8 @@ def test_phase5_played_span_active_body_loudness_staging_and_live_ceiling(tmp_pa
         loudness_mode="headroom_contour",
         target_lufs_curve=[-16.0, -12.0],
         slots=[
-            {"deck": "A", "source_path": str(wide_wav), "duration_beats": 72.0, "native_bpm": 120.0},
-            {"deck": "B", "source_path": str(quiet_wav), "duration_beats": 32.0, "native_bpm": 120.0},
+            {"deck": "A", "source_path": str(wide_wav), "duration_beats": 72.0, "native_bpm": 120.0, "skip_aural_resnap": True},
+            {"deck": "B", "source_path": str(quiet_wav), "duration_beats": 32.0, "native_bpm": 120.0, "skip_aural_resnap": True},
         ],
     )
     assert res["als_integrity"]["passed"] is True

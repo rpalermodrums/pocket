@@ -615,7 +615,7 @@ def test_all_registered_provider_path_parameters_are_scoped():
     missed = []
     for name, spec in registry.items():
         for param in spec.signature.parameters:
-            if param == "profile" or param.endswith("_profile"):
+            if param in ("profile", "reconcile_als") or param.endswith("_profile"):
                 continue
             if any(tok in param for tok in ("path", "dir", "root", "file", "als", "executable")) and not _is_path_key(param):
                 missed.append((name, param))

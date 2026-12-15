@@ -350,6 +350,53 @@ def test_audit_transition_structure_detects_delayed_drop_outgoing_surge_and_hi_c
     assert tr["outgoing_late_surge_flag"] is True
     assert tr["upper_register_competition_flag"] is True
 
+    # Codex P2 regression 1: an 8-beat (2-bar) incoming slot must NOT report an unplayed drop at bar 5!
+    rep_short = audit_transition_structure([
+        {"source_path": str(pa), "label": "Out Surge", "native_bpm": bpm, "source_start_sec": 0.0, "duration_beats": 64.0},
+        {"source_path": str(pb), "label": "Short 8b Slot", "native_bpm": bpm, "source_start_sec": 0.0, "duration_beats": 8.0, "overlap_from_prev": 8.0},
+    ])
+    tr_short = rep_short["transitions"][0]
+    assert tr_short["delayed_incoming_drop_flag"] is False
+    assert len(tr_short["incoming_intro_bars"]) == 2
+
+
+def test_audit_transition_structure_decouples_long_overlap_from_scan_intro_bars(tmp_path: Path) -> None:
+    # Codex P2 regression 2: on a 64-beat (16-bar) overlap where upper-register hats enter on
+    # bars 5..15 of the incoming track, overlap diagnostics must cover all 16 overlap bars
+    # regardless of scan_intro_bars (e.g. scan_intro_bars=4 vs scan_intro_bars=12).
+    sr = 24000
+    bpm = 168.0
+    spb = 60.0 / bpm
+    bar_n = int(round(4.0 * spb * sr))
+
+    # Outgoing (16 bars): steady hats across entire 16-bar overlap.
+    n_tot = 16 * bar_n
+    t = np.arange(n_tot, dtype=np.float64) / sr
+    y_a = 0.22 * np.sin(2.0 * np.pi * 160.0 * t) + 0.12 * np.sin(2.0 * np.pi * 8000.0 * t)
+    pa = tmp_path / "long_out.wav"
+    sf.write(str(pa), np.column_stack([y_a, y_a]).astype(np.float32), sr, subtype="PCM_16")
+
+    # Incoming (16 bars): bars 0..3 silent hats (pads only), bars 4..15 loud hats!
+    y_b = 0.22 * np.sin(2.0 * np.pi * 160.0 * t)
+    y_b[4 * bar_n :] += 0.12 * np.sin(2.0 * np.pi * 8200.0 * t[4 * bar_n :])
+    pb = tmp_path / "long_in.wav"
+    sf.write(str(pb), np.column_stack([y_b, y_b]).astype(np.float32), sr, subtype="PCM_16")
+
+    slots = [
+        {"source_path": str(pa), "label": "Long Out", "native_bpm": bpm, "source_start_sec": 0.0, "duration_beats": 64.0},
+        {"source_path": str(pb), "label": "Long In", "native_bpm": bpm, "source_start_sec": 0.0, "duration_beats": 64.0, "overlap_from_prev": 64.0},
+    ]
+    rep_4 = audit_transition_structure(slots, scan_intro_bars=4)
+    rep_12 = audit_transition_structure(slots, scan_intro_bars=12)
+    t4 = rep_4["transitions"][0]
+    t12 = rep_12["transitions"][0]
+    assert t4["upper_register_competition_flag"] is True
+    assert t12["upper_register_competition_flag"] is True
+    assert t4["incoming_overlap_hi_dbfs"] == t12["incoming_overlap_hi_dbfs"]
+    assert t4["outgoing_overlap_hi_dbfs"] == t12["outgoing_overlap_hi_dbfs"]
+    assert len(t4["incoming_intro_bars"]) == 4
+    assert len(t12["incoming_intro_bars"]) == 12
+
 
 def test_capabilities_lists_audit_transition_structure() -> None:
     caps = capabilities_list(domain="set", limit=50)["capabilities"]

@@ -66,6 +66,7 @@ _ABS_PATH_RE = re.compile(r"(?<![\w.>-])/[^\s'\"`<>()\[\]{}]+")
 
 _PATH_EXACT_KEYS = frozenset({
     "path",
+    "paths",
     "source",
     "source_als",
     "saved_als",

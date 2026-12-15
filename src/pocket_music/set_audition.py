@@ -3549,18 +3549,30 @@ def audit_transition_structure(
         bpm_a = float(sa.get("native_bpm") or default_bpm)
         bpm_b = float(sb.get("native_bpm") or default_bpm)
         dur_a_b = float(sa.get("duration_beats") or 32.0)
+        dur_b_raw = sb.get("duration_beats")
+        dur_b_b = float(dur_b_raw) if dur_b_raw is not None else 0.0
         ss_a = float(sa.get("source_start_sec", 0.0) or 0.0)
         ss_b = float(sb.get("source_start_sec", 0.0) or 0.0)
         ov_b = float(sb.get("overlap_from_prev", 0.0) or 0.0)
 
-        in_bars = _measure_bar_band_profile(pb, ss_b, bpm_b, scan_intro_bars)
+        # Bound intro scan to incoming slot's selected duration so unplayed events beyond
+        # duration_beats are never flagged as delayed drops; measure full overlap coverage
+        # independently of scan_intro_bars so long overlaps (e.g. 64b) are never truncated.
+        dur_b_bars = max(1, int(math.floor(dur_b_b / 4.0 + 1e-6))) if dur_b_b > 0.0 else None
+        intro_bars_n = min(scan_intro_bars, dur_b_bars) if dur_b_bars is not None else scan_intro_bars
         ov_bars = max(0, int(round(ov_b / 4.0)))
+        ov_in_bars_n = min(ov_bars, dur_b_bars) if (dur_b_bars is not None and ov_bars > 0) else ov_bars
+        total_in_bars_n = max(intro_bars_n, ov_in_bars_n)
+        all_in_bars = _measure_bar_band_profile(pb, ss_b, bpm_b, total_in_bars_n)
+        in_bars = all_in_bars[:intro_bars_n]
+        in_ov_bars = all_in_bars[:ov_in_bars_n] if ov_in_bars_n > 0 else []
+
         out_ov_bars: list[dict] = []
         if ov_bars > 0:
             out_start_s = ss_a + max(0.0, dur_a_b - ov_bars * 4.0) * (60.0 / bpm_a)
             out_ov_bars = _measure_bar_band_profile(pa, out_start_s, bpm_a, ov_bars)
 
-        # 1. Delayed incoming dramatic drop detection (bars 1..scan_intro_bars-1 after entry).
+        # 1. Delayed incoming dramatic drop detection (bars 1..intro_bars_n-1 within selected slot).
         delayed_drop: dict | None = None
         if len(in_bars) >= 2:
             best_score = 0.0
@@ -3585,7 +3597,7 @@ def audit_transition_structure(
                             "bar_sub_dbfs": cur_sub,
                         }
 
-        # 2. Outgoing late-overlap energy surge detection (second half of overlap surges while incoming is quiet).
+        # 2. Outgoing late-overlap energy surge detection (uses full incoming overlap profile).
         outgoing_late_surge_flag = False
         outgoing_surge_delta_db = 0.0
         if len(out_ov_bars) >= 4:
@@ -3593,19 +3605,19 @@ def audit_transition_structure(
             early_out = float(np.mean([r["all_dbfs"] for r in out_ov_bars[:half]]))
             late_peak_out = max(r["all_dbfs"] for r in out_ov_bars[half:])
             outgoing_surge_delta_db = round(late_peak_out - early_out, 2)
-            in_ov_slice = in_bars[: len(out_ov_bars)]
+            in_ov_slice = in_ov_bars[: len(out_ov_bars)]
             in_mean = float(np.mean([r["all_dbfs"] for r in in_ov_slice])) if in_ov_slice else -120.0
             if outgoing_surge_delta_db >= outgoing_surge_db and (late_peak_out - in_mean) >= 2.0:
                 outgoing_late_surge_flag = True
 
-        # 3. Simultaneous upper-register (>5 kHz) hat/cymbal competition across overlap.
+        # 3. Simultaneous upper-register (>5 kHz) hat/cymbal competition across the full overlap.
         upper_comp_flag = False
         out_hi_med: float | None = None
         in_hi_med: float | None = None
-        if ov_bars > 0 and out_ov_bars and in_bars:
-            n_cmp = min(len(out_ov_bars), len(in_bars))
+        if ov_bars > 0 and out_ov_bars and in_ov_bars:
+            n_cmp = min(len(out_ov_bars), len(in_ov_bars))
             out_hi_med = round(float(np.median([r["hi_dbfs"] for r in out_ov_bars[:n_cmp]])), 2)
-            in_hi_med = round(float(np.median([r["hi_dbfs"] for r in in_bars[:n_cmp]])), 2)
+            in_hi_med = round(float(np.median([r["hi_dbfs"] for r in in_ov_bars[:n_cmp]])), 2)
             if (
                 min(out_hi_med, in_hi_med) >= upper_hi_min_dbfs
                 and abs(out_hi_med - in_hi_med) <= upper_hi_max_diff_db
