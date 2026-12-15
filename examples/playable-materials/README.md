@@ -77,5 +77,5 @@ parent take; the sample-trigger package does not replay those events. Approval
 never deletes them. The recipe does not approve losses automatically.
 
 Replay the new package through the same instrument. Record native checks,
-actual playing, and the musician's listening decision separately. A successful
+actual playing, and the music maker's listening decision separately. A successful
 Python run closes only offline preparation.

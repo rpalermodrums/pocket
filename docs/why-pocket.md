@@ -1,11 +1,13 @@
 # Why Pocket
 
-> **In brief.** Pocket is a local, open-source, genre-agnostic toolkit for
-> music makers and their AI agents. It exists because most music software hides
-> time conversions, overwrites prior work, blurs facts with guesses and traps
-> musical ideas inside monolithic apps. Pocket breaks that apart into small,
-> inspectable tools built on one portable evidence backbone ([AURAL](aural.md)),
-> so you decide what to make — and never lose track of what changed or why.
+> **In brief.** Pocket is an ever-evolving, open-source, genre-agnostic suite
+> of tools built to give music makers superpowers — leveling you up to produce
+> incredible music on a computer while staying in flow. Most music software
+> hides time conversions, overwrites prior work, blurs facts with guesses and
+> traps musical ideas inside monolithic apps. Pocket breaks that apart into
+> small, inspectable tools for you and your AI agents on one portable evidence
+> backbone ([AURAL](aural.md)), so you stay in creative motion without losing
+> track of what changed or why.
 
 The rest of these guides focus on the **how** — commands, inputs, profiles and
 examples. This page covers the **why**, the **what** and the **who**.
@@ -110,6 +112,9 @@ play a traditional instrument:
   evidence kinds in plain language.
 - [Architecture](architecture.md) — see the four-layer ecosystem and evidence
   flow diagrams.
+- [Ecosystem & interactive map](ecosystem.md) — explore the zoomable signal
+  schematics, playable Web Audio labs and [companion suites](ecosystem-companions.md)
+  (**Pocket-Apps**, **Amadeus**, **Barry**, **Kiln** and **DSP-Lab**).
 - [What AURAL is](aural.md) — explore the portable SQLite backbone underneath
   the toolkit.
 - [Use Pocket with an agent](agents.md) — connect an MCP-capable AI assistant.

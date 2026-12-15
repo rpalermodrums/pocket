@@ -117,17 +117,19 @@ and `capabilities_list` always take precedence over roadmap notes.
 
 ## Where it's heading
 
-Pocket isn't exclusive to any one genre, instrument or DAW. It's a toolkit for
-music in general, spanning practice, analysis, transcription, composition and
-performance.
+Pocket isn't built around a single destination use case, genre, instrument or
+DAW. It's an ever-evolving, genre-agnostic suite of tools for making music —
+spanning analysis, transcription, sound and stem work, composition, practice,
+arrangement and performance.
 
-After version 1, the aim is a responsive, living "band in a box": a practice
-partner that follows the form, comps, trades and adjusts to the music maker in
-real time. That work needs real-time design, recovery when things go wrong,
-genuine musical interaction and careful listening evaluation. Offline evidence,
-synthetic tests and saved projects can't establish those abilities. There is no
-announced date, no promise of universal DAW support and no plan for automatic
-musical judgment.
+The aim is to give music makers superpowers and level them up to produce
+incredible music on a computer while staying in flow: removing the friction,
+guesswork and bookkeeping that pull you out of the music, while keeping every
+time conversion explicit, every experiment reversible and every creative choice
+yours. Each new capability still has to earn its place through real design,
+honest evidence and careful listening evaluation; offline checks, synthetic
+tests and saved projects never stand in for musical judgment, and there is no
+promise of universal DAW support or automatic taste.
 
 ## Evidence you can inspect
 

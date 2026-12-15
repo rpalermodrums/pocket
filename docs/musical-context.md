@@ -8,12 +8,13 @@
 > **Reach for it when** you want to try a passage two ways, loop a section for
 > practice, or pin down exactly where a cue falls the second time around.
 
-This is the foundation for Pocket's longer-term aim of a practice partner that
-listens, follows the form and responds (see [status and direction](status.md)).
-Today it binds retained recordings, symbolic material, declared clocks,
-internal musical anchors and individual occurrences into an immutable
-**context**. It does not accompany a player or infer musical meaning. If the
-vocabulary is new, [key ideas](concepts.md) explains it, and
+It gives you a fast, non-destructive way to work through musical passages on a
+computer while staying in flow — without opening a full DAW or losing track of
+how alternatives relate (see [status and direction](status.md)). It binds
+retained recordings, symbolic material, declared clocks, internal musical
+anchors and individual occurrences into an immutable **context**. It does not
+run a live performance engine or infer musical meaning. If the vocabulary is
+new, [key ideas](concepts.md) explains it, and
 [your first experiment](getting-started.md) runs the whole path in a few
 minutes.
 
@@ -200,7 +201,7 @@ DOUBLE WAV is an evidence format, and not every browser can play it. Use
 [declared browser previews](#declared-browser-previews)).
 
 This profile does not mix overlapping layers, transpose, stretch, generate a
-count-in, infer meter, or accompany a player in real time. Existing symbolic tools
+count-in, infer meter, or run live real-time playback. Existing symbolic tools
 remain composable through material references. Those additions need their own
 capability profiles and evidence rather than broader claims attached to this one.
 

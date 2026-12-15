@@ -9,7 +9,7 @@
   mobile.addEventListener('change', event => { navigation.open = !event.matches; });
 
   // Wide tables scroll inside their own focusable region.
-  document.querySelectorAll('article table').forEach(table => {
+  document.querySelectorAll('article table:not(.eco-studio table)').forEach(table => {
     const wrapper = document.createElement('div');
     wrapper.className = 'table-scroll'; wrapper.tabIndex = 0;
     wrapper.setAttribute('role', 'region'); wrapper.setAttribute('aria-label', 'Scrollable table');
@@ -20,7 +20,7 @@
   const announce = document.createElement('p');
   announce.className = 'visually-hidden'; announce.setAttribute('role', 'status'); announce.setAttribute('aria-live', 'polite');
   document.body.append(announce);
-  document.querySelectorAll('article pre').forEach(pre => {
+  document.querySelectorAll('article pre:not(.eco-studio pre)').forEach(pre => {
     const code = pre.querySelector('code');
     if (!code || !navigator.clipboard) return;
     const frame = document.createElement('div');
@@ -120,7 +120,7 @@
         const hits = terms.reduce((sum, term) => sum + count(doc.haystack, term), 0);
         const density = Math.min(4 * hits / Math.sqrt(1 + doc.haystack.length / 300), 12);
         const phrase = terms.length > 1 && doc.haystack.includes(query) ? 10 : 0;
-        const start = /^docs\/(why-pocket|concepts|getting-started|agents|aural|architecture)\//.test(doc.location) ? 4 : 0;
+        const start = /^docs\/(why-pocket|concepts|getting-started|agents|aural|architecture|ecosystem|ecosystem-companions)\//.test(doc.location) ? 4 : 0;
         return { doc, score: inTitle * 12 + density + phrase + start + (doc.location.includes('#') ? 1 : 0) };
       });
       // A matching section is more useful than its whole page, unless the page title itself matches.
@@ -150,4 +150,9 @@
       status.textContent = 'Search could not load. Browse the guides, or type again to retry.';
     }
   });
+
+  // Interactive ecosystem studio loads only on the Ecosystem page.
+  if (document.getElementById('ecosystem-studio')) {
+    import(new URL('assets/ecosystem-studio.mjs', root));
+  }
 })();

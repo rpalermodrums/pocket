@@ -143,12 +143,13 @@ out of Git.
 
 ## Where it's heading
 
-Pocket isn't exclusive to any one genre, instrument or DAW. After version 1,
-the aim is a responsive, living "band in a box": a practice partner that
-follows the form, comps, trades and adjusts to you in real time. That needs
-its own real-time and musical evaluation.
+Pocket isn't built around a single use case, genre, instrument or DAW. The
+longer-term aim is an ever-evolving, genre-agnostic suite of tools that gives
+music makers superpowers — leveling you up to produce incredible music on a
+computer while staying in flow. New tools and micro-apps earn their place one
+verified capability and honest musical evaluation at a time;
 [Status and direction](docs/status.md) separates what exists today from what's
-planned.
+next.
 
 ## Project
 

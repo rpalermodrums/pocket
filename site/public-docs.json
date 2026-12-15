@@ -66,6 +66,14 @@
       "target": "docs/dsp-adapters.md"
     },
     {
+      "source": "docs/ecosystem.md",
+      "target": "docs/ecosystem.md"
+    },
+    {
+      "source": "docs/ecosystem-companions.md",
+      "target": "docs/ecosystem-companions.md"
+    },
+    {
       "source": "docs/feedback.md",
       "target": "docs/feedback.md"
     },
@@ -254,6 +262,14 @@
       "target": "assets/evidence-flow.svg"
     },
     {
+      "source": "assets/ecosystem-studio.mjs",
+      "target": "assets/ecosystem-studio.mjs"
+    },
+    {
+      "source": "assets/musical-ecosystem-architecture-atlas.pdf",
+      "target": "assets/musical-ecosystem-architecture-atlas.pdf"
+    },
+    {
       "source": "assets/social-card.png",
       "target": "assets/social-card.png"
     },
@@ -311,6 +327,16 @@
         },
         {
           "Scores, passages & bridges": "docs/aural-scores-and-bridges.md"
+        }
+      ]
+    },
+    {
+      "Ecosystem": [
+        {
+          "Ecosystem & interactive map": "docs/ecosystem.md"
+        },
+        {
+          "Companion suites": "docs/ecosystem-companions.md"
         }
       ]
     },

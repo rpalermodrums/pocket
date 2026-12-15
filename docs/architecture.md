@@ -8,12 +8,18 @@
 > are built and usable locally, alongside Pocket's two built-in loopback pages
 > and `--app-dir` / `--apps-dir` micro-app mounting.
 
-Pocket's goal is a genre-agnostic toolkit for music makers and their AI agents
-across analysis, transcription, practice, composition and performance. Every
-boundary below follows one rule: **a musical decision should rest on evidence
-you can inspect, and every experiment should be reversible.** For the broader
-motivation, read [Why Pocket](why-pocket.md); for everyday vocabulary, read
-[Key ideas](concepts.md).
+Pocket's goal is an ever-evolving, genre-agnostic suite of tools that gives
+music makers and their AI agents superpowers — leveling you up to produce
+incredible music on a computer while staying in flow across analysis,
+transcription, sound and stem work, composition, practice, arrangement and
+performance. Every boundary below follows one rule: **a musical decision should
+rest on evidence you can inspect, and every experiment should be reversible.**
+For the broader motivation, read [Why Pocket](why-pocket.md); for everyday
+vocabulary, read [Key ideas](concepts.md); and for how Pocket connects with the
+wider seven-part musical ecosystem (**Pocket-Apps**, **Amadeus**, **Barry**,
+**Kiln** and **DSP-Lab**), explore the
+[Ecosystem & interactive map](ecosystem.md) and
+[Companion suites](ecosystem-companions.md).
 
 ## The four-layer ecosystem
 
@@ -161,10 +167,43 @@ Pocket stands on a lean core plus explicitly opt-in tools:
 Core tests generate their own synthetic audio and MIDI fixtures at runtime.
 Third-party recordings and model weights are never committed to Git.
 
+## Connecting to the wider musical ecosystem
+
+Pocket's four layers anchor the evidence-and-gateway half of a broader
+seven-part open musical ecosystem. Rather than coupling everything into a single
+monolith, **AURAL + Pocket + Clasp + Pocket-Apps** connect to three specialized
+synthesis, DSP and music-theory suites across open, zero-coupling file seams
+(Standard MIDI, MIDI 2.0, MPE, MusicXML 4.0, ABC notation, rational-time chord
+progressions, PCM WAV stems, `.sfz` v2 kits and `.aural` SQLite editions):
+
+- **[Pocket-Apps](ecosystem-companions.md#pocket-apps-six-focused-browser-workbenches-over-clasp):**
+  Six focused zero-build browser micro-applications (`aural-lens`,
+  `harmony-bench`, `stem-bench`, `pad-kit`, `explorer` and `audio-check`)
+  mounted on `127.0.0.1` via `pocket clasp --apps-dir` (`MIT`).
+- **[Amadeus](ecosystem-companions.md#amadeus-algebraic-music-theory-and-four-century-score-engine):**
+  Exact `SL₂(ℤ)` algebraic pitch, harmony, counterpoint, xenharmonics and
+  four-century score intelligence across Rust, WebAssembly, Python and DAW
+  MIDI-FX (`MIT OR Apache-2.0`).
+- **[Barry](ecosystem-companions.md#barry-barry-harris-sixth-diminished-geometry-and-live-jam-studios):**
+  Formalized Barry Harris sixth-diminished and `Q₄` harmonic geometry plus 16
+  offline-PWA Web MIDI improvisation studios built cleanly atop `amadeus-core`
+  (`MIT OR Apache-2.0`).
+- **[Kiln](ecosystem-companions.md#kiln-zero-sample-physical-sound-design-and-closed-loop-evaluation):**
+  Zero-sample physical, waveguide, modal and formant synthesis, Multi-Resolution
+  STFT evaluation and CMA-ES patch matching (`MIT`).
+- **[DSP-Lab](ecosystem-companions.md#dsp-lab-real-time-c20rust-floor-and-glass-box-qualification):**
+  Twin zero-allocation real-time C++20 and Rust audio engines, zero-drift
+  dual-clock transport, offline precision DSP kernels and glass-box DAW
+  qualification fixtures.
+
+Explore every node, signal wire and playable browser lab in the
+[Ecosystem & interactive map](ecosystem.md), or read the deep-dive guide to all
+seven pillars in [Companion suites](ecosystem-companions.md).
+
 ## Evolving the architecture
 
-Every new capability is judged by whether it helps a music maker make a better
-decision or removes repeated work without blurring evidence boundaries. See
-[Status and direction](status.md) and [What's supported](midi-capabilities.md)
-for what exists today, what is narrowly qualified inside Ableton Live, and what
-remains ahead.
+Every new capability is judged by whether it gives a music maker stronger
+creative leverage in flow — helping you hear, shape or decide something faster
+without blurring evidence boundaries. See [Status and direction](status.md) and
+[What's supported](midi-capabilities.md) for what exists today, what is
+narrowly qualified inside Ableton Live, and what remains ahead.

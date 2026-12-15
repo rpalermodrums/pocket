@@ -5,12 +5,14 @@ description: Use Pocket's music tools through MCP, the pocket CLI or Python. Use
 
 # Pocket
 
-Pocket is a toolkit of small, exact musical operations called providers. Each
-one is an MCP tool (underscores, such as `context_resolve`), a CLI command
-(hyphens, such as `pocket context-resolve --spec args.json`) and a Python
-function in `pocket_music`. All three share one implementation and take the
-same JSON argument object. [Key ideas](../../docs/concepts.md) defines the
-vocabulary used here.
+Pocket is an ever-evolving, genre-agnostic toolkit of small, exact musical
+operations called providers — built to give music makers and their AI agents
+superpowers to produce music on a computer while staying in flow. Each provider
+is an MCP tool (underscores, such as `context_resolve`), a CLI command
+(hyphens, such as `pocket context-resolve --spec args.json`), a Python function
+in `pocket_music`, and a local loopback endpoint over [Clasp](../../docs/clasp.md).
+All four share one implementation and take the same JSON argument object.
+[Key ideas](../../docs/concepts.md) defines the vocabulary used here.
 
 ## Start here
 
@@ -121,7 +123,7 @@ service; [Clasp](../../docs/clasp.md) serves local micro-apps strictly on
 
 The [synthetic demo](../../examples/practice_context.py) exercises the complete
 file-only path. It does not qualify acoustic musical usefulness, native behavior
-or real-time accompaniment. Discover installed operations through `capabilities_list`.
+or live real-time performance. Discover installed operations through `capabilities_list`.
 
 For a real recording, the [reference exercise](../../examples/exercise_practice_recording.py)
 uses explicit twenty-second captures and declared A/B boundary probes. Retain
