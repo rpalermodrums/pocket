@@ -8,12 +8,13 @@
 > **Reach for it when** you want to try a passage two ways, loop a section for
 > practice, or pin down exactly where a cue falls the second time around.
 
-This is the foundation for Pocket's longer-term aim of a practice partner that
-listens, follows the form and responds (see [status and direction](status.md)).
-Today it binds retained recordings, symbolic material, declared clocks,
-internal musical anchors and individual occurrences into an immutable
-**context**. It does not accompany a player or infer musical meaning. If the
-vocabulary is new, [key ideas](concepts.md) explains it, and
+It gives you a fast, non-destructive way to work through musical passages on a
+computer while staying in flow — without opening a full DAW or losing track of
+how alternatives relate (see [status and direction](status.md)). It binds
+retained recordings, symbolic material, declared clocks, internal musical
+anchors and individual occurrences into an immutable **context**. It does not
+run a live performance engine or infer musical meaning. If the vocabulary is
+new, [key ideas](concepts.md) explains it, and
 [your first experiment](getting-started.md) runs the whole path in a few
 minutes.
 
@@ -86,10 +87,10 @@ remains an interpretation.
 
 The providers are lazy root exports from `pocket_music`. MCP uses the same
 underscore names. CLI uses hyphens and accepts the same argument object through
-`--spec path.json`. The existing `PUBLIC_CAPABILITIES` registry registers all three
-surfaces; there is no HTTP API for these providers. The loopback
-[practice review page](practice-review.md) is a separate local browser interface
-that calls them.
+`--spec path.json`. The existing `PUBLIC_CAPABILITIES` registry registers Python,
+CLI, MCP and the loopback-only [Clasp](clasp.md) gateway (`127.0.0.1`); Pocket
+has no remote HTTP service. The loopback [practice review page](practice-review.md)
+is a separate local browser interface that calls them.
 
 After you update Pocket, restart any running MCP server so it registers new
 providers. An editable installation picks up Python and CLI changes immediately.
@@ -200,7 +201,7 @@ DOUBLE WAV is an evidence format, and not every browser can play it. Use
 [declared browser previews](#declared-browser-previews)).
 
 This profile does not mix overlapping layers, transpose, stretch, generate a
-count-in, infer meter, or accompany a player in real time. Existing symbolic tools
+count-in, infer meter, or run live real-time playback. Existing symbolic tools
 remain composable through material references. Those additions need their own
 capability profiles and evidence rather than broader claims attached to this one.
 
@@ -339,7 +340,7 @@ beat after B's first frame.
 
 The example records no report and touches no DAW. It establishes mappings, locks
 and exact samples for synthetic clicks. It does not establish whether landing on
-bar one is musically better for any real passage: that needs a musician's chosen
+bar one is musically better for any real passage: that needs a music maker's chosen
 passage, where they hear bar one, and their own saved report.
 
 ## Retrieve scoped reports

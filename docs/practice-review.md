@@ -17,8 +17,9 @@ file browser or editor.
 ## Start it
 
 You need an existing store and a comparison made with `practice_compare`,
-`practice_compare_revisions` or `practice_compare_processed`. Save the comparison
-receipt (or its bare handle) as JSON, then run:
+`practice_compare_revisions`, `practice_compare_processed` or
+`midi_reference_compare`. Save the comparison receipt (or its bare handle) as
+JSON, then run:
 
 ```sh
 pocket practice-review --store-root /path/to/store \
@@ -80,9 +81,14 @@ refuses to load rather than count it. The artifacts themselves live in the store
    kept in the store for inspection and a later attempt uses a new request ID.
 3. Play it with the browser's controls. Nothing plays automatically. Mark the
    interval you actually heard with **Start at playhead** / **End at playhead**
-   (`[` and `]`), or type seconds. The page always shows the integer frames that
-   will be saved. **Play this interval** (`P`) replays that span and stops within
-   a display frame (about 20 ms) of its end; pausing, seeking or ordinary playback
+   (`[` and `]`), or type seconds. If you listened from the beginning to the end,
+   **Whole preview** marks the first frame to the last in one step. Nothing is
+   marked until you choose. The page always shows the integer frames that will be
+   saved, draws the marked span as a bar against the whole preview, and says what
+   it leaves out ("Leaves out the first 0:05.843 of the preview"). Pressing **Start
+   at playhead** after pausing partway marks from that point, not from the
+   beginning. **Play this interval** (`P`) replays that span and stops within a
+   display frame (about 20 ms) of its end; pausing, seeking or ordinary playback
    cancels it.
 4. Enter your name and what you heard, optionally choose an existing decision
    (keep, revise, reject, no addition), and tick **I listened to this interval of
@@ -111,9 +117,12 @@ Switching keeps the playhead position only when the comparison itself proves
 that the same output frame is the same musical position:
 
 - a processed comparison (join envelopes of one exact baseline), whose members
-  share identical timing and frame counts; or
+  share identical timing and frame counts;
 - a revision comparison whose explicit occurrence correspondence pairs every
-  occurrence at identical output frames.
+  occurrence at identical output frames; or
+- a MIDI reference synthesis comparison (`midi_reference_compare`), whose
+  deterministic renders share identical sample rate and frame counts (reference
+  synthesis is not source PCM or production audio).
 
 Otherwise, including ordinary same-context comparisons, each item keeps its own
 position and the page says so instead of implying an aligned A/B.

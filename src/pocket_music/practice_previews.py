@@ -40,7 +40,7 @@ AUDIO_SCHEMA = "pocket.practice-preview-audio/v1"
 PROFILE = "browser-pcm16-original-rate/v1"
 IMPLEMENTATION = "pocket.practice-preview/v1"
 ENVELOPE_SCHEMA = "pocket.practice-envelope/v1"
-PARENT_SCHEMAS = (RENDER_SCHEMA, ENVELOPE_SCHEMA)
+PARENT_SCHEMAS = (RENDER_SCHEMA, ENVELOPE_SCHEMA, "pocket.midi-reference-render/v1")
 FULL_SCALE = 32768
 # Rates whose PCM16 WAV bytes are qualified against a browser decoder. Other
 # rates are refused rather than resampled.

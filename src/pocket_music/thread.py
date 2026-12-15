@@ -14,6 +14,7 @@ from .errors import PocketError
 from .timing import TempoMap, finite, warp_coordinate
 
 SCHEMA = 'pocket.set-map/v1'
+ALS_INTEGRITY_SCHEMA = 'pocket.als-integrity/v1'
 STOCK_STRUCTURAL = frozenset({'Eq8', 'StereoGain', 'Operator', 'Drift', 'Reverb',
                               'Delay', 'AutoFilter', 'Compressor2', 'Limiter',
                               'Gate', 'Saturator', 'AudioEffectGroupDevice',
@@ -501,3 +502,696 @@ def inspect_set(path: str | Path, *, hash_sources: bool = False) -> dict:
         raise PocketError(f'Saved set became unavailable during inspection: {error}') from error
     result['source_stability'] = 'Set device/inode/size/mtime unchanged during inspection; set hash binds the read bytes.'
     return result
+
+
+def _eval_tempo_points(pts: list[tuple[float, float]], beat: float) -> float:
+    if not pts:
+        return 0.0
+    if beat <= pts[0][0]:
+        return pts[0][1]
+    for idx in range(len(pts) - 1):
+        b0, v0 = pts[idx]
+        b1, v1 = pts[idx + 1]
+        if beat <= b1:
+            if b1 <= b0:
+                return v1
+            return v0 + (v1 - v0) * ((beat - b0) / (b1 - b0))
+    return pts[-1][1]
+
+
+def validate_als_integrity(
+    path: str | Path,
+    *,
+    check_media: bool = True,
+    check_project_cfg: bool = True,
+    check_overlaps: bool = True,
+    check_tempo_drift: bool = True,
+    check_envelopes: bool = True,
+    check_sample_volume: bool = True,
+    check_solo_filter_drift: bool = True,
+    strict_devices: bool = True,
+    strict_solo_filters: bool = False,
+    min_pointee_headroom: int = 5000,
+    tempo_drift_tolerance_bpm: float = 0.05,
+    solo_hpf_warn_hz: float = 65.0,
+    solo_lpf_warn_hz: float = 12000.0,
+    solo_filter_min_beats: float = 48.0,
+    solo_filter_edge_pad_beats: float = 32.0,
+) -> dict:
+    """Validate Live 12 structural integrity gates (XML containers, list IDs, Pointee headroom,
+    media, overlaps, envelope monotonicity/finiteness, clip SampleVolume bounds, and leaked
+    solo-body EQ8 HPF/LPF filter ramps).
+
+    Read-only structural verification. Never modifies the saved .als file or media.
+    """
+    if not isinstance(check_media, bool) or not isinstance(check_project_cfg, bool):
+        raise PocketError('check_media and check_project_cfg must be booleans')
+    if (
+        not isinstance(check_overlaps, bool)
+        or not isinstance(check_tempo_drift, bool)
+        or not isinstance(check_envelopes, bool)
+        or not isinstance(check_sample_volume, bool)
+        or not isinstance(check_solo_filter_drift, bool)
+        or not isinstance(strict_devices, bool)
+        or not isinstance(strict_solo_filters, bool)
+    ):
+        raise PocketError(
+            'check_overlaps, check_tempo_drift, check_envelopes, check_sample_volume, check_solo_filter_drift, strict_devices and strict_solo_filters must be booleans'
+        )
+    if isinstance(min_pointee_headroom, bool) or not isinstance(min_pointee_headroom, int) or min_pointee_headroom < 0:
+        raise PocketError('min_pointee_headroom must be an integer >= 0')
+    tol_bpm = finite(tempo_drift_tolerance_bpm, 'tempo_drift_tolerance_bpm')
+    if tol_bpm < 0:
+        raise PocketError('tempo_drift_tolerance_bpm must be >= 0')
+    hpf_warn_hz = finite(solo_hpf_warn_hz, 'solo_hpf_warn_hz')
+    lpf_warn_hz = finite(solo_lpf_warn_hz, 'solo_lpf_warn_hz')
+    min_solo_b = finite(solo_filter_min_beats, 'solo_filter_min_beats')
+    edge_pad_b = finite(solo_filter_edge_pad_beats, 'solo_filter_edge_pad_beats')
+    if hpf_warn_hz <= 0 or lpf_warn_hz <= 0 or min_solo_b <= 0 or edge_pad_b < 0:
+        raise PocketError('solo filter drift thresholds must be positive (edge_pad >= 0)')
+
+    set_path = Path(path).expanduser().resolve()
+    try:
+        payload = set_path.read_bytes()
+        xml = gzip.decompress(payload) if payload[:2] == b'\x1f\x8b' else payload
+        if b'<!DOCTYPE' in xml.upper() or b'<!ENTITY' in xml.upper():
+            raise PocketError('XML entity declarations are not supported')
+        root = ET.fromstring(xml)
+    except (OSError, EOFError, zlib.error, ET.ParseError) as error:
+        raise PocketError(f'Cannot read saved Ableton set: {error}') from error
+    song = root.find('LiveSet')
+    if root.tag != 'Ableton' or song is None:
+        raise PocketError('Expected an Ableton document containing LiveSet')
+
+    als_sha256 = hashlib.sha256(payload).hexdigest()
+    proj_dir = set_path.parent
+    errors: list[dict] = []
+    warnings: list[dict] = []
+
+    # Gate 1: Zero Value="..." attributes on non-leaf XML container tags.
+    non_leaf_tags = [node.tag for node in root.iter() if 'Value' in node.attrib and len(node) > 0]
+    gate1_ok = len(non_leaf_tags) == 0
+    if not gate1_ok:
+        errors.append({
+            'gate': 'gate1_non_leaf_value',
+            'count': len(non_leaf_tags),
+            'examples': dict(Counter(non_leaf_tags).most_common(10)),
+            'message': 'Non-leaf container XML elements carry a Value attribute (corrupts Live 12 load)',
+        })
+
+    # Gate 2: Unique sibling Id attributes anywhere, plus contiguous <Devices> IDs (0, 1, 2, ...).
+    duplicate_sibling_ids: list[dict] = []
+    device_seq_errors: list[dict] = []
+
+    def _walk_ids(node: ET.Element, xpath: str = '') -> None:
+        cids = [ch.attrib['Id'] for ch in node if 'Id' in ch.attrib]
+        if len(cids) != len(set(cids)):
+            dups = sorted(k for k, count in Counter(cids).items() if count > 1)
+            duplicate_sibling_ids.append({'path': xpath or node.tag, 'duplicate_ids': dups})
+        if node.tag == 'Devices' and len(node) > 0:
+            parsed: list[int] = []
+            missing_or_bad = False
+            for ch in node:
+                raw_id = ch.attrib.get('Id')
+                if raw_id is None:
+                    device_seq_errors.append({'path': xpath or node.tag, 'detail': f'device {ch.tag} missing Id'})
+                    missing_or_bad = True
+                else:
+                    try:
+                        parsed.append(int(raw_id))
+                    except ValueError:
+                        device_seq_errors.append({'path': xpath or node.tag, 'detail': f'non-integer Id {raw_id!r}'})
+                        missing_or_bad = True
+            if not missing_or_bad:
+                expected = list(range(len(parsed)))
+                if parsed != expected:
+                    device_seq_errors.append({
+                        'path': xpath or node.tag,
+                        'found': parsed,
+                        'expected': expected,
+                    })
+        for ch in node:
+            _walk_ids(ch, f'{xpath}/{ch.tag}' if xpath else ch.tag)
+
+    _walk_ids(root)
+    gate2_list_ok = len(duplicate_sibling_ids) == 0
+    if not gate2_list_ok:
+        errors.append({
+            'gate': 'gate2_duplicate_sibling_ids',
+            'count': len(duplicate_sibling_ids),
+            'examples': duplicate_sibling_ids[:10],
+            'message': 'Duplicate sibling Id attributes detected (triggers Live 12 Non-unique list ids error)',
+        })
+    gate2_devices_ok = len(device_seq_errors) == 0
+    if not gate2_devices_ok:
+        entry = {
+            'gate': 'gate2_contiguous_devices',
+            'count': len(device_seq_errors),
+            'examples': device_seq_errors[:10],
+            'message': 'Device chain <Devices> IDs are not contiguous 0..N-1',
+        }
+        if strict_devices:
+            errors.append(entry)
+        else:
+            warnings.append(entry)
+
+    # Gate 3: Global union of Pointee, *Target, ModulationSource IDs, orphan envelopes, NextPointeeId headroom.
+    pt_union: dict[str, list[str]] = defaultdict(list)
+    max_any_id = 0
+    for el in root.iter():
+        raw_id = el.attrib.get('Id')
+        if raw_id is not None:
+            try:
+                iv = int(raw_id)
+                if iv > max_any_id:
+                    max_any_id = iv
+            except ValueError:
+                pass
+            if el.tag == 'Pointee' or el.tag.endswith('Target') or el.tag == 'ModulationSource':
+                pt_union[raw_id].append(el.tag)
+    pt_dups = {k: v for k, v in pt_union.items() if len(v) > 1}
+    if pt_dups:
+        errors.append({
+            'gate': 'gate3_duplicate_pointee_ids',
+            'count': len(pt_dups),
+            'examples': dict(list(pt_dups.items())[:10]),
+            'message': 'Duplicate global Pointee/*Target/ModulationSource IDs (triggers Live 12 repair dialog)',
+        })
+
+    orphan_targets = [
+        p.attrib.get('Value')
+        for p in root.findall('.//AutomationEnvelope/EnvelopeTarget/PointeeId')
+        if p.attrib.get('Value') not in pt_union
+    ]
+    if orphan_targets:
+        errors.append({
+            'gate': 'gate3_orphan_envelope_targets',
+            'count': len(orphan_targets),
+            'examples': orphan_targets[:10],
+            'message': 'AutomationEnvelope references PointeeId absent from global target table',
+        })
+
+    np_el = song.find('NextPointeeId')
+    next_pointee_id: int | None = None
+    next_pointee_ok = False
+    if np_el is None or 'Value' not in np_el.attrib:
+        errors.append({
+            'gate': 'gate3_next_pointee_headroom',
+            'max_any_id': max_any_id,
+            'next_pointee_id': None,
+            'min_required': max_any_id + min_pointee_headroom + 1,
+            'message': 'Missing LiveSet/NextPointeeId element',
+        })
+    else:
+        try:
+            next_pointee_id = int(np_el.attrib['Value'])
+        except ValueError:
+            next_pointee_id = None
+        if next_pointee_id is None or next_pointee_id <= max_any_id + min_pointee_headroom:
+            errors.append({
+                'gate': 'gate3_next_pointee_headroom',
+                'max_any_id': max_any_id,
+                'next_pointee_id': next_pointee_id,
+                'min_required': max_any_id + min_pointee_headroom + 1,
+                'message': f'LiveSet/NextPointeeId ({next_pointee_id}) must exceed max_any_id ({max_any_id}) + {min_pointee_headroom}',
+            })
+        else:
+            next_pointee_ok = True
+
+    # Gate 4a: Ableton Project Info/Project8_1.cfg presence.
+    cfg_path = proj_dir / 'Ableton Project Info' / 'Project8_1.cfg'
+    project_cfg_present = cfg_path.is_file()
+    if check_project_cfg and not project_cfg_present:
+        errors.append({
+            'gate': 'gate4_project_cfg',
+            'expected_path': str(cfg_path),
+            'message': 'Missing Ableton Project Info/Project8_1.cfg (Live may fail relative sample resolution)',
+        })
+
+    # Gate 4b: Referenced SampleRef/FileRef media files exist and are non-empty.
+    referenced_samples = 0
+    missing_samples: list[str] = []
+    if check_media:
+        for fref in root.findall('.//SampleRef/FileRef'):
+            rel_el = fref.find('./RelativePath')
+            path_el = fref.find('./Path')
+            rel_s = rel_el.attrib.get('Value', '') if rel_el is not None else ''
+            abs_s = path_el.attrib.get('Value', '') if path_el is not None else ''
+            if not rel_s and not abs_s:
+                continue
+            referenced_samples += 1
+            cand_rel = (proj_dir / rel_s) if rel_s else None
+            cand_abs = Path(abs_s) if abs_s else None
+            ok = False
+            if cand_rel is not None and cand_rel.is_file() and cand_rel.stat().st_size > 0:
+                ok = True
+            elif cand_abs is not None and cand_abs.is_file() and cand_abs.stat().st_size > 0:
+                ok = True
+            if not ok:
+                missing_samples.append(rel_s or abs_s)
+        if missing_samples:
+            errors.append({
+                'gate': 'gate4_media_files',
+                'referenced_count': referenced_samples,
+                'missing_count': len(missing_samples),
+                'examples': missing_samples[:10],
+                'message': 'One or more referenced sample files are missing or zero-length',
+            })
+
+    # Gate 4c: Same-track arrangement clip overlaps & Gate 4d: BPM drift inside deck overlaps.
+    same_track_overlaps: list[dict] = []
+    deck_clips: list[tuple[str, float, float, str]] = []
+    audio_tracks = song.findall('Tracks/AudioTrack')
+    for idx, tr in enumerate(audio_tracks):
+        tname = _value(tr, 'Name/EffectiveName', _value(tr, 'Name/UserName', f'Track{idx + 1}'))
+        clips_on_track: list[tuple[float, float, str]] = []
+        for clip in tr.findall('./DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events/AudioClip'):
+            cs = _value(clip, 'CurrentStart')
+            ce = _value(clip, 'CurrentEnd')
+            if cs is None or ce is None:
+                continue
+            s_val, e_val = float(cs), float(ce)
+            cname = str(_value(clip, 'Name', '?'))
+            clips_on_track.append((s_val, e_val, cname))
+        clips_on_track.sort(key=lambda item: (item[0], item[1]))
+        if check_overlaps:
+            for prev_clip, next_clip in zip(clips_on_track, clips_on_track[1:]):
+                if prev_clip[1] > next_clip[0] + 1e-4:
+                    same_track_overlaps.append({
+                        'track': str(tname),
+                        'clip_a': prev_clip[2],
+                        'clip_a_end_beat': round(prev_clip[1], 6),
+                        'clip_b': next_clip[2],
+                        'clip_b_start_beat': round(next_clip[0], 6),
+                    })
+        is_deck = idx < 2 or any(k in str(tname).lower() for k in ('deck', 'club', 'main', 'turntable'))
+        if is_deck:
+            for s_val, e_val, cname in clips_on_track:
+                deck_clips.append((str(tname), s_val, e_val, cname))
+
+    if check_overlaps and same_track_overlaps:
+        errors.append({
+            'gate': 'gate4_same_track_overlaps',
+            'count': len(same_track_overlaps),
+            'examples': same_track_overlaps[:10],
+            'message': 'Same-track arrangement AudioClips overlap in beat time',
+        })
+
+    tempo_pts: list[tuple[float, float]] = []
+    mt = song.find('MainTrack')
+    if mt is None:
+        mt = song.find('MasterTrack')
+    if mt is not None:
+        at = mt.find('./DeviceChain/Mixer/Tempo/AutomationTarget')
+        if at is not None and 'Id' in at.attrib:
+            tid = at.attrib['Id']
+            for env in mt.findall('.//AutomationEnvelopes/Envelopes/AutomationEnvelope'):
+                pid = env.find('./EnvelopeTarget/PointeeId')
+                if pid is not None and pid.attrib.get('Value') == tid:
+                    for fe in env.findall('./Automation/Events/FloatEvent'):
+                        if 'Time' in fe.attrib and 'Value' in fe.attrib:
+                            tempo_pts.append((float(fe.attrib['Time']), float(fe.attrib['Value'])))
+                    break
+    tempo_pts.sort(key=lambda x: x[0])
+
+    overlap_tempo_drifts: list[dict] = []
+    deck_overlap_count = 0
+    if check_tempo_drift and tempo_pts:
+        for i in range(len(deck_clips)):
+            t1, s1, e1, n1 = deck_clips[i]
+            for j in range(i + 1, len(deck_clips)):
+                t2, s2, e2, n2 = deck_clips[j]
+                if t1 == t2:
+                    continue
+                ov_s = max(s1, s2)
+                ov_e = min(e1, e2)
+                if ov_e - ov_s > 0.25:
+                    deck_overlap_count += 1
+                    vals = [
+                        _eval_tempo_points(tempo_pts, ov_s),
+                        _eval_tempo_points(tempo_pts, ov_e),
+                    ] + [v for t, v in tempo_pts if ov_s < t < ov_e]
+                    span_bpm = max(vals) - min(vals)
+                    if span_bpm > tol_bpm:
+                        overlap_tempo_drifts.append({
+                            'overlap_beats': [round(ov_s, 4), round(ov_e, 4)],
+                            'clip_a': n1,
+                            'clip_b': n2,
+                            'min_bpm': round(min(vals), 4),
+                            'max_bpm': round(max(vals), 4),
+                            'drift_bpm': round(span_bpm, 4),
+                        })
+        if overlap_tempo_drifts:
+            errors.append({
+                'gate': 'gate4_overlap_tempo_drift',
+                'count': len(overlap_tempo_drifts),
+                'examples': overlap_tempo_drifts[:10],
+                'message': f'Tempo drifts by > {tol_bpm} BPM inside cross-deck clip overlaps',
+            })
+
+    # Gate 4e: AutomationEnvelope monotonic non-decreasing timestamps and finite FloatEvent values.
+    envelope_violations: list[dict] = []
+    envelopes_checked = 0
+    envelope_events_checked = 0
+    if check_envelopes:
+        for env in song.findall('.//AutomationEnvelopes/Envelopes/AutomationEnvelope'):
+            envelopes_checked += 1
+            env_id = env.attrib.get('Id', '?')
+            pid_el = env.find('./EnvelopeTarget/PointeeId')
+            pointee_id = pid_el.attrib.get('Value', '?') if pid_el is not None else '?'
+            events_parent = env.find('./Automation/Events')
+            if events_parent is None:
+                continue
+            prev_t: float | None = None
+            for ev in events_parent:
+                envelope_events_checked += 1
+                raw_t = ev.attrib.get('Time')
+                if raw_t is not None:
+                    try:
+                        t_val = float(raw_t)
+                    except ValueError:
+                        t_val = float('nan')
+                    if not math.isfinite(t_val):
+                        envelope_violations.append({
+                            'envelope_id': env_id,
+                            'pointee_id': pointee_id,
+                            'event_tag': ev.tag,
+                            'reason': 'non_finite_time',
+                            'time': raw_t,
+                        })
+                    else:
+                        if prev_t is not None and t_val < prev_t - 1e-9:
+                            envelope_violations.append({
+                                'envelope_id': env_id,
+                                'pointee_id': pointee_id,
+                                'event_tag': ev.tag,
+                                'reason': 'non_monotonic_time',
+                                'prev_time': prev_t,
+                                'time': t_val,
+                            })
+                        prev_t = t_val
+                if ev.tag == 'FloatEvent':
+                    raw_v = ev.attrib.get('Value')
+                    if raw_v is not None:
+                        try:
+                            v_val = float(raw_v)
+                        except ValueError:
+                            v_val = float('nan')
+                        if not math.isfinite(v_val):
+                            envelope_violations.append({
+                                'envelope_id': env_id,
+                                'pointee_id': pointee_id,
+                                'event_tag': ev.tag,
+                                'reason': 'non_finite_value',
+                                'time': raw_t,
+                                'value': raw_v,
+                            })
+        if envelope_violations:
+            errors.append({
+                'gate': 'gate4_envelope_monotonicity',
+                'count': len(envelope_violations),
+                'examples': envelope_violations[:10],
+                'message': 'One or more AutomationEnvelopes contain out-of-order timestamps or non-finite values',
+            })
+
+    # Gate 4f: Arrangement AudioClip SampleVolume finiteness and Ableton Live bounds [0.0, 2.0].
+    sample_volume_violations: list[dict] = []
+    clips_volume_checked = 0
+    if check_sample_volume:
+        for idx, tr in enumerate(audio_tracks):
+            tname = str(_value(tr, 'Name/EffectiveName', _value(tr, 'Name/UserName', f'Track{idx + 1}')))
+            for clip in tr.findall('./DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events/AudioClip'):
+                sv_raw = _value(clip, 'SampleVolume')
+                if sv_raw is None:
+                    continue
+                clips_volume_checked += 1
+                cname = str(_value(clip, 'Name', '?'))
+                try:
+                    sv_val = float(sv_raw)
+                except (TypeError, ValueError):
+                    sv_val = float('nan')
+                if not math.isfinite(sv_val) or sv_val < 0.0 or sv_val > 2.0 + 1e-6:
+                    sample_volume_violations.append({
+                        'track': tname,
+                        'clip': cname,
+                        'sample_volume': sv_raw,
+                        'valid_range': [0.0, 2.0],
+                    })
+        if sample_volume_violations:
+            errors.append({
+                'gate': 'gate4_sample_volume_bounds',
+                'count': len(sample_volume_violations),
+                'examples': sample_volume_violations[:10],
+                'message': 'One or more arrangement AudioClips have non-finite or out-of-range SampleVolume (expected [0.0, 2.0])',
+            })
+
+    # Gate 4g: Unanchored solo-body EQ8 HPF/LPF linear ramp leak detection.
+    # Catches silent sub-draining HPF ramps (e.g. 32 -> 136 Hz) or LPF leaks across solo clip
+    # interiors while ignoring intentional track-wide static HPF lanes (e.g. 240-280 Hz aux weaves)
+    # and short DJ sweeps (< solo_filter_min_beats).
+    solo_filter_drifts: list[dict] = []
+    solo_filter_spans_checked = 0
+    if check_solo_filter_drift:
+        def _extract_env_pts(tr_el: ET.Element, target_id: str) -> list[tuple[float, float]]:
+            out: list[tuple[float, float]] = []
+            for env in tr_el.findall('./AutomationEnvelopes/Envelopes/AutomationEnvelope'):
+                pid_el = env.find('./EnvelopeTarget/PointeeId')
+                if pid_el is None or pid_el.attrib.get('Value') != target_id:
+                    continue
+                for fe in env.findall('./Automation/Events/FloatEvent'):
+                    try:
+                        t_v = float(fe.attrib['Time'])
+                        v_v = float(fe.attrib['Value'])
+                    except (KeyError, ValueError):
+                        continue
+                    if t_v < -1000.0 or not (math.isfinite(t_v) and math.isfinite(v_v)):
+                        continue
+                    out.append((t_v, v_v))
+                break
+            out.sort(key=lambda pair: pair[0])
+            return out
+
+        def _subtract_intervals(span: tuple[float, float], cuts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+            rem = [span]
+            for c0, c1 in cuts:
+                nxt: list[tuple[float, float]] = []
+                for r0, r1 in rem:
+                    if c1 <= r0 or c0 >= r1:
+                        nxt.append((r0, r1))
+                    else:
+                        if c0 > r0:
+                            nxt.append((r0, c0))
+                        if c1 < r1:
+                            nxt.append((c1, r1))
+                rem = nxt
+            return rem
+
+        # Collect per-track EQ8 HPF/LPF envelopes and arrangement clips.
+        track_filter_meta: list[dict] = []
+        for idx, tr in enumerate(audio_tracks):
+            tname = str(_value(tr, 'Name/EffectiveName', _value(tr, 'Name/UserName', f'Track{idx + 1}')))
+            eq8 = tr.find('./DeviceChain/DeviceChain/Devices/Eq8')
+            hp_pts: list[tuple[float, float]] = []
+            lp_pts: list[tuple[float, float]] = []
+            hp_manual: float | None = None
+            lp_manual: float | None = None
+            if eq8 is not None:
+                hp_at = eq8.find('./Bands.0/ParameterA/Freq/AutomationTarget')
+                if hp_at is not None and 'Id' in hp_at.attrib:
+                    hp_pts = _extract_env_pts(tr, hp_at.attrib['Id'])
+                hp_m = _number(eq8, 'Bands.0/ParameterA/Freq/Manual')
+                if hp_m is not None:
+                    hp_manual = float(hp_m)
+                lp_at = eq8.find('./Bands.7/ParameterA/Freq/AutomationTarget')
+                if lp_at is not None and 'Id' in lp_at.attrib:
+                    lp_pts = _extract_env_pts(tr, lp_at.attrib['Id'])
+                lp_m = _number(eq8, 'Bands.7/ParameterA/Freq/Manual')
+                if lp_m is not None:
+                    lp_manual = float(lp_m)
+            clips_tr: list[tuple[float, float, str]] = []
+            for clip in tr.findall('./DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events/AudioClip'):
+                cs = _number(clip, 'CurrentStart')
+                ce = _number(clip, 'CurrentEnd')
+                if cs is not None and ce is not None and float(ce) > float(cs):
+                    clips_tr.append((float(cs), float(ce), str(_value(clip, 'Name', '?'))))
+            # Classify full-range decks (tracks whose HPF baseline is <= hpf_warn_hz) for cross-deck overlap exclusion.
+            hp_base = hp_pts[0][1] if hp_pts else (hp_manual if hp_manual is not None else 32.0)
+            is_fullrange = (hp_base <= hpf_warn_hz) or (hp_pts and min(v for _, v in hp_pts) <= hpf_warn_hz)
+            track_filter_meta.append({
+                'idx': idx,
+                'name': tname,
+                'hp_pts': hp_pts,
+                'lp_pts': lp_pts,
+                'hp_manual': hp_manual,
+                'lp_manual': lp_manual,
+                'clips': clips_tr,
+                'is_fullrange': bool(is_fullrange),
+            })
+
+        sample_step = 2.0
+        for tm in track_filter_meta:
+            if not tm['clips']:
+                continue
+            other_deck_clips: list[tuple[float, float]] = [
+                (c0, c1)
+                for om in track_filter_meta
+                if om['idx'] != tm['idx'] and om['is_fullrange']
+                for (c0, c1, _) in om['clips']
+            ]
+            for c0, c1, cname in tm['clips']:
+                inner0 = c0 + edge_pad_b
+                inner1 = c1 - edge_pad_b
+                if inner1 - inner0 < min_solo_b:
+                    continue
+                solo_spans = _subtract_intervals((inner0, inner1), other_deck_clips)
+                for s0, s1 in solo_spans:
+                    if s1 - s0 < min_solo_b:
+                        continue
+                    solo_filter_spans_checked += 1
+                    n_steps = max(2, int((s1 - s0) / sample_step) + 1)
+                    beats_grid = [s0 + (s1 - s0) * (k / (n_steps - 1)) for k in range(n_steps)]
+                    step_len = (s1 - s0) / max(n_steps - 1, 1)
+
+                    # Check HPF drift (only when track is full-range OR envelope actively ramps across solo interior).
+                    if tm['hp_pts']:
+                        vals_hp = [_eval_tempo_points(tm['hp_pts'], b) for b in beats_grid]
+                        span_var_hp = max(vals_hp) - min(vals_hp)
+                        if tm['is_fullrange'] or span_var_hp >= 5.0:
+                            run_start: float | None = None
+                            run_vals: list[float] = []
+                            for b_cur, v_cur in zip(beats_grid, vals_hp):
+                                if v_cur > hpf_warn_hz:
+                                    if run_start is None:
+                                        run_start = b_cur
+                                    run_vals.append(v_cur)
+                                else:
+                                    if run_start is not None:
+                                        run_dur = (len(run_vals) - 1) * step_len
+                                        if run_dur >= min_solo_b:
+                                            solo_filter_drifts.append({
+                                                'track': tm['name'],
+                                                'clip': cname,
+                                                'filter': 'eq8_hpf',
+                                                'beat_start': round(run_start, 2),
+                                                'beat_end': round(run_start + run_dur, 2),
+                                                'duration_beats': round(run_dur, 2),
+                                                'min_hz': round(min(run_vals), 2),
+                                                'max_hz': round(max(run_vals), 2),
+                                                'threshold_hz': hpf_warn_hz,
+                                            })
+                                        run_start = None
+                                        run_vals = []
+                            if run_start is not None:
+                                run_dur = (len(run_vals) - 1) * step_len
+                                if run_dur >= min_solo_b:
+                                    solo_filter_drifts.append({
+                                        'track': tm['name'],
+                                        'clip': cname,
+                                        'filter': 'eq8_hpf',
+                                        'beat_start': round(run_start, 2),
+                                        'beat_end': round(run_start + run_dur, 2),
+                                        'duration_beats': round(run_dur, 2),
+                                        'min_hz': round(min(run_vals), 2),
+                                        'max_hz': round(max(run_vals), 2),
+                                        'threshold_hz': hpf_warn_hz,
+                                    })
+
+                    # Check LPF drift (depressed below lpf_warn_hz across >= min_solo_b beats).
+                    if tm['lp_pts']:
+                        lp_base = tm['lp_pts'][0][1]
+                        vals_lp = [_eval_tempo_points(tm['lp_pts'], b) for b in beats_grid]
+                        span_var_lp = max(vals_lp) - min(vals_lp)
+                        if lp_base >= lpf_warn_hz or max(v for _, v in tm['lp_pts']) >= lpf_warn_hz or span_var_lp >= 500.0:
+                            run_start = None
+                            run_vals = []
+                            for b_cur, v_cur in zip(beats_grid, vals_lp):
+                                if v_cur < lpf_warn_hz:
+                                    if run_start is None:
+                                        run_start = b_cur
+                                    run_vals.append(v_cur)
+                                else:
+                                    if run_start is not None:
+                                        run_dur = (len(run_vals) - 1) * step_len
+                                        if run_dur >= min_solo_b:
+                                            solo_filter_drifts.append({
+                                                'track': tm['name'],
+                                                'clip': cname,
+                                                'filter': 'eq8_lpf',
+                                                'beat_start': round(run_start, 2),
+                                                'beat_end': round(run_start + run_dur, 2),
+                                                'duration_beats': round(run_dur, 2),
+                                                'min_hz': round(min(run_vals), 2),
+                                                'max_hz': round(max(run_vals), 2),
+                                                'threshold_hz': lpf_warn_hz,
+                                            })
+                                        run_start = None
+                                        run_vals = []
+                            if run_start is not None:
+                                run_dur = (len(run_vals) - 1) * step_len
+                                if run_dur >= min_solo_b:
+                                    solo_filter_drifts.append({
+                                        'track': tm['name'],
+                                        'clip': cname,
+                                        'filter': 'eq8_lpf',
+                                        'beat_start': round(run_start, 2),
+                                        'beat_end': round(run_start + run_dur, 2),
+                                        'duration_beats': round(run_dur, 2),
+                                        'min_hz': round(min(run_vals), 2),
+                                        'max_hz': round(max(run_vals), 2),
+                                        'threshold_hz': lpf_warn_hz,
+                                    })
+
+        if solo_filter_drifts:
+            finding = {
+                'gate': 'gate4_solo_filter_drift',
+                'count': len(solo_filter_drifts),
+                'examples': solo_filter_drifts[:10],
+                'message': (
+                    f'Detected {len(solo_filter_drifts)} sustained EQ8 HPF/LPF filter drift(s) >= {min_solo_b:.0f} beats '
+                    'across solo clip interiors (possible unanchored linear automation ramp)'
+                ),
+            }
+            if strict_solo_filters:
+                errors.append(finding)
+            else:
+                warnings.append(finding)
+
+    return {
+        'schema': ALS_INTEGRITY_SCHEMA,
+        'path': str(set_path),
+        'als_sha256': als_sha256,
+        'passed': len(errors) == 0,
+        'error_count': len(errors),
+        'warning_count': len(warnings),
+        'gates': {
+            'gate1_non_leaf_value': gate1_ok,
+            'gate2_unique_list_ids': gate2_list_ok,
+            'gate2_contiguous_devices': gate2_devices_ok,
+            'gate3_global_pointees': len(pt_dups) == 0 and len(orphan_targets) == 0,
+            'gate3_next_pointee_headroom': next_pointee_ok,
+            'gate4_project_cfg': project_cfg_present if check_project_cfg else None,
+            'gate4_media_files': (len(missing_samples) == 0) if check_media else None,
+            'gate4_same_track_overlaps': (len(same_track_overlaps) == 0) if check_overlaps else None,
+            'gate4_overlap_tempo_drift': (len(overlap_tempo_drifts) == 0) if check_tempo_drift else None,
+            'gate4_envelope_monotonicity': (len(envelope_violations) == 0) if check_envelopes else None,
+            'gate4_sample_volume_bounds': (len(sample_volume_violations) == 0) if check_sample_volume else None,
+            'gate4_solo_filter_drift': (len(solo_filter_drifts) == 0) if check_solo_filter_drift else None,
+        },
+        'metrics': {
+            'max_any_id': max_any_id,
+            'next_pointee_id': next_pointee_id,
+            'pointee_headroom': (next_pointee_id - max_any_id) if next_pointee_id is not None else None,
+            'referenced_samples': referenced_samples,
+            'missing_samples': len(missing_samples),
+            'deck_overlaps_checked': deck_overlap_count,
+            'tempo_points_checked': len(tempo_pts),
+            'envelopes_checked': envelopes_checked,
+            'envelope_events_checked': envelope_events_checked,
+            'clips_volume_checked': clips_volume_checked,
+            'solo_filter_spans_checked': solo_filter_spans_checked,
+            'solo_filter_drifts': len(solo_filter_drifts),
+        },
+        'errors': errors,
+        'warnings': warnings,
+        'read_only': True,
+    }

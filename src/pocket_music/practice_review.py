@@ -41,7 +41,8 @@ _RANGE = re.compile(r"bytes=(\d{0,18})-(\d{0,18})")
 _ABSOLUTE_PATH = re.compile(r"(?<![\w.>-])/[^\s'\"]+")
 COMPARISON_LABELS = {"pocket.practice-comparison/v1": "Same context revision",
                      "pocket.practice-revision-comparison/v1": "Edited revisions with explicit correspondence",
-                     "pocket.practice-processed-comparison/v1": "Declared processing of one exact baseline"}
+                     "pocket.practice-processed-comparison/v1": "Declared processing of one exact baseline",
+                     "pocket.midi-reference-comparison/v1": "Deterministic reference synthesis — not production or source PCM"}
 
 
 def _load_handle(path, key):
@@ -83,6 +84,8 @@ def _processing(render):
         joins = "; ".join(f"{j['fade_out_frames']} frames out / {j['fade_in_frames']} in at "
                           f"{j['boundary_frame'] / rate:.3f} s" for j in render["joins"])
         return {"profile": profile, "label": f"Declared linear join envelope ({joins})", "source_exact": False}
+    if profile == "deterministic-reference-synth/v1":
+        return {"profile": profile, "label": "Reference synthesis — not production or source PCM", "source_exact": False}
     return {"profile": profile, "label": "Exact source samples at original rate", "source_exact": True}
 
 
@@ -90,6 +93,8 @@ def _alignment(schema, record, renders):
     """Switch at the same output frame only when the comparison itself proves correspondence."""
     if schema == "pocket.practice-processed-comparison/v1" and len({canonical_bytes(r["mappings"]) for r in renders}) == 1:
         return True, "Every member derives from one exact baseline with identical timing and frame counts"
+    if schema == "pocket.midi-reference-comparison/v1" and len({(r["signal"]["sample_rate"], r["signal"]["frames"]) for r in renders}) == 1:
+        return True, "Every reference synthesis render shares identical sample rate and frame count"
     if schema == "pocket.practice-revision-comparison/v1" and all(
             pair["baseline_interval_frames"] == pair["variant_interval_frames"]
             for item in record["correspondence"] for pair in item["pairs"]):
@@ -248,12 +253,13 @@ class _Review:
         render = load_practice_audio(item["render"], self.store)
         state = self.read()
         preview = self.preview_for(state, item_id)
-        context = render["context"]
+        context = render.get("context")
+        mappings = render.get("mappings", [])
         return {"item_id": item_id, "render": item["render"], "audio_sha256": render["audio"]["sha256"],
-                "context_sha256": context["sha256"], "processing": render["processing"],
+                "context_sha256": context["sha256"] if isinstance(context, dict) else None, "processing": render["processing"],
                 "joins": render.get("joins"), "attribution": render.get("attribution"),
                 "signal": render["signal"], "input_signal": render.get("input_signal"),
-                "mappings": render["mappings"][:32], "mapping_total": len(render["mappings"]),
+                "mappings": mappings[:32], "mapping_total": len(mappings),
                 "preview": None if preview is None else {
                     **self._preview_summary(*preview), "format": preview[1]["format"],
                     "conversion": preview[1]["conversion"], "quantization": preview[1]["quantization"],

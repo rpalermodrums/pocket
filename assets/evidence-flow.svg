@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="330" viewBox="0 0 960 330" role="img" aria-labelledby="flow-title flow-desc">
+  <title id="flow-title">How recordings and evidence flow through Pocket</title>
+  <desc id="flow-desc">Left-to-right flow diagram showing untouched original sources (audio, MIDI, saved Live sets) entering read-only analyzers and immutable storage (AURAL SQLite editions and content-addressed artifact stores) with four separated evidence kinds, producing new child editions, exports, renders and attributed human listening reports without ever overwriting originals.</desc>
+  <defs>
+    <style>
+      .bg { fill: #f5f1e8; }
+      .title { font: 700 20px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; fill: #132f45; }
+      .sub { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; fill: #446174; }
+      .col-eyebrow { font: 700 11px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; letter-spacing: 0.08em; fill: #8b432e; }
+      .col-title { font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; fill: #132f45; }
+      .item { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; fill: #17364d; }
+      .note { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; fill: #446174; }
+      .pill { fill: #17364d; }
+      .pill-text { font: 600 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #f5f1e8; }
+      .foot { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; fill: #8b432e; }
+    </style>
+    <marker id="arr-right" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1 L 8 5 L 1 9 z" fill="#254f70"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="330" rx="18" class="bg"/>
+  <rect x="0.75" y="0.75" width="958.5" height="328.5" rx="18" fill="none" stroke="#ddd4c2" stroke-width="1.5"/>
+
+  <text x="36" y="40" class="title">Evidence flow: untouched originals, immutable stores, explicit lineage</text>
+  <text x="36" y="60" class="sub">Every step writes new files or child editions; measurements and model guesses never turn into listening verdicts.</text>
+
+  <!-- Column 1: Sources -->
+  <g transform="translate(36, 82)">
+    <rect width="236" height="196" rx="12" fill="#ffffff" stroke="#254f70" stroke-width="1.75"/>
+    <text x="18" y="26" class="col-eyebrow">1 · INPUTS</text>
+    <text x="18" y="46" class="col-title">Untouched originals</text>
+
+    <rect x="16" y="62" width="204" height="34" rx="7" fill="#f5f1e8" stroke="#d6dadb"/>
+    <text x="28" y="83" class="item">Recordings (WAV / FLAC)</text>
+
+    <rect x="16" y="104" width="204" height="34" rx="7" fill="#f5f1e8" stroke="#d6dadb"/>
+    <text x="28" y="125" class="item">MIDI files &amp; scores</text>
+
+    <rect x="16" y="146" width="204" height="34" rx="7" fill="#f5f1e8" stroke="#d6dadb"/>
+    <text x="28" y="167" class="item">Saved Live sets (.als)</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="276" y1="180" x2="318" y2="180" stroke="#254f70" stroke-width="2" marker-end="url(#arr-right)"/>
+
+  <!-- Column 2: Immutable Storage -->
+  <g transform="translate(324, 82)">
+    <rect width="312" height="196" rx="12" fill="#e8edf0" stroke="#254f70" stroke-width="2"/>
+    <text x="18" y="26" class="col-eyebrow">2 · IMMUTABLE EVIDENCE</text>
+    <text x="18" y="46" class="col-title">AURAL &amp; artifact stores</text>
+
+    <rect x="16" y="60" width="280" height="44" rx="8" fill="#ffffff" stroke="#254f70" stroke-width="1.25"/>
+    <text x="28" y="79" class="item">.aural SQLite editions</text>
+    <text x="28" y="95" class="note">Source SHA-256 · integer frames · coverage</text>
+
+    <rect x="16" y="112" width="280" height="44" rx="8" fill="#ffffff" stroke="#254f70" stroke-width="1.25"/>
+    <text x="28" y="131" class="item">Artifact stores (store_root)</text>
+    <text x="28" y="147" class="note">artifacts/&lt;sha256&gt;/ · idempotent request IDs</text>
+
+    <!-- 4 evidence badges -->
+    <g transform="translate(16, 164)">
+      <rect width="78" height="22" rx="11" class="pill"/>
+      <text x="39" y="14" text-anchor="middle" class="pill-text">measurement</text>
+      <rect x="83" width="72" height="22" rx="11" class="pill"/>
+      <text x="119" y="14" text-anchor="middle" class="pill-text">hypothesis</text>
+      <rect x="160" width="58" height="22" rx="11" class="pill"/>
+      <text x="189" y="14" text-anchor="middle" class="pill-text">authored</text>
+      <rect x="223" width="57" height="22" rx="11" fill="#c7795c"/>
+      <text x="251.5" y="14" text-anchor="middle" class="pill-text">listener</text>
+    </g>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="640" y1="180" x2="682" y2="180" stroke="#254f70" stroke-width="2" marker-end="url(#arr-right)"/>
+
+  <!-- Column 3: Derived outputs -->
+  <g transform="translate(688, 82)">
+    <rect width="236" height="196" rx="12" fill="#ffffff" stroke="#c7795c" stroke-width="1.75"/>
+    <text x="18" y="26" class="col-eyebrow">3 · DERIVED OUTPUTS</text>
+    <text x="18" y="46" class="col-title">New versions &amp; verdicts</text>
+
+    <rect x="16" y="62" width="204" height="34" rx="7" fill="#f5f1e8" stroke="#d6dadb"/>
+    <text x="28" y="83" class="item">Child editions &amp; comparisons</text>
+
+    <rect x="16" y="104" width="204" height="34" rx="7" fill="#f5f1e8" stroke="#d6dadb"/>
+    <text x="28" y="125" class="item">MIDI, ABC, MusicXML, WAV</text>
+
+    <rect x="16" y="146" width="204" height="34" rx="7" fill="#fcfaf5" stroke="#c7795c"/>
+    <text x="28" y="167" class="item">Attributed human listening</text>
+  </g>
+
+  <!-- Bottom rule note -->
+  <text x="36" y="306" class="foot">Invariant: original files are never modified in place, and only an attributed human listening report judges how audio sounds.</text>
+</svg>

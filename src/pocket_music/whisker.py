@@ -19,7 +19,41 @@ from .errors import PocketError
 ON_DECK_VERSION = "1.0.3"
 _SESSION = "pocket.on-deck-session/v1"
 _INTENT_FIELDS = {"setting", "direction", "target_energy", "tags", "creativity", "max_stretch_percent",
-                  "require_local_audio", "avoid_track_ids", "avoid_pairs"}
+                  "require_local_audio", "avoid_track_ids", "avoid_pairs",
+                  "harmonic_character", "target_bpm"}
+_HARMONIC_MODES = {"consonant", "modal_jazz", "monk_tension"}
+_HARMONIC_SCORES = {
+    "consonant": {
+        "lock": 1.0,
+        "dominant_subdominant": 0.90,
+        "whole_step_modal": 0.55,
+        "parallel_split_third": 0.45,
+        "distant_chromatic": 0.35,
+        "tritone_monk_tension": 0.25,
+        "key_signature_clash": 0.10,
+        "semitone_clash": 0.0,
+    },
+    "modal_jazz": {
+        "whole_step_modal": 1.0,
+        "lock": 0.95,
+        "dominant_subdominant": 0.88,
+        "parallel_split_third": 0.80,
+        "distant_chromatic": 0.72,
+        "tritone_monk_tension": 0.45,
+        "key_signature_clash": 0.20,
+        "semitone_clash": 0.05,
+    },
+    "monk_tension": {
+        "tritone_monk_tension": 1.0,
+        "parallel_split_third": 0.92,
+        "whole_step_modal": 0.80,
+        "distant_chromatic": 0.75,
+        "dominant_subdominant": 0.65,
+        "lock": 0.60,
+        "key_signature_clash": 0.30,
+        "semitone_clash": 0.15,
+    },
+}
 
 
 def _text(value, name, maximum=1000):
@@ -55,12 +89,15 @@ def _intent(value):
         raise PocketError("intent has unsupported fields")
     result = copy.deepcopy(value)
     for key, choices in (("setting", {"warm_up", "peak_time", "after_hours", "open"}),
-                         ("direction", {"hold", "lift", "left_turn", "explore"})):
-        if key in result and result[key] not in choices:
+                         ("direction", {"hold", "lift", "left_turn", "explore"}),
+                         ("harmonic_character", _HARMONIC_MODES)):
+        if result.get(key) is not None and result[key] not in choices:
             raise PocketError(f"Unsupported {key}")
     for key in ("target_energy", "creativity"):
         if result.get(key) is not None:
             result[key] = _number(result[key], key, 0, 1)
+    if result.get("target_bpm") is not None:
+        result["target_bpm"] = _number(result["target_bpm"], "target_bpm", 20, 400)
     if result.get("max_stretch_percent") is not None:
         result["max_stretch_percent"] = _number(result["max_stretch_percent"], "max_stretch_percent", 0, 50)
     for key in ("tags", "avoid_track_ids"):
@@ -88,9 +125,36 @@ def _profile(track):
     if not value:
         return {}
     result = dict(value)
-    for name in ("energy", "vocal_density"):
+    for name in ("energy", "vocal_density", "sub_bass_weight", "syncopation"):
         if result.get(name) is not None:
             result[name] = _number(result[name], name, 0, 1)
+    if result.get("spectral_centroid") is not None:
+        result["spectral_centroid"] = _number(result["spectral_centroid"], "spectral_centroid", 0, 200000)
+    if result.get("integrated_lufs") is not None:
+        result["integrated_lufs"] = _number(result["integrated_lufs"], "integrated_lufs", -120, 12)
+    if result.get("crest_factor_db") is not None:
+        result["crest_factor_db"] = _number(result["crest_factor_db"], "crest_factor_db", 0, 100)
+    if result.get("tonal_confidence") is not None:
+        result["tonal_confidence"] = _number(result["tonal_confidence"], "tonal_confidence", -1, 1)
+    if result.get("four_on_floor_score") is not None:
+        result["four_on_floor_score"] = _number(result["four_on_floor_score"], "four_on_floor_score", 0, 1)
+    if result.get("triplet_ratio") is not None:
+        result["triplet_ratio"] = _number(result["triplet_ratio"], "triplet_ratio", 0, 1)
+    if result.get("brightness_db") is not None:
+        result["brightness_db"] = _number(result["brightness_db"], "brightness_db", -120, 60)
+    if result.get("modulation_detected") is not None and not isinstance(result["modulation_detected"], bool):
+        raise PocketError("modulation_detected must be boolean")
+    if result.get("key") is not None:
+        raw_key = result["key"]
+        if not isinstance(raw_key, str) or len(raw_key) > 100:
+            raise PocketError("key must be a string of at most 100 characters")
+        result["key"] = raw_key.strip() or None
+    for chroma_name in ("intro_chroma", "outro_chroma"):
+        if result.get(chroma_name) is not None:
+            vec = result[chroma_name]
+            if not isinstance(vec, list) or len(vec) != 12:
+                raise PocketError(f"{chroma_name} must be a 12-element vector")
+            result[chroma_name] = [_number(v, chroma_name, 0, 1e9) for v in vec]
     if result.get("bpm") is not None:
         result["bpm"] = _number(result["bpm"], "bpm", 20, 400)
     for name in ("tags", "roles"):
@@ -107,11 +171,25 @@ def _audio_sha(track):
     return (audio.get("identity") or {}).get("sha256") if audio.get("status") == "identified" else None
 
 
-def _tempos(source, current, max_stretch):
-    values = list(dict.fromkeys(([source["bpm"]] if source.get("bpm") else [])
-                               + source.get("bpm_candidates", [])))
-    targets = list(dict.fromkeys(([current["bpm"]] if current.get("bpm") else [])
-                                + current.get("bpm_candidates", [])))
+def _safe_harmonic_relation(key_a: str, key_b: str) -> dict | None:
+    from .aural_harmony import classify_harmonic_relation
+
+    try:
+        return classify_harmonic_relation(key_a, key_b)
+    except PocketError:
+        return None
+
+
+def _chroma_cos(a: list[float], b: list[float]) -> float | None:
+    na = math.sqrt(sum(float(x) * float(x) for x in a))
+    nb = math.sqrt(sum(float(y) * float(y) for y in b))
+    if na <= 1e-12 or nb <= 1e-12:
+        return None
+    dot = sum(float(x) * float(y) for x, y in zip(a, b, strict=True))
+    return max(0.0, min(1.0, dot / (na * nb)))
+
+
+def _tempo_fit_against(values: list[float], targets: list[float], max_stretch: float) -> tuple[list[dict], float | None]:
     if not values or not targets:
         return [], None
     options = []
@@ -131,6 +209,25 @@ def _tempos(source, current, max_stretch):
     fit = 1 - abs(best["stretch_percent"]) / max(max_stretch, 0.001)
     # Half/double clocks are alternatives, not evidence of a matching musical pulse.
     return options[:3], max(0.25, fit) * (0.75 if best["pulse_ratio"] != 1 else 1)
+
+
+def _tempos(source, current, max_stretch, target_bpm=None):
+    values = list(dict.fromkeys(([source["bpm"]] if source.get("bpm") else [])
+                               + source.get("bpm_candidates", [])))
+    targets = list(dict.fromkeys(([current["bpm"]] if current.get("bpm") else [])
+                                + current.get("bpm_candidates", [])))
+    if not values:
+        return [], None
+    if targets:
+        options, pair_fit = _tempo_fit_against(values, targets, max_stretch)
+        if target_bpm is not None and pair_fit is not None:
+            _, target_fit = _tempo_fit_against(values, [target_bpm], max(max_stretch, 12.0))
+            if target_fit is not None:
+                return options, 0.7 * pair_fit + 0.3 * target_fit
+        return options, pair_fit
+    if target_bpm is not None:
+        return _tempo_fit_against(values, [target_bpm], max(max_stretch, 12.0))
+    return [], None
 
 
 def rank_next_tracks(tracks, current_track_id=None, *, played_ids=(), intent=None, limit=6):
@@ -197,7 +294,7 @@ def rank_next_tracks(tracks, current_track_id=None, *, played_ids=(), intent=Non
         else:
             overlap = None
             unknowns.append("Comparable sound tags are unavailable.")
-        tempo_options, tempo_fit = _tempos(profile, current, max_stretch)
+        tempo_options, tempo_fit = _tempos(profile, current, max_stretch, target_bpm=intent.get("target_bpm"))
         if tempo_fit is not None:
             components["tempo"] = (0.25, tempo_fit)
             reasons.append("Tempo treatments use supplied annotations; pulse interpretation remains open.")
@@ -206,6 +303,80 @@ def rank_next_tracks(tracks, current_track_id=None, *, played_ids=(), intent=Non
         roles = profile.get("roles", set())
         if roles:
             components["roles"] = (0.1, 0.7)
+        harmonic_rel = None
+        harmonic_clash = False
+        chroma_clash = False
+        extra_unknowns = []
+        if current.get("key") and profile.get("key"):
+            harmonic_rel = _safe_harmonic_relation(current["key"], profile["key"])
+            if harmonic_rel is not None:
+                mode = intent.get("harmonic_character") or "consonant"
+                components["harmony"] = (0.25, _HARMONIC_SCORES[mode][harmonic_rel["relation"]])
+                reasons.append(
+                    f"Harmonic relation {harmonic_rel['relation']} "
+                    f"({harmonic_rel['key_a']} -> {harmonic_rel['key_b']}, mode={mode}); requires audition."
+                )
+                if harmonic_rel["friction_level"] == "high_friction":
+                    harmonic_clash = True
+                    extra_unknowns.append(
+                        f"Harmonic {harmonic_rel['relation']} "
+                        f"({harmonic_rel['key_a']} -> {harmonic_rel['key_b']}); carve mids or use hard cut."
+                    )
+        if current.get("outro_chroma") is not None and profile.get("intro_chroma") is not None:
+            from .aural_harmony import assess_chroma_dissonance
+
+            diss = assess_chroma_dissonance(current["outro_chroma"], profile["intro_chroma"])
+            cos = _chroma_cos(current["outro_chroma"], profile["intro_chroma"])
+            if diss["acoustic_clash"]:
+                chroma_score = 0.10
+                chroma_clash = True
+                extra_unknowns.append("Outro/intro chroma distributions show acoustic clash; audition overlap.")
+            else:
+                chroma_score = max(
+                    0.0,
+                    min(1.0, 0.65 * diss["shared_diatonic_fit"] + 0.35 * (cos if cos is not None else diss["shared_diatonic_fit"])),
+                )
+                reasons.append(f"Outro/intro chroma fit {chroma_score:.2f}; requires overlap audition.")
+            components["outro_intro_chroma"] = (0.15, chroma_score)
+        if current.get("sub_bass_weight") is not None and profile.get("sub_bass_weight") is not None:
+            cur_sub, cand_sub = current["sub_bass_weight"], profile["sub_bass_weight"]
+            sub_score = max(0.0, 1.0 - abs(cand_sub - cur_sub))
+            if cur_sub >= 0.35 and cand_sub < 0.15:
+                sub_score = max(0.0, sub_score * 0.5 - 0.15)
+                extra_unknowns.append("Low sub-bass weight relative to current track (sub-desert risk).")
+            components["sub_bass"] = (0.10, sub_score)
+        if current.get("spectral_centroid") is not None and profile.get("spectral_centroid") is not None:
+            oct_diff = abs(
+                math.log2(max(profile["spectral_centroid"], 20.0) / max(current["spectral_centroid"], 20.0))
+            )
+            components["timbre"] = (0.10, max(0.0, 1.0 - min(1.0, oct_diff / 2.5)))
+        if current.get("syncopation") is not None and profile.get("syncopation") is not None:
+            components["groove"] = (0.10, max(0.0, 1.0 - abs(profile["syncopation"] - current["syncopation"])))
+        subdivision_pivot_required = False
+        if current.get("triplet_ratio") is not None and profile.get("triplet_ratio") is not None:
+            cur_tri = current["triplet_ratio"]
+            cand_tri = profile["triplet_ratio"]
+            two_sided = (cur_tri <= 0.36 and cand_tri >= 0.56) or (cur_tri >= 0.56 and cand_tri <= 0.36)
+            if two_sided:
+                subdivision_pivot_required = True
+                sub_score = max(0.0, min(0.25, 1.0 - 1.5 * abs(cand_tri - cur_tri)))
+                extra_unknowns.append(
+                    "Straight-16th vs triplet/shuffle feel switch (subdivision_pivot required; avoid simultaneous > 2.8 kHz hats)."
+                )
+            else:
+                sub_score = max(0.0, 1.0 - abs(cand_tri - cur_tri))
+                reasons.append(f"Compatible subdivision feel (triplet_ratio {cand_tri:.2f}).")
+            components["subdivision_feel"] = (0.12, sub_score)
+        if current.get("four_on_floor_score") is not None and profile.get("four_on_floor_score") is not None:
+            fof_score = max(0.0, 1.0 - abs(profile["four_on_floor_score"] - current["four_on_floor_score"]))
+            components["four_on_floor"] = (0.08, fof_score)
+        if current.get("brightness_db") is not None and profile.get("brightness_db") is not None:
+            bright_diff = abs(profile["brightness_db"] - current["brightness_db"])
+            components["brightness"] = (0.08, max(0.0, 1.0 - min(1.0, bright_diff / 18.0)))
+            if bright_diff > 10.0:
+                extra_unknowns.append(
+                    f"Large spectral brightness step ({bright_diff:.1f} dB); consider smoother chapter contour."
+                )
         if energy is not None and current.get("energy") is not None and energy - current["energy"] > 0.08:
             lane = "lift"
         elif (overlap is not None and overlap < 0.15) or roles & {"texture", "bridge", "left_turn"}:
@@ -231,6 +402,7 @@ def rank_next_tracks(tracks, current_track_id=None, *, played_ids=(), intent=Non
         if not profile:
             unknowns.append("No attributed musical profile; title/artist are not analyzed as sound.")
         unknowns.append("Pulse/beat-one alignment, phrase completion and percussion overlap require review.")
+        unknowns.extend(extra_unknowns)
         known_weight = sum(w for w, _ in components.values())
         # Missing fields are not treated as perfect matches or silently imputed.
         raw = sum(w * v for w, v in components.values())
@@ -249,17 +421,22 @@ def rank_next_tracks(tracks, current_track_id=None, *, played_ids=(), intent=Non
                      "test an intro/body overlap")
         if dense:
             treatment += "; avoid prolonged foreground vocal overlap"
+        if harmonic_clash or chroma_clash:
+            treatment += "; carve mids or use hard cut for harmonic clash"
+        if subdivision_pivot_required:
+            treatment += "; use subdivision_pivot (darken outgoing > 2.8 kHz hats before swap)"
         treatment += ("; let any outgoing spoken or sung phrase finish before removing it"
                       "; plan one bass owner and complementary high-percussion ownership")
         options.append({"track_id": track_id, "title": track.get("title", track_id),
                         "artists": copy.deepcopy(track.get("artists", [])), "score": round(min(score, 1), 6),
-                        "lane": lane, "reasons": reasons[:4], "unknowns": unknowns[:6],
+                        "lane": lane, "reasons": reasons[:6], "unknowns": unknowns[:8],
                         "tempo_options": tempo_options,
                         "proposed_transition": {"treatment": treatment, "basis": "annotation_and_cached_evidence",
                                                 "status": "proposal_not_auditioned"},
                         "evidence": {"profile_provenance": profile.get("provenance"),
                                      "feature_count": len(components), "semantic_cosine": similarity,
                                      "components": {k: round(v, 6) for k, (_, v) in components.items()},
+                                     **({"harmonic_relation": harmonic_rel} if harmonic_rel is not None else {}),
                                      "score_meaning": "bounded_heuristic_not_probability"}})
     options.sort(key=lambda o: (-o["score"], o["track_id"]))
     if limit == 1:
@@ -471,3 +648,186 @@ def update_session(session_dir, *, expected_revision, expected_sha256, action,
         raise PocketError(f"Cannot append session event: {exc.strerror or exc}") from exc
     finally:
         lock.rmdir()
+
+
+_CHAPTER_ORDER = (
+    "four_on_floor",
+    "straight_groove",
+    "broken_syncopated",
+    "triplet_shuffle",
+    "unannotated",
+)
+
+
+def _classify_track_feel(profile: dict) -> dict:
+    tri = profile.get("triplet_ratio")
+    fof = profile.get("four_on_floor_score")
+    bright = profile.get("brightness_db")
+    if tri is None:
+        sub_class = None
+    elif tri <= 0.36:
+        sub_class = "straight_16th"
+    elif tri >= 0.56:
+        sub_class = "triplet_shuffle"
+    else:
+        sub_class = "neutral"
+
+    if sub_class == "triplet_shuffle":
+        feel_class = "triplet_shuffle"
+    elif fof is not None and fof >= 0.22:
+        feel_class = "four_on_floor"
+    elif fof is not None and fof <= 0.05:
+        feel_class = "broken_syncopated"
+    elif fof is not None or sub_class is not None:
+        feel_class = "straight_groove"
+    else:
+        feel_class = "unannotated"
+
+    return {
+        "four_on_floor_score": round(fof, 4) if fof is not None else None,
+        "triplet_ratio": round(tri, 4) if tri is not None else None,
+        "brightness_db": round(bright, 3) if bright is not None else None,
+        "subdivision_class": sub_class,
+        "feel_class": feel_class,
+    }
+
+
+def _evaluate_feel_transitions(ordered_rows: list[dict], max_pivot_fraction: float) -> dict:
+    total = max(0, len(ordered_rows) - 1)
+    pivots = 0
+    pivot_indices: list[int] = []
+    for idx in range(total):
+        a_tri = ordered_rows[idx]["triplet_ratio"]
+        b_tri = ordered_rows[idx + 1]["triplet_ratio"]
+        if (
+            a_tri is not None
+            and b_tri is not None
+            and ((a_tri <= 0.36 and b_tri >= 0.56) or (a_tri >= 0.56 and b_tri <= 0.36))
+        ):
+            pivots += 1
+            pivot_indices.append(idx)
+    fraction = round(pivots / float(total), 4) if total > 0 else 0.0
+    warnings: list[dict] = []
+    if total > 0 and (pivots / float(total)) > max_pivot_fraction:
+        warnings.append(
+            {
+                "code": "IMP-29_excessive_subdivision_pivot",
+                "severity": "advisory",
+                "blocking": False,
+                "subdivision_pivot_count": pivots,
+                "total_transitions": total,
+                "fraction": fraction,
+                "threshold": max_pivot_fraction,
+                "transition_indices": pivot_indices,
+                "message": (
+                    f"{pivots}/{total} transitions ({100.0 * pivots / total:.1f}%) "
+                    f"trigger subdivision_pivot (> {100.0 * max_pivot_fraction:.0f}% threshold); "
+                    "cluster tracks into coherent straight-4/4 vs broken/triplet groove chapters "
+                    "along a smooth brightness_db contour."
+                ),
+            }
+        )
+    return {
+        "track_ids": [r["track_id"] for r in ordered_rows],
+        "total_transitions": total,
+        "subdivision_pivot_count": pivots,
+        "subdivision_pivot_fraction": fraction,
+        "advisory_warnings": warnings,
+    }
+
+
+def cluster_groove_chapters(
+    tracks: list[dict],
+    *,
+    max_pivot_fraction: float = 0.25,
+) -> dict:
+    """IMP-29: Analyze groove-feel & brightness transitions and propose feel-coherent chapters.
+
+    Preserves the deterministic input baseline untouched alongside the proposed
+    clustered ordering. Never mutates human verdicts, decodes audio, or runs
+    model/network inference.
+    """
+    if not isinstance(tracks, list) or not tracks or len(tracks) > 10000:
+        raise PocketError("tracks must contain from 1 to 10,000 prepared records")
+    if isinstance(max_pivot_fraction, bool) or not isinstance(max_pivot_fraction, (int, float)):
+        raise PocketError("max_pivot_fraction must be a finite number in (0, 1]")
+    max_pivot = float(max_pivot_fraction)
+    if not math.isfinite(max_pivot) or not (0.0 < max_pivot <= 1.0):
+        raise PocketError("max_pivot_fraction must be in (0, 1]")
+
+    seen: set[str] = set()
+    rows: list[dict] = []
+    for track in tracks:
+        if not isinstance(track, dict):
+            raise PocketError("Each track must be a dictionary")
+        track_id = _text(track.get("track_id"), "track_id")
+        if track_id != track["track_id"]:
+            raise PocketError("track_id must not contain surrounding whitespace")
+        if track_id in seen:
+            raise PocketError("Duplicate track_id")
+        seen.add(track_id)
+        if track.get("available") is not None and not isinstance(track["available"], bool):
+            raise PocketError("available must be boolean")
+        profile = _profile(track)
+        feel = _classify_track_feel(profile)
+        rows.append(
+            {
+                "track_id": track_id,
+                "title": track.get("title", track_id),
+                "bpm": profile.get("bpm"),
+                **feel,
+                "profile_provenance": profile.get("provenance"),
+            }
+        )
+
+    baseline = _evaluate_feel_transitions(rows, max_pivot)
+
+    grouped: dict[str, list[dict]] = {chapter: [] for chapter in _CHAPTER_ORDER}
+    for row in rows:
+        grouped[row["feel_class"]].append(row)
+
+    chapters: list[dict] = []
+    clustered_rows: list[dict] = []
+    for chapter_name in _CHAPTER_ORDER:
+        members = grouped[chapter_name]
+        if not members:
+            continue
+        members_sorted = sorted(
+            members,
+            key=lambda r: (
+                r["brightness_db"] is None,
+                r["brightness_db"] if r["brightness_db"] is not None else 0.0,
+                -(r["four_on_floor_score"] if r["four_on_floor_score"] is not None else 0.0),
+                r["bpm"] if r["bpm"] is not None else 0.0,
+                r["track_id"],
+            ),
+        )
+        clustered_rows.extend(members_sorted)
+        brights = [r["brightness_db"] for r in members_sorted if r["brightness_db"] is not None]
+        fofs = [r["four_on_floor_score"] for r in members_sorted if r["four_on_floor_score"] is not None]
+        tris = [r["triplet_ratio"] for r in members_sorted if r["triplet_ratio"] is not None]
+        chapters.append(
+            {
+                "chapter_id": f"ch_{len(chapters) + 1:02d}_{chapter_name}",
+                "feel_class": chapter_name,
+                "track_ids": [r["track_id"] for r in members_sorted],
+                "track_count": len(members_sorted),
+                "mean_brightness_db": round(sum(brights) / len(brights), 3) if brights else None,
+                "mean_four_on_floor_score": round(sum(fofs) / len(fofs), 4) if fofs else None,
+                "mean_triplet_ratio": round(sum(tris) / len(tris), 4) if tris else None,
+            }
+        )
+
+    clustered = {
+        **_evaluate_feel_transitions(clustered_rows, max_pivot),
+        "chapters": chapters,
+    }
+
+    return {
+        "schema": "pocket.whisker-groove-chapters/v1",
+        "status": "proposal_only_not_auditioned",
+        "automatic_edit_authorized": False,
+        "baseline": baseline,
+        "clustered": clustered,
+        "tracks": rows,
+    }

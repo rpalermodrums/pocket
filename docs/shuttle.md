@@ -1,12 +1,18 @@
 # Shuttle: improvise from a crate
 
-A shuttle carries thread through a loom. Shuttle lets an agent choose records
-as a set unfolds, inspect actual Serato state and execute one short move at a
-time. It builds on record bags and Whisker, with no prescribed running order.
+> **In brief.** A shuttle carries thread through a loom. Shuttle lets an agent
+> choose records as a set unfolds, inspect actual Serato DJ Pro state and
+> execute one short, guarded move at a time — with immediate physical
+> controller takeover and no prescribed running order.
+>
+> **Reach for it when** you want to test supervised live improvisation from a
+> local crate. **You need** the experimental native profile: macOS, Serato DJ
+> Pro 5.0.0, a connected DDJ-FLX4, Extended view at 1470×956 logical pixels,
+> Swift and FFmpeg.
 
-This first version is experimental. Its native profile is macOS, Serato DJ Pro
-5.0.0, a connected DDJ-FLX4 and Extended view at 1470×956 logical pixels. A
-successful build does not establish native acceptance on another setup.
+Shuttle builds on [record bags](record-bag.md) and [Whisker](whisker.md), with
+no prescribed running order. This first version is experimental: a successful
+build does not establish native acceptance on another setup.
 
 ## Prepare the connection
 

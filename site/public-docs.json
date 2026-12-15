@@ -22,8 +22,32 @@
       "target": "docs/architecture.md"
     },
     {
+      "source": "docs/aural.md",
+      "target": "docs/aural.md"
+    },
+    {
+      "source": "docs/aural-format.md",
+      "target": "docs/aural-format.md"
+    },
+    {
+      "source": "docs/aural-analysis.md",
+      "target": "docs/aural-analysis.md"
+    },
+    {
+      "source": "docs/aural-scores-and-bridges.md",
+      "target": "docs/aural-scores-and-bridges.md"
+    },
+    {
       "source": "docs/baste.md",
       "target": "docs/baste.md"
+    },
+    {
+      "source": "docs/chalk.md",
+      "target": "docs/chalk.md"
+    },
+    {
+      "source": "docs/clasp.md",
+      "target": "docs/clasp.md"
     },
     {
       "source": "docs/compatibility.md",
@@ -38,12 +62,28 @@
       "target": "docs/contracts.md"
     },
     {
+      "source": "docs/dsp-adapters.md",
+      "target": "docs/dsp-adapters.md"
+    },
+    {
+      "source": "docs/ecosystem.md",
+      "target": "docs/ecosystem.md"
+    },
+    {
+      "source": "docs/ecosystem-companions.md",
+      "target": "docs/ecosystem-companions.md"
+    },
+    {
       "source": "docs/feedback.md",
       "target": "docs/feedback.md"
     },
     {
       "source": "docs/getting-started.md",
       "target": "docs/getting-started.md"
+    },
+    {
+      "source": "docs/harmony.md",
+      "target": "docs/harmony.md"
     },
     {
       "source": "docs/midi-capabilities.md",
@@ -74,6 +114,10 @@
       "target": "docs/pipette.md"
     },
     {
+      "source": "docs/playable-materials.md",
+      "target": "docs/playable-materials.md"
+    },
+    {
       "source": "docs/practice-review.md",
       "target": "docs/practice-review.md"
     },
@@ -90,8 +134,16 @@
       "target": "docs/releases/0.4.0.md"
     },
     {
+      "source": "docs/releases/0.5.0.md",
+      "target": "docs/releases/0.5.0.md"
+    },
+    {
       "source": "docs/selection-interfaces.md",
       "target": "docs/selection-interfaces.md"
+    },
+    {
+      "source": "docs/set-builder.md",
+      "target": "docs/set-builder.md"
     },
     {
       "source": "docs/set-map.md",
@@ -100,6 +152,10 @@
     {
       "source": "docs/set-workshop.md",
       "target": "docs/set-workshop.md"
+    },
+    {
+      "source": "docs/shuttle.md",
+      "target": "docs/shuttle.md"
     },
     {
       "source": "docs/site-maintenance.md",
@@ -112,6 +168,10 @@
     {
       "source": "docs/status.md",
       "target": "docs/status.md"
+    },
+    {
+      "source": "docs/stems.md",
+      "target": "docs/stems.md"
     },
     {
       "source": "docs/stitch.md",
@@ -136,6 +196,10 @@
     {
       "source": "docs/whisker.md",
       "target": "docs/whisker.md"
+    },
+    {
+      "source": "docs/why-pocket.md",
+      "target": "docs/why-pocket.md"
     },
     {
       "source": "docs/workspace.md",
@@ -194,6 +258,22 @@
       "target": "assets/pip.svg"
     },
     {
+      "source": "assets/ecosystem-layers.svg",
+      "target": "assets/ecosystem-layers.svg"
+    },
+    {
+      "source": "assets/evidence-flow.svg",
+      "target": "assets/evidence-flow.svg"
+    },
+    {
+      "source": "assets/ecosystem-studio.mjs",
+      "target": "assets/ecosystem-studio.mjs"
+    },
+    {
+      "source": "assets/musical-ecosystem-architecture-atlas.pdf",
+      "target": "assets/musical-ecosystem-architecture-atlas.pdf"
+    },
+    {
       "source": "assets/social-card.png",
       "target": "assets/social-card.png"
     },
@@ -217,7 +297,10 @@
       "Home": "index.md"
     },
     {
-      "Start here": [
+      "Pocket": [
+        {
+          "Why Pocket": "docs/why-pocket.md"
+        },
         {
           "Your first experiment": "docs/getting-started.md"
         },
@@ -228,27 +311,75 @@
           "Use Pocket with an agent": "docs/agents.md"
         },
         {
+          "Clasp: local gateway": "docs/clasp.md"
+        },
+        {
           "All guides": "docs/README.md"
         }
       ]
     },
     {
-      "Practice and listening": [
+      "AURAL": [
+        {
+          "What AURAL is": "docs/aural.md"
+        },
+        {
+          "Inside an .aural store": "docs/aural-format.md"
+        },
+        {
+          "Rhythm, harmony & comparisons": "docs/aural-analysis.md"
+        },
+        {
+          "Scores, passages & bridges": "docs/aural-scores-and-bridges.md"
+        }
+      ]
+    },
+    {
+      "Ecosystem": [
+        {
+          "Ecosystem & interactive map": "docs/ecosystem.md"
+        },
+        {
+          "Companion suites": "docs/ecosystem-companions.md"
+        }
+      ]
+    },
+    {
+      "Audio analysis & transcription": [
+        {
+          "Peek: inspect one passage": "docs/peek.md"
+        },
+        {
+          "Chalk: transcription & notation": "docs/chalk.md"
+        },
+        {
+          "Stem isolation": "docs/stems.md"
+        },
+        {
+          "Explicit DSP adapters": "docs/dsp-adapters.md"
+        }
+      ]
+    },
+    {
+      "Practice & listening": [
         {
           "Musical context & practice": "docs/musical-context.md"
         },
         {
           "Practice review": "docs/practice-review.md"
-        },
-        {
-          "Peek: inspect a recording": "docs/peek.md"
         }
       ]
     },
     {
-      "MIDI and sound": [
+      "MIDI, harmony & sound": [
+        {
+          "Harmony & voicings": "docs/harmony.md"
+        },
         {
           "MIDI & sound tools": "docs/midi.md"
+        },
+        {
+          "Playable sample zones": "docs/playable-materials.md"
         },
         {
           "What's supported": "docs/midi-capabilities.md"
@@ -275,7 +406,7 @@
       ]
     },
     {
-      "Records and sets": [
+      "Sets & crates": [
         {
           "Choosing records": "docs/selection-interfaces.md"
         },
@@ -290,6 +421,12 @@
         },
         {
           "Local workspace": "docs/workspace.md"
+        },
+        {
+          "Offline Live set builder": "docs/set-builder.md"
+        },
+        {
+          "Shuttle: live crate play": "docs/shuttle.md"
         }
       ]
     },
@@ -332,6 +469,9 @@
         },
         {
           "Changelog": "CHANGELOG.md"
+        },
+        {
+          "Release notes 0.5": "docs/releases/0.5.0.md"
         },
         {
           "Release notes 0.4": "docs/releases/0.4.0.md"

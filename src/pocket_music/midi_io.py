@@ -544,6 +544,8 @@ def midi_export(material: ArtifactHandle | MaterialRecord, store_root: str, outp
             losses.append('custom_tuning')
         if any(n['mute'] for n in record['notes']):
             losses.append('muted_notes_omitted')
+        if any('written_pitch' in n for n in record['notes']):
+            losses.append('written_pitch_omitted')
         if any(s.get('kind') == 'live_clip' for s in record['sources']):
             losses.append('opaque_native_note_payload')
         if any(s.get('kind') == 'smf' and s.get('format') == 2 for s in record['sources']):

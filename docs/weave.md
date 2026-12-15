@@ -69,10 +69,18 @@ URI and identified audio SHA when available; unknown audio identity stays null.
 ## Constraints and exploration
 
 Anchors must occur in the supplied **relative order**. They are not fixed opening,
-closing or time positions. Exclusions, unavailable entries, required local audio
-and directed `avoid_pairs` remain hard constraints. A pair `["a", "b"]` forbids
-only that adjacency in that direction. Contradictory constraints fail before any
-plan is written. Each route contains unique tracks, with a maximum of 100.
+closing or time positions. Optional brief constraints give more shape when you
+want it: `opener_track_id` and `closer_track_id` pin the opening and closing
+slots, `chapter_waypoints` pin or require named waypoint tracks by 1-based
+`position` or normalized `route_progress` (`0`–`1`) with optional `label` tags,
+`tempo_arc` constrains attributed BPM progression (`climb`, `arch` or
+`monotonic_descent`), and `harmonic_character` (`consonant`, `modal_jazz` or
+`monk_tension`) forwards harmonic-relation scoring into Whisker. Exclusions,
+unavailable entries, required local audio and directed `avoid_pairs` remain hard
+constraints. A pair `["a", "b"]` forbids only that adjacency in that direction.
+Contradictory constraints (including colliding pins or impossible tempo arcs)
+fail before any plan is written. Each route contains unique tracks, with a
+maximum of 100.
 
 The same bag, brief, seed, feedback history and provider version yield the same
 route contents. Creation timestamps identify separate saved attempts. Different

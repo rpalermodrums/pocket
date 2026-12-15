@@ -41,3 +41,7 @@ models/
 /PRODUCT.md
 /DESIGN.md
 /.impeccable/
+
+# Local agent session settings/worktrees and local Ableton scratch project.
+/.claude/
+/Untitled Project/
