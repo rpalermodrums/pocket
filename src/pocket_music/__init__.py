@@ -39,7 +39,7 @@ from .capabilities import PUBLIC_CAPABILITIES
 
 _PUBLIC.update({row[0]: row[1] for row in PUBLIC_CAPABILITIES})
 _PUBLIC['capabilities_list'] = 'capabilities'
-_MODULES = ("peek", "thread", "stitch", "weave", "whisker", "baste", "pipette", "clasp")
+_MODULES = ("peek", "thread", "stitch", "weave", "whisker", "baste", "pipette", "clasp", "chalk")
 __all__ = ["__version__"] + list(_PUBLIC) + list(_MODULES)
 
 

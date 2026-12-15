@@ -228,6 +228,8 @@ def build_server(error_format=None):
         "Stitch for controlled transition trials, Weave for set routes and Whisker for next-record options. "
         "Baste reads fresh live state without saving; runtime IDs are not durable handles. "
         "Pipette promotes an explicit kept saved trial into a new project with sealed lineage. "
+        "Chalk separates, labels, transcribes and engraves multi-part audio into hypothesis AURAL editions "
+        "and draft SMF/ABC/MusicXML scores; promotion to authored pocket.aural-score/v1 requires explicit attribution. "
         "Prefer these primary names; older tool names "
         "remain compatibility aliases. Keep evidence separate from musical approval. "
         "Never infer bar one solely from tempo. Native export remains supervised. "
@@ -333,7 +335,8 @@ def build_server(error_format=None):
                                   'warp_slice_with_quantized_preroll', 'prepare_pitch_locked_slot_media',
                                   'set_build_als',
                                   'set_audition_plan', 'set_audition_review',
-                                  'stem_extract_eq', 'stem_separate_sam'} and (module != 'shuttle' or read_only or name == 'shuttle_act')
+                                  'stem_extract_eq', 'stem_separate_sam',
+                                  'chalk_separate', 'chalk_transcribe', 'chalk_export', 'chalk_promote'} and (module != 'shuttle' or read_only or name == 'shuttle_act')
         server.add_tool(_compact_response(function, _STRICT_INPUT_OVERRIDES.get(name)),
                         name=name, description=description,
                         structured_output=False,

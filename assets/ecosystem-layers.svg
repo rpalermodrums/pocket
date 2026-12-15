@@ -120,7 +120,7 @@
     <!-- Row 1 chips -->
     <g transform="translate(20, 60)">
       <rect width="152" height="30" rx="7" class="chip"/>
-      <text x="76" y="19" text-anchor="middle" class="chip-text">Peek (passages)</text>
+      <text x="76" y="19" text-anchor="middle" class="chip-text">Chalk &amp; Peek</text>
     </g>
     <g transform="translate(182, 60)">
       <rect width="152" height="30" rx="7" class="chip"/>

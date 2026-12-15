@@ -87,17 +87,24 @@ Authored scores, MusicXML/ABC/MIDI export, timed lyrics and MIDI bridges.
 
 ## Meet the toolkit
 
-The names come from the pocket itself: it's sewn with thread and stitches, and
-Pip, the field mouse who lives in it, peeks out and feels the way with whiskers.
+The names come from the pocket itself: it's sewn with thread and stitches,
+marked with chalk, and Pip, the field mouse who lives in it, peeks out and
+feels the way with whiskers.
 
-<p class="group-label">Audio analysis, stems and DSP · no DAW needed</p>
+<p class="group-label">Audio analysis, transcription and stems · no DAW needed</p>
 
-<div class="cards cards-3" markdown>
+<div class="cards" markdown>
 <div class="card" markdown>
 [Peek](../docs/peek.md)
 {: .card-title }
 
 Look inside one bounded passage: attacks, pulse candidates, tempo drift and tonal hints.
+</div>
+<div class="card" markdown>
+[Chalk](../docs/chalk.md)
+{: .card-title }
+
+Separate, label, transcribe, quantize and engrave multi-part recordings into AURAL and MusicXML.
 </div>
 <div class="card" markdown>
 [Stem isolation](../docs/stems.md)
