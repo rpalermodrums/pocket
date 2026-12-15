@@ -22,6 +22,7 @@ page = query_record_bag(bag["handle"], limit=20)
 ```
 
 Public functions are `create_record_bag(tracks, output_dir, title)`,
+`create_aural_record_bag(tracks, output_dir, title)`,
 `load_record_bag(handle)`, `query_record_bag(handle, query="", *, limit=20,
 offset=0)` and `revise_record_bag(handle, tracks, output_dir, title=None)`.
 The `BagHandle` contains schema `pocket.record-bag-handle/v1`, manifest path and
@@ -30,11 +31,10 @@ directories must be new. Revisions retain the parent handle and never rewrite an
 earlier catalog. Input order and stable track IDs are preserved; duplicate IDs
 are rejected. Search matches IDs, titles, artists and tags, with explicit paging.
 
-Inputs use `selection_types.BagTrackInput`. Optional unknown fields may be absent
+Inputs use `selection_types.BagTrackInput` (or `AuralBagTrackInput` when passing `aural_path` to `create_aural_record_bag`). Optional unknown fields may be absent
 or null. A nonempty profile must explicitly attribute values to `user`,
-`agent_hypothesis` or `measured`. Energy and vocal density use 0–1, and BPM uses
-20–400, with at most eight BPM candidates. These are supplied values and
-attributions; the bag never invents a measured key, energy, tempo or listening
+`agent_hypothesis` or `measured`. Energy, vocal density, `sub_bass_weight` and `syncopation` use 0–1, and BPM uses
+20–400, with at most eight BPM candidates. `create_aural_record_bag` verifies each `.aural` store against the recording's identity, fills only missing acoustic fields (`bpm`, `bpm_candidates`, `key`, `sub_bass_weight`, `spectral_centroid`, `syncopation`, `intro_chroma`, `outro_chroma`, `integrated_lufs`, `crest_factor_db`, `tonal_confidence`, `modulation_detected`) with `provenance: "measured"`, preserves caller-supplied annotations and records `measured_musical_properties_added` in the summary. These are supplied values or measured signal properties, never a human listening
 verdict. Spotify-derived catalog
 metadata remains identified by `catalog_source`; model input provenance is a
 separate contract. Unavailable entries can remain in the bag with `available:

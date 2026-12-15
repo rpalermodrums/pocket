@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  draftHasContent, draftStale, formatSeconds, intervalError, listeningState, newClientRequestId, newDraft,
-  reportLine, reportPayload, saveProblem, secondsToFrame, shortcutAllowed, switchBlocked,
+  draftHasContent, draftStale, formatSeconds, intervalCoverage, intervalError, listeningState, newClientRequestId,
+  newDraft, reportLine, reportPayload, saveProblem, secondsToFrame, shortcutAllowed, switchBlocked, wholeInterval,
 } from "../src/pocket_music/web/practice-review/review-model.mjs";
 
 test("frame conversion is explicit and displayed", () => {
@@ -35,6 +35,30 @@ test("intervals must be nonempty, ordered and inside the item", () => {
   assert.match(intervalError(-1, 5, 10), /inside/);
   assert.match(intervalError(0, 11, 10), /inside/);
   assert.match(intervalError(0.5, 5, 10), /both/);
+});
+
+test("the whole preview is an explicit first-to-last-frame mark", () => {
+  assert.deepEqual(wholeInterval(755200), {start: 0, end: 755200});
+  const {start, end} = wholeInterval(16000);
+  assert.equal(intervalError(start, end, 16000), null);
+  // A new draft never starts with an interval: marking the whole preview is a choice.
+  assert.equal(newDraft("variant-1", "a".repeat(64)).start, null);
+});
+
+test("coverage makes a partial span obvious before saving", () => {
+  const whole = intervalCoverage(0, 755200, 755200, 48000);
+  assert.deepEqual(whole, {left: 0, width: 1, whole: true, text: "Covers the whole preview."});
+  // NF-03's case: marked from a paused playhead, so the beginning is left out.
+  const late = intervalCoverage(280454, 480000, 755200, 48000);
+  assert.equal(late.whole, false);
+  assert.equal(late.left, 280454 / 755200);
+  assert.equal(late.width, (480000 - 280454) / 755200);
+  assert.equal(late.text, "Leaves out the first 0:05.843 and the last 0:05.733 of the preview.");
+  assert.equal(intervalCoverage(0, 8000, 16000, 8000).text, "Leaves out the last 0:01.000 of the preview.");
+  assert.equal(intervalCoverage(8000, 16000, 16000, 8000).text, "Leaves out the first 0:01.000 of the preview.");
+  assert.equal(intervalCoverage(null, 10, 10, 8000), null);
+  assert.equal(intervalCoverage(5, 5, 10, 8000), null);
+  assert.equal(intervalCoverage(0, 10, 10, 0), null);
 });
 
 test("a draft with content never moves to another item or preview", () => {

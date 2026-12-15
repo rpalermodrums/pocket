@@ -15,7 +15,7 @@ python -m http.server 8765 --bind 127.0.0.1 --directory private/site-build/revie
 
 Open `http://127.0.0.1:8765/pocket/`. Choose a new output directory for each build. The builder refuses an existing destination, untracked or symlinked public sources and links to unlisted local material. Stage newly added public files before building; staging is not permission to commit private content.
 
-The output includes a hashed publication manifest. The generated provider/reference JSON comes from `examples/export_contracts.py` and the installed package; a source-revision mismatch is refused. It includes actual Python/CLI/MCP inputs and explicitly does not claim a general HTTP API or closed output schemas. Legacy MCP names remain distinguishable from registered composable providers.
+The output includes a hashed publication manifest. The generated provider/reference JSON comes from `examples/export_contracts.py` and the installed package; a source-revision mismatch is refused. It includes actual Python/CLI/MCP inputs and explicitly does not claim a remote HTTP service or closed output schemas. Legacy MCP names remain distinguishable from registered composable providers.
 
 Run `python -m pytest -q tests/test_public_site.py` for publication boundary regressions. The docs workflow also builds the site, checks internal links and verifies the first experiment. Browser review should cover the home page, a long guide, search, the provider reference, keyboard navigation, light and dark color schemes, narrow screens and the 404 page.
 
@@ -27,9 +27,10 @@ The home page is `site/home.md`. It uses `md_in_html` blocks for the hero, princ
 
 ### Voice and brand
 
-- **Plain, exact and warm.** Say what a tool does and what it won't do, in that order. Prefer everyday musical language ("the second time through", "bar one") and introduce technical terms once.
-- **Pip and the pocket.** Pocket's identity is Pip, the field mouse in a terracotta record sleeve, and the tool names that come from a sewn pocket (Thread, Stitch, Weave, Baste, Pipette) and from Pip (Peek, Whisker). Use this lightly: one line of color per page at most.
-- **Honest about evidence.** Never imply that a check, render or score is a musical verdict. Don't invent endorsements, listening results or approval. The living practice partner is a post-v1 aim, not a current feature.
+- **Plain, exact and warm.** Say what a tool does and what it won't do, in that order. Prefer everyday musical language ("the second time through", "bar one") and introduce technical terms once. Use **music makers** rather than *musicians* so the docs stay inclusive of producers, engineers, composers, selectors and non-instrumentalists.
+- **Pip and the pocket.** Pocket's identity is Pip, the field mouse in a terracotta pocket/record sleeve, and the tool names that come from a sewn pocket (Thread, Stitch, Weave, Baste, Pipette, Chalk and Clasp) and from Pip (Peek, Whisker), with AURAL as the evidence backbone underneath. Use the metaphor lightly: one line of color per page at most.
+- **Genre-agnostic superpowers, in flow.** Pocket is an ever-evolving, genre-agnostic suite of tools aimed at giving music makers superpowers to produce incredible music on a computer while staying in flow — not a single end-state product, genre tool or DJ-only app. Keep DJ-set and crate language scoped to the dedicated `Sets & crates` guides; write core, AURAL, Chalk, Clasp, practice, harmony, MIDI, stem and DSP guides for music in general.
+- **Honest about evidence.** Never imply that a check, render or score is a musical verdict. Don't invent endorsements, listening results or approval, and keep what exists today clearly distinct from future directions.
 - **Pocket is its own thing.** Name other software only when Pocket works with it, plans to, or openly takes inspiration from it.
 - **Palette.** The theme's colors come from the artwork: ink blue `#254f70`, paper `#f5f1e8` and sleeve terracotta `#c7795c`, with a dark scheme derived from them. Text is set in the bundled Atkinson Hyperlegible Next.
 

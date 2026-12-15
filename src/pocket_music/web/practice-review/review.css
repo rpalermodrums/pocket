@@ -48,6 +48,9 @@ fieldset { border: 1px solid var(--line); border-radius: 8px; margin: .8rem 0; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
 .row label { flex: 1 1 160px; }
 .guard { border: 2px solid var(--warn); border-radius: 8px; padding: 8px 12px; margin: .6rem 0; }
+.span { position: relative; height: 12px; margin: .6rem 0 .2rem; background: var(--panel);
+        border: 1px solid var(--line); border-radius: 4px; }
+.span-fill { position: absolute; top: 0; bottom: 0; background: var(--accent); border-radius: 3px; }
 .occurrences { padding-left: 1.2rem; color: var(--muted); font-size: .92rem; }
 #reports { list-style: none; padding: 0; display: grid; gap: 8px; }
 #reports li, #receipt { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }

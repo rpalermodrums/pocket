@@ -1,0 +1,65 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pocket Clasp — Local Gateway</title>
+  <link rel="stylesheet" href="/clasp.css">
+</head>
+<body>
+  <header class="clasp-header">
+    <div class="clasp-brand">
+      <img src="/pip.svg" alt="Pip the Pocket field mouse" class="clasp-mark" width="44" height="44">
+      <div>
+        <p class="clasp-eyebrow">Local Gateway · pocket.clasp/v1</p>
+        <h1>Pocket Clasp</h1>
+      </div>
+    </div>
+    <div class="clasp-status-bar" id="status-pills" aria-live="polite"></div>
+  </header>
+
+  <main class="clasp-main">
+    <p class="clasp-lead">
+      One local loopback boundary between focused musical micro-apps and Pocket's verified providers.
+      Every request is schema-checked, workspace-scoped and returns <code>pocket.error/v3</code> on refusal.
+    </p>
+
+    <div id="error-banner" class="clasp-error" role="alert" hidden></div>
+
+    <section aria-labelledby="apps-heading" class="clasp-section">
+      <div class="clasp-section-head">
+        <h2 id="apps-heading">Mounted Micro-Apps</h2>
+        <span class="clasp-meta" id="apps-count"></span>
+      </div>
+      <div id="apps-list" class="clasp-app-grid"></div>
+    </section>
+
+    <section aria-labelledby="workspaces-heading" class="clasp-section">
+      <div class="clasp-section-head">
+        <h2 id="workspaces-heading">Authorized Workspaces</h2>
+        <span class="clasp-meta" id="provider-count"></span>
+      </div>
+      <ul id="workspaces-list" class="clasp-kv-list"></ul>
+    </section>
+
+    <section aria-labelledby="endpoints-heading" class="clasp-section">
+      <h2 id="endpoints-heading">Gateway Endpoints</h2>
+      <dl class="clasp-endpoints">
+        <dt><code>GET /clasp/v1/info</code></dt>
+        <dd>Gateway policy, workspace aliases and mounted micro-apps.</dd>
+        <dt><code>GET /clasp/v1/capabilities</code></dt>
+        <dd>Live capability discovery annotated with gateway allow/refuse status.</dd>
+        <dt><code>GET /clasp/v1/providers</code></dt>
+        <dd>Registered providers and Draft 2020-12 strict input schemas.</dd>
+        <dt><code>POST /clasp/v1/providers/&lt;name&gt;</code></dt>
+        <dd>Invoke a provider strictly inside authorized workspaces (requires CSRF or Bearer token).</dd>
+        <dt><code>GET /clasp/v1/client.mjs</code></dt>
+        <dd>Zero-dependency browser ES module SDK for custom micro-apps.</dd>
+      </dl>
+    </section>
+  </main>
+
+  <script type="module" src="/clasp.js"></script>
+</body>
+</html>

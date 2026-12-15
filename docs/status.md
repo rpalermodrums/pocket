@@ -1,68 +1,142 @@
 # Status and direction
 
-Pocket is open source under the AGPL ([licensing](../LICENSING.md)), public and
-in early development. The package version is 0.5.0.dev0, a development version;
-0.4.0 was the last version released under the MIT License. The
-[changelog](../CHANGELOG.md) separates development milestones from published
-releases. Pocket hasn't been published to a package index yet, so install it
-from a checkout, as described in
+> **In brief.** Pocket is free and open source under AGPL-3.0-only
+> ([licensing](../LICENSING.md)), public and in early development
+> (`0.5.0`). Most of the toolkit — AURAL whole-recording stores, Chalk
+> transcription and notation, Clasp local micro-app hosting, musical context
+> and practice review, harmony and MIDI tools, stem isolation and explicit
+> offline DSP — works locally with no DAW required. Ableton Live adapters are
+> optional and narrowly qualified.
+
+The current tagged version is `0.5.0`, Pocket's first release under
+AGPL-3.0-only (`0.4.0` was the last release under the MIT License). The
+[changelog](../CHANGELOG.md) and [0.5 release notes](releases/0.5.0.md)
+summarize what landed in this milestone. Pocket hasn't been published to
+a package index yet, so install it from a checkout as described in
 [your first experiment](getting-started.md). Its distribution name is
-`pocket-music`. The package called `pocket` on PyPI is an unrelated project.
+`pocket-music`; the unrelated package named `pocket` on PyPI is a different
+project.
 
 ## Available now
 
-**Practice and listening, with no DAW.** The standalone path connects exact
-recording passages, named source and timeline clocks, repeated occurrences,
-internal cues, attributed interpretations, literal edits, exact audio
-comparisons and scoped listening reports. Declared join envelopes add a narrow,
-explicit fade at passage joints. See [musical context and practice](musical-context.md).
+**AURAL evidence backbone (no DAW needed).** Portable `.aural` SQLite editions
+(`pocket.aural/v1`) store whole-recording signal bands, ITU-R BS.1770-4
+loudness, drum/onset grids, tempo-fold and phrase grid-stability checks
+(`analyze_grid_stability`), groove feel, split-register chord hypotheses and
+integer semitone pitch-shift rankings (`recommend_harmonic_pitch_shift`),
+bar-by-bar sibling edition comparisons, authored polyphonic scores (with MIDI,
+ABC and MusicXML 4.0 export), timed lyrics/annotations, multi-source
+layer/overlap-flam/handoff audits (`aural_layer_audit`, `measure_overlap_flams`,
+`aural_handoff`), live capture sealing and bidirectional bridges with Pocket's
+MIDI and harmony stores. See [what AURAL is](aural.md).
 
-**A listening page.** `pocket practice-review` serves a local page that plays a
-comparison through declared browser previews and saves attributed reports naming
-the exact preview and interval heard. Verified preview bytes are the player's
-input. They don't prove what a device played. So far, Chromium is the only
-browser qualified for the preview format. See [practice review](practice-review.md).
+**Bounded audio analysis, transcription and stems (no DAW needed).**
+[Peek](peek.md) inspects single bounded passages without writing files.
+[Chalk](chalk.md) orchestrates multi-part source separation, role/clef
+classification, monophonic/polyphonic/drum transcription (`tonal_focus`,
+`horns_focus`, SHA-256-verified & crop-rebased `aural_reconcile`), feel-aware
+MDL quantization and grand-staff engraving into `.aural` hypothesis editions
+and MusicXML/ABC/MIDI/PDF exports before explicit human promotion.
+[Stem isolation](stems.md) provides zero-phase EQ/Mid-Side carving
+(`stem_extract_eq`) and isolated offline SAM Audio / custom-adapter separation
+(`stem_model_inspect`, `stem_separate_sam`).
 
-**Recordings, MIDI and sets.** [Peek](peek.md) inspects recordings. The
-[MIDI and sound tools](midi.md) create, edit and export material. The
-[selection tools](selection-interfaces.md) plan and play sets of records, and
-they include a local workspace page.
+**Practice, listening and review (no DAW needed).**
+[Musical context and practice](musical-context.md) binds exact recording
+passages, named clocks, repeated occurrences, internal cues, attributed
+interpretations, literal edits, join envelopes and exact audio comparisons.
+`pocket practice-review` serves a local browser page for listening to
+comparisons — including practice renders, context revisions and deterministic
+MIDI reference audio — and saving attributed reports pinned to the exact audio
+and interval heard. Chromium is currently the only browser qualified for the
+preview format; see [practice review](practice-review.md).
 
-**Ableton Live, narrowly.** [Thread](thread.md), [Stitch](stitch.md),
-[Baste](baste.md) and [Pipette](pipette.md) work with Ableton Live 12. Each
-native workflow has its own setup and a deliberately narrow, tested profile. A
-tool's name in the list is not a promise that your installation is qualified.
-Check `capabilities_list` and [what's supported](midi-capabilities.md).
+**MIDI, harmony and playable sample zones (no DAW needed).**
+[Harmony, voicings and reference synthesis](harmony.md) authors rational-time
+chord progressions, enharmonic spellings, constrained voicings alongside
+`no_addition`, and deterministic NumPy/SciPy reference audio.
+[MIDI and sound tools](midi.md) cover immutable MIDI material, edits with
+locks, phrase structure, control curves, per-note expression plans and sound
+plans. [Playable sample zones](playable-materials.md) cut exact source-frame
+pad kits and recover recorded MIDI takes.
 
-## Next
+**Explicit offline DSP adapters (opt-in).** Core Pocket stays lean
+(`numpy`, `scipy`, `soundfile`) with zero implicit processing. Under named,
+versioned profiles in [DSP adapters](dsp-adapters.md), Pocket supports
+dependency-free Catmull-Rom cubic interpolation (`catmull_rom_cubic/v1`),
+28-bit polyphase sinc resampling via `ffmpeg` `aresample` (`libsoxr` /
+`libsoxr_28bit/v1`), pitch- and formant-preserving time-stretching via
+`ffmpeg` `rubberband` (`librubberband_mixed_formant/v1`), quantized bar-aligned
+pre-roll warping, and optional `pedalboard` offline effect chains via the
+`pocket-music[dsp]` extra (`pedalboard_dsp/v1`). General MIR bundles such as
+`librosa` stay out of core to keep dependencies light and measurements
+reproducible across machines.
 
-The next step is for a musician to use the [practice review page](practice-review.md)
-on a small real comparison and record attributed reports. Nobody has done this
-yet. The automated tests, including optional Chromium browser checks, cover the
-previews, saved reports and page behavior. They say nothing about musical
-usefulness or what a speaker plays.
+**Ableton Live adapters (optional, narrow and supervised).**
+[Thread](thread.md) (including four-gate offline `.als` XML verification via
+`validate_als_integrity`), [Stitch](stitch.md), [Baste](baste.md) and
+[Pipette](pipette.md) work with Ableton Live 12 under explicit, narrow profiles.
+Check `capabilities_list` and [what's supported](midi-capabilities.md) for what
+is implemented vs. natively qualified on your environment.
 
-The installed provider reference and `capabilities_list` always take precedence
-over roadmap language.
+**Sets, crates and live play (dedicated corner).**
+[Record bags](record-bag.md) (including optional AURAL enrichment and read-only
+`audit_crate_candidates` byte-SHA hygiene checks),
+[Weave](weave.md), [Whisker](whisker.md), the local [workspace](workspace.md),
+the [offline Live set builder and audition review](set-builder.md)
+(`set_build_als`, `set_audition_plan`, `set_audition_review`,
+`verify_render_delivery`) and experimental
+[Shuttle](shuttle.md) support crate planning, DJ-set construction and live
+selection, alongside optional [recording acquisition](acquisition.md),
+[Spotify](spotify-bridge.md) and [music embeddings](music-embeddings.md)
+adapters.
+
+**Clasp local gateway (no DAW needed).**
+[Clasp](clasp.md) (`pocket clasp --workspace ...`) provides Pocket's thin
+loopback-only (`127.0.0.1`) gateway boundary (`pocket.clasp/v1`) with strict
+Draft 2020-12 input schema validation, explicit workspace path/symlink scoping,
+read-only and domain policy flags, human-vs-agent attribution enforcement,
+`pocket.error/v3` refusals, byte-range workspace audio streaming, a browser ES
+module SDK (`/clasp/v1/client.mjs`), and `--app-dir` / `--apps-dir` micro-app
+mounting.
+
+## What's next
+
+- Real-world evaluation by music makers of [practice review](practice-review.md),
+  [Chalk](chalk.md) transcription accuracy across diverse ensembles, and
+  [AURAL](aural.md) cross-edition workflows, recording attributed listening
+  reports where tools help or fall short.
+- Growing focused official and community **micro-applications** on top of
+  [Clasp](clasp.md) (Layer 4, mounted via `--apps-dir` or `--app-dir`) so music
+  makers can inspect AURAL editions, compare chord voicings, audition stems and
+  explore providers directly in the browser.
+- Expanding qualified native DAW and audio-derived profiles only where backed
+  by explicit evidence (see [roadmap milestones](midi-capabilities.md#roadmap-milestones)).
+
+The installed [provider reference](https://rpalermodrums.github.io/pocket/reference/)
+and `capabilities_list` always take precedence over roadmap notes.
 
 ## Where it's heading
 
-Pocket isn't exclusive to any one genre, instrument, or DAW. It's a toolkit for
-music in general, spanning practice, composition and performance.
+Pocket isn't built around a single destination use case, genre, instrument or
+DAW. It's an ever-evolving, genre-agnostic suite of tools for making music —
+spanning analysis, transcription, sound and stem work, composition, practice,
+arrangement and performance.
 
-After version 1, the aim is a responsive, living "band in a box": a practice
-partner that follows the form, comps, trades and adjusts to the musician in real
-time. Jazz is an important proving ground.
-
-That work needs real-time design, recovery when things go wrong, genuine musical
-interaction and careful listening evaluation. Offline evidence, synthetic tests
-and saved projects can't establish those abilities. There's no announced date,
-no promise of universal DAW support and no plan for automatic musical judgment.
+The aim is to give music makers superpowers and level them up to produce
+incredible music on a computer while staying in flow: removing the friction,
+guesswork and bookkeeping that pull you out of the music, while keeping every
+time conversion explicit, every experiment reversible and every creative choice
+yours. Each new capability still has to earn its place through real design,
+honest evidence and careful listening evaluation; offline checks, synthetic
+tests and saved projects never stand in for musical judgment, and there is no
+promise of universal DAW support or automatic taste.
 
 ## Evidence you can inspect
 
-Public tests generate their own audio. Provider contracts come from the
-installed package and live MCP discovery. Real recordings and listening notes
-stay on the machines of the people who made them. A native observation, a
-rendered file, a signal check and a human listening report each answer a
-different question, and none of them stands in for another.
+Public tests generate their own audio and MIDI at runtime. Provider contracts
+come from the installed package and live MCP discovery. Real recordings and
+listening notes stay on the machines of the people who made them. A signal
+measurement, a transcription hypothesis, a saved project, a rendered file and
+a human listening report each answer a different question, and none of them
+stands in for another.

@@ -44,6 +44,23 @@ export function intervalError(start, end, frames) {
   return null;
 }
 
+// "Whole preview" is an explicit mark from the first frame to the last, never a default.
+export function wholeInterval(frames) {
+  return {start: 0, end: frames};
+}
+
+// Where the marked span sits in the preview, so a partial span is obvious before saving.
+// Fractions position the bar; the text says in seconds what the span leaves out.
+export function intervalCoverage(start, end, frames, rate) {
+  if (intervalError(start, end, frames) || !Number.isInteger(rate) || rate <= 0) return null;
+  const whole = start === 0 && end === frames;
+  const left = [];
+  if (start > 0) left.push(`the first ${formatSeconds(frameToSeconds(start, rate))}`);
+  if (end < frames) left.push(`the last ${formatSeconds(frameToSeconds(frames - end, rate))}`);
+  return {left: start / frames, width: (end - start) / frames, whole,
+          text: whole ? "Covers the whole preview." : `Leaves out ${left.join(" and ")} of the preview.`};
+}
+
 export function newDraft(itemId, previewSha) {
   return {itemId, previewSha, start: null, end: null, actor: "", note: "", decision: "", listened: false,
           clientRequestId: null};

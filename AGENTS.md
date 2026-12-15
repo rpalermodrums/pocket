@@ -2,7 +2,7 @@
 
 Pocket is public and in early development. Do not change repository visibility without the maintainer's explicit instruction. Read [key ideas](docs/concepts.md) for the vocabulary used below.
 
-The current scope includes Peek, Thread, Stitch, Weave, Whisker, Baste and Pipette. Selection has optional Spotify catalog/playlist, source-acquisition and local-embedding adapters plus a loopback browser workspace. Transcription models, a general audio editor and full-set bounce automation remain follow-up decisions, not implied dependencies.
+The current scope includes AURAL, Clasp, Chalk, Peek, Thread, Stitch, Weave, Whisker, Baste and Pipette. Selection has optional Spotify catalog/playlist, source-acquisition and local-embedding adapters plus a loopback browser workspace. A general audio editor and full-set bounce automation remain follow-up decisions, not implied dependencies.
 
 Prefer the canonical tool names in new docs and calls. Baste is a fresh read-only Live observer; Pipette promotes explicit kept saved Stitch candidates into new projects. Preserve compatibility aliases and existing serialized identifiers; [name compatibility](docs/compatibility.md) distinguishes interface names from stable provider functions and data formats.
 
