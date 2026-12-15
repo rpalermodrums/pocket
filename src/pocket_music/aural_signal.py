@@ -473,9 +473,18 @@ def measure_loudness_pcm(
         ms_blocks = np.mean(trimmed * trimmed, axis=(1, 2))
         active = ms_blocks[ms_blocks >= 10.0 ** (-45.0 / 10.0)]
         body_ms = float(np.median(active)) if len(active) else float(np.mean(ms_blocks))
+        if len(active) >= 2:
+            active_db = 10.0 * np.log10(np.maximum(active, 1e-12))
+            p90_db = float(np.percentile(active_db, 90.0))
+            club_blocks = active[active_db >= max(-45.0, p90_db - 10.0)]
+            club_body_ms = float(np.median(club_blocks)) if len(club_blocks) else body_ms
+        else:
+            club_body_ms = body_ms
     else:
         body_ms = float(np.mean(data * data))
+        club_body_ms = body_ms
     active_rms_dbfs = 10.0 * math.log10(max(body_ms, 1e-12))
+    body_rms_dbfs = 10.0 * math.log10(max(club_body_ms, 1e-12))
 
     if sample_rate >= 8000 and len(data) >= max(32, int(round(0.1 * sample_rate))):
         sos_k = _k_weight_sos(sample_rate)
@@ -511,6 +520,7 @@ def measure_loudness_pcm(
     return {
         'integrated_lufs': round(float(integrated_lufs), 3),
         'active_rms_dbfs': round(float(active_rms_dbfs), 3),
+        'body_rms_dbfs': round(float(body_rms_dbfs), 3),
         'sample_peak_dbfs': round(float(sample_peak_dbfs), 3),
         'p9995_dbfs': round(float(p9995_dbfs), 3),
         'p9995_linear': round(float(p9995_lin), 6),

@@ -514,3 +514,149 @@ def acquire_source(
                        "ready_for_analysis": False})
     digest = _seal(folder, "receipt.json", result)
     return {**result, "path": str(folder / "receipt.json"), "sha256": digest}
+
+
+CRATE_AUDIT_SCHEMA = "pocket.crate-audit/v1"
+_AUDIO_EXTS = frozenset({".wav", ".flac", ".mp3", ".m4a", ".aiff", ".aif", ".ogg", ".opus"})
+_DEFAULT_JUNK_PATTERNS = (
+    r"\bdj[\s_-]*mix\b",
+    r"\bboiler[\s_-]*room\b",
+    r"\bessential[\s_-]*mix\b",
+    r"\bradio[\s_-]*show\b",
+    r"\bpodcast\b",
+    r"\bslowed[\s+_-]*(\+|and|&)?[\s_-]*reverb\b",
+    r"\bnightcore\b",
+    r"\b1[\s_-]*hour\b",
+    r"\bteaser\b",
+    r"\bsnippet\b",
+    r"\binterview\b",
+    r"\blive[\s_-]*set\b",
+    r"\bfull[\s_-]*set\b",
+)
+
+
+def audit_crate_candidates(
+    paths: list[str],
+    *,
+    min_duration_sec: float = 90.0,
+    max_duration_sec: float = 1080.0,
+    check_duplicates: bool = True,
+    junk_patterns: list[str] | None = None,
+) -> dict:
+    """Audit local crate files/directories for junk titles, duration outliers, unreadable audio, and byte duplicates.
+
+    Read-only hygiene gate. Never deletes, renames, or modifies any audio files.
+    """
+    if not isinstance(paths, list) or not paths:
+        raise PocketError("paths must be a nonempty list of local file or directory paths")
+    min_d = float(min_duration_sec)
+    max_d = float(max_duration_sec)
+    if not math.isfinite(min_d) or not math.isfinite(max_d) or min_d < 0.0 or max_d <= min_d:
+        raise PocketError("min_duration_sec must be >= 0 and max_duration_sec must be > min_duration_sec")
+    if type(check_duplicates) is not bool:
+        raise PocketError("check_duplicates must be a boolean")
+
+    patterns = [re.compile(p, re.IGNORECASE) for p in (junk_patterns if junk_patterns is not None else _DEFAULT_JUNK_PATTERNS)]
+
+    files: list[Path] = []
+    for raw in paths:
+        p = Path(_text(raw, "paths[]")).expanduser().resolve()
+        if p.is_file():
+            files.append(p)
+        elif p.is_dir():
+            for item in sorted(p.rglob("*")):
+                if item.is_file() and item.suffix.lower() in _AUDIO_EXTS and not item.name.startswith("."):
+                    files.append(item)
+        else:
+            raise PocketError(f"Crate path does not exist: {p}")
+
+    # Sort non-junk, shorter canonical filenames first so clean originals own byte SHAs ahead of copies/junk.
+    files.sort(key=lambda fp: (any(rx.search(fp.stem) for rx in patterns), len(fp.stem), str(fp)))
+
+    seen_sha: dict[str, str] = {}
+    clean: list[dict] = []
+    flagged: list[dict] = []
+
+    for fp in files:
+        reasons: list[str] = []
+        title = fp.stem
+        for rx in patterns:
+            if rx.search(title):
+                reasons.append(f"junk_title_pattern:{rx.pattern}")
+                break
+
+        size_bytes = int(fp.stat().st_size)
+        sha: str | None = None
+        dur_s: float | None = None
+        sr: int | None = None
+        ch: int | None = None
+        if size_bytes == 0:
+            reasons.append("empty_file")
+        else:
+            try:
+                info = sf.info(str(fp))
+                sr = int(info.samplerate)
+                ch = int(info.channels)
+                dur_s = float(info.frames) / float(sr) if sr > 0 else None
+            except Exception:
+                ffprobe = discover_external_tools()["tools"]["ffprobe"]["path"]
+                if ffprobe:
+                    proc = subprocess.run(
+                        [ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(fp)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if proc.returncode == 0 and proc.stdout.strip():
+                        meta = json.loads(proc.stdout)
+                        astreams = [s for s in (meta.get("streams") or []) if s.get("codec_type") == "audio"]
+                        if astreams:
+                            sr = int(astreams[0].get("sample_rate") or 0) or None
+                            ch = int(astreams[0].get("channels") or 0) or None
+                            raw_d = meta.get("format", {}).get("duration") or astreams[0].get("duration")
+                            dur_s = float(raw_d) if raw_d is not None else None
+                        else:
+                            reasons.append("no_audio_stream")
+                    else:
+                        reasons.append("unreadable_audio")
+                else:
+                    reasons.append("unreadable_audio")
+
+            if dur_s is not None:
+                if dur_s < min_d:
+                    reasons.append(f"too_short:{dur_s:.1f}s<{min_d:.1f}s")
+                elif dur_s > max_d:
+                    reasons.append(f"too_long:{dur_s:.1f}s>{max_d:.1f}s")
+
+            if check_duplicates:
+                sha = sha256_file(fp)
+                if sha in seen_sha:
+                    reasons.append(f"duplicate_bytes_of:{seen_sha[sha]}")
+                else:
+                    seen_sha[sha] = str(fp)
+
+        row = {
+            "path": str(fp),
+            "filename": fp.name,
+            "file_size_bytes": size_bytes,
+            "sha256": sha,
+            "sample_rate": sr,
+            "channels": ch,
+            "duration_sec": round(dur_s, 3) if dur_s is not None else None,
+            "reasons": reasons,
+        }
+        if reasons:
+            flagged.append(row)
+        else:
+            clean.append(row)
+
+    return {
+        "schema": CRATE_AUDIT_SCHEMA,
+        "scanned_count": len(files),
+        "clean_count": len(clean),
+        "flagged_count": len(flagged),
+        "clean": clean,
+        "flagged": flagged,
+        "read_only": True,
+        "verdict_policy": "Crate hygiene flags technical/metadata anomalies only; never deletes files or judges musical taste.",
+    }

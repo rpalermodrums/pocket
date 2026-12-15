@@ -207,3 +207,30 @@ source writes with restored mtime, file replacement, symlink retargeting, newly
 appearing media, cache corruption, changing-tempo natural regions, warped
 pickups, MIDI/layers, ambiguous targets, event/byte truncation and complete-frame
 boundaries. Real sets used for acceptance checks are not committed to the repository.
+
+## Offline Live 12 XML integrity check (`validate_als_integrity`)
+
+`validate_als_integrity(path, *, check_media=True, check_overlaps=True, check_envelopes=True, check_sample_volume=True)`
+runs a read-only four-gate structural audit (`pocket.als-integrity/v1`) on a
+saved `.als` file (gzip or raw XML) before opening it in Ableton Live 12:
+
+1. **Leaf `<Value>` gate:** Flags any non-leaf XML container carrying a `Value`
+   attribute (a common cause of Live 12 `"The file ... is corrupt"` load
+   refusals).
+2. **Sibling `Id` uniqueness & contiguous `<Devices>` gate:** Verifies unique
+   `Id` attributes across sibling elements anywhere in the document and
+   contiguous device indices.
+3. **`NextPointeeId` headroom & unique `PointeeId` gate:** Confirms every
+   `<PointeeId Value="..."/>` is unique and strictly below `<NextPointeeId>`
+   with safe headroom (`min_pointee_headroom=5000`) for native Live session edits.
+4. **Media, clip-overlap, tempo-drift, envelope & `SampleVolume` gate:** Checks
+   project-folder sample resolution, same-track arrangement clip overlaps,
+   cross-deck tempo drift inside overlaps, strictly non-decreasing finite
+   `AutomationEnvelope` timestamps/values (`gate4_envelope_monotonicity`), and
+   finite arrangement clip `SampleVolume` values within Live's `[0.0, 2.0]`
+   bounds (`gate4_sample_volume_bounds`).
+
+`set_build_als` runs `validate_als_integrity` automatically before sealing a
+generated set. Passing `validate_als_integrity` establishes offline XML and
+media-path hygiene only; opening and rendering in Ableton Live remains a
+separate native observation.

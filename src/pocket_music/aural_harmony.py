@@ -426,8 +426,22 @@ def _parse_key(label: str) -> tuple[int, str]:
     return _PITCH_TO_PC[parts[0]], parts[1]
 
 
-def classify_harmonic_relation(key_a: str, key_b: str) -> dict:
-    """Classify the universal harmonic relation and tension level between two tonal centers."""
+def classify_harmonic_relation(key_a: str | None, key_b: str | None) -> dict:
+    """Classify the universal harmonic relation and tension level between two tonal centers.
+
+    Null-safe: if either span is atonal/percussive (None), returns relation='atonal' with
+    friction_level='neutral' instead of raising an error.
+    """
+    if key_a is None or key_b is None:
+        return {
+            "key_a": key_a,
+            "key_b": key_b,
+            "relation": "atonal",
+            "semitone_distance": None,
+            "cof_distance": None,
+            "friction_level": "neutral",
+            "note": "One or both spans lack a salient tonal center (atonal/percussive); no tonal clash asserted.",
+        }
     pc_a, mode_a = _parse_key(key_a)
     pc_b, mode_b = _parse_key(key_b)
     diff = (pc_b - pc_a) % 12
@@ -570,6 +584,73 @@ def assess_chroma_dissonance(
         "relative_detune_cents": round(relative_detune_cents, 2),
         "microtonal_detune_clash": microtonal_detune_clash,
         "acoustic_clash": acoustic_clash,
+    }
+
+
+def recommend_harmonic_pitch_shift(
+    host_pcp: list[float] | np.ndarray,
+    layer_pcp: list[float] | np.ndarray,
+    *,
+    max_shift_semitones: int = 6,
+    shift_penalty_per_st: float = 0.015,
+    host_shift_cents: float = 0.0,
+) -> dict:
+    """Rank integer semitone transpositions of a layer chroma against a host chroma with natural-pitch bias.
+
+    Applies a small-shift naturalness penalty (-shift_penalty_per_st * |semitones|) so clean
+    0/±1/±2 st solutions win over extreme stretches. Emits an evidence-only recommendation;
+    never mutates audio or forces a shift.
+    """
+    if isinstance(max_shift_semitones, bool) or not isinstance(max_shift_semitones, int) or max_shift_semitones < 0 or max_shift_semitones > 12:
+        raise PocketError("max_shift_semitones must be an integer in [0, 12]")
+    if type(shift_penalty_per_st) not in (int, float) or not math.isfinite(shift_penalty_per_st) or shift_penalty_per_st < 0:
+        raise PocketError("shift_penalty_per_st must be a finite number >= 0")
+
+    candidates: list[dict] = []
+    baseline_diss: dict | None = None
+    for st in range(-max_shift_semitones, max_shift_semitones + 1):
+        diss = assess_chroma_dissonance(
+            host_pcp,
+            layer_pcp,
+            shift_cents_a=float(host_shift_cents),
+            shift_cents_b=float(st * 100.0),
+        )
+        if st == 0:
+            baseline_diss = diss
+        clash_bonus = 0.0 if diss["acoustic_clash"] else 1.0
+        score = (
+            clash_bonus
+            + float(diss["shared_diatonic_fit"])
+            - 1.5 * max(0.0, float(diss["excess_roughness"]))
+            - 1.2 * float(diss["peak_semitone_clash"])
+            - float(shift_penalty_per_st) * abs(st)
+        )
+        candidates.append({
+            "shift_semitones": st,
+            "score": round(score, 5),
+            "acoustic_clash": diss["acoustic_clash"],
+            "shared_diatonic_fit": diss["shared_diatonic_fit"],
+            "excess_roughness": diss["excess_roughness"],
+            "peak_semitone_clash": diss["peak_semitone_clash"],
+        })
+
+    # Deterministic tie-break: highest score, then smallest |shift|, then 0/positive.
+    candidates.sort(key=lambda c: (-c["score"], abs(c["shift_semitones"]), c["shift_semitones"]))
+    best = candidates[0]
+    best_diss = assess_chroma_dissonance(
+        host_pcp,
+        layer_pcp,
+        shift_cents_a=float(host_shift_cents),
+        shift_cents_b=float(best["shift_semitones"] * 100.0),
+    )
+    return {
+        "recommended_shift_semitones": int(best["shift_semitones"]),
+        "max_shift_semitones": max_shift_semitones,
+        "shift_penalty_per_st": float(shift_penalty_per_st),
+        "baseline_dissonance": baseline_diss,
+        "recommended_dissonance": best_diss,
+        "candidates": candidates,
+        "verdict_policy": "Pitch-shift recommendation is measured chroma evidence only; apply explicitly if desired.",
     }
 
 

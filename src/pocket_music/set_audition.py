@@ -3,13 +3,18 @@
 
 from __future__ import annotations
 
+import copy
+import gzip
 import hashlib
 import itertools
 import json
 import math
+import platform
 import shutil
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +27,10 @@ from .errors import PocketError
 
 PLAN_SCHEMA = "pocket.set-audition-plan/v1"
 REVIEW_SCHEMA = "pocket.set-audition-review/v1"
+DELIVERY_VERIFY_SCHEMA = "pocket.render-delivery/v1"
 HANDOFF_MANIFEST_SCHEMA = "pocket.aural-handoff-manifest/v1"
+_GIB2_BYTES = 2_147_483_647  # Signed 32-bit byte-offset cliff for FLAC / macOS CoreAudio
+_SAFE_FLAC_WARN_BYTES = 2_097_152_000  # 2,000 MiB warning threshold
 _VALID_BAND_PROFILES = ("v1", "four_band")
 _VALID_STAGING_MODES = ("default", "open_master")
 _VALID_ENVELOPE_PROFILES = ("strict", "cohesive")
@@ -2085,7 +2093,603 @@ def _render_full_set_print(
     }
 
 
-def _verify_manifest_integrity(m_path: Path, manifest: dict) -> None:
+def _find_tool(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in (f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}", f"/usr/bin/{name}"):
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def _probe_audio_header(path: Path) -> tuple[int, int, float | None, str]:
+    """Return (sample_rate, channels, header_duration_sec, format_name) via soundfile or ffprobe."""
+    try:
+        info = sf.info(str(path))
+        if info.samplerate > 0 and info.channels > 0:
+            dur = float(info.frames) / float(info.samplerate) if info.frames > 0 else None
+            return int(info.samplerate), int(info.channels), dur, str(info.format or path.suffix.lstrip(".").upper())
+    except Exception:
+        pass
+    ffprobe = _find_tool("ffprobe")
+    if not ffprobe:
+        raise PocketError(f"Cannot read audio header for {path.name} and ffprobe is unavailable")
+    proc = subprocess.run(
+        [ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise PocketError(f"ffprobe failed on {path.name}: {proc.stderr.strip()[:200]}")
+    meta = json.loads(proc.stdout)
+    streams = [s for s in (meta.get("streams") or []) if s.get("codec_type") == "audio"]
+    if not streams:
+        raise PocketError(f"No audio stream found in {path.name}")
+    st = streams[0]
+    sr = int(st["sample_rate"])
+    ch = int(st["channels"])
+    dur_raw = meta.get("format", {}).get("duration") or st.get("duration")
+    dur = float(dur_raw) if dur_raw is not None else None
+    fmt_name = str(st.get("codec_name") or path.suffix.lstrip(".")).upper()
+    return sr, ch, dur, fmt_name
+
+
+def _read_audio_span_f64(path: Path, start_sec: float, duration_sec: float, sr: int, ch: int) -> np.ndarray:
+    """Read a stereo/multichannel float64 span [start_sec, start_sec + duration_sec] from audio."""
+    start_s = max(0.0, float(start_sec))
+    dur_s = max(0.0, float(duration_sec))
+    if dur_s <= 0.0:
+        return np.zeros((0, ch), dtype=np.float64)
+    try:
+        with sf.SoundFile(str(path)) as af:
+            f0 = min(int(af.frames), round(start_s * af.samplerate))
+            n_req = max(0, min(int(af.frames) - f0, round(dur_s * af.samplerate)))
+            if n_req <= 0:
+                return np.zeros((0, af.channels), dtype=np.float64)
+            af.seek(f0)
+            return af.read(n_req, dtype="float64", always_2d=True)
+    except Exception:
+        pass
+    ffmpeg = _find_tool("ffmpeg")
+    if not ffmpeg:
+        return np.zeros((0, ch), dtype=np.float64)
+    cmd = [
+        ffmpeg, "-v", "error",
+        "-ss", f"{start_s:.4f}", "-t", f"{dur_s:.4f}",
+        "-i", str(path),
+        "-f", "f64le", "-ac", str(ch), "-ar", str(sr), "pipe:1",
+    ]
+    raw = subprocess.run(cmd, capture_output=True, check=False).stdout
+    n_frames = len(raw) // (8 * ch)
+    if n_frames <= 0:
+        return np.zeros((0, ch), dtype=np.float64)
+    return np.frombuffer(raw[: n_frames * 8 * ch], dtype="<f8").reshape(n_frames, ch)
+
+
+def _check_coreaudio_tail(path: Path, dur_s: float, silence_db: float) -> tuple[list[dict], list[str], dict]:
+    """Run native macOS CoreAudio AVAudioFile tail-seek read verification."""
+    errors: list[dict] = []
+    warnings: list[str] = []
+    info: dict = {"checked": False}
+    if platform.system() != "Darwin":
+        info["skipped_reason"] = "non_macos_host"
+        return errors, warnings, info
+    swift = _find_tool("swift")
+    if not swift:
+        warnings.append("CoreAudio tail-seek check skipped: swift CLI unavailable")
+        info["skipped_reason"] = "swift_unavailable"
+        return errors, warnings, info
+
+    probe_times = [t for t in (dur_s - 120.0, dur_s - 60.0, dur_s - 15.0) if t > 2.0]
+    if not probe_times:
+        probe_times = [max(0.0, dur_s * 0.5)]
+    times_swift = ", ".join(f"{t:.3f}" for t in probe_times)
+    swift_code = f"""
+import Foundation
+import AVFoundation
+
+let url = URL(fileURLWithPath: {json.dumps(str(path))})
+do {{
+    let file = try AVAudioFile(forReading: url)
+    let sr = file.processingFormat.sampleRate
+    let dur = Double(file.length) / sr
+    var results: [[String: Any]] = []
+    let cap = AVAudioFrameCount(max(1.0, min(sr * 2.0, Double(file.length))))
+    let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: cap)!
+    for t in [{times_swift}] {{
+        file.framePosition = AVAudioFramePosition(t * sr)
+        let rem = max(0, file.length - file.framePosition)
+        let toRead = AVAudioFrameCount(min(Int64(cap), rem))
+        if toRead > 0 {{
+            try file.read(into: buf, frameCount: toRead)
+        }} else {{
+            buf.frameLength = 0
+        }}
+        let n = Int(buf.frameLength)
+        let chs = Int(file.processingFormat.channelCount)
+        var sumSq: Double = 0
+        var pk: Double = 0
+        if let data = buf.floatChannelData, n > 0 {{
+            for c in 0..<chs {{
+                let ptr = data[c]
+                for i in 0..<n {{
+                    let v = Double(ptr[i])
+                    sumSq += v * v
+                    let a = abs(v)
+                    if a > pk {{ pk = a }}
+                }}
+            }}
+        }}
+        let rms = (n > 0 && chs > 0) ? sqrt(sumSq / Double(n * chs)) : 0.0
+        let rmsDb = 20.0 * log10(max(rms, 1e-12))
+        let pkDb = 20.0 * log10(max(pk, 1e-12))
+        results.append(["t": t, "frames": n, "rms_db": rmsDb, "peak_db": pkDb])
+    }}
+    let out: [String: Any] = ["ok": true, "length_frames": file.length, "sr": sr, "dur_s": dur, "probes": results]
+    let jsonData = try JSONSerialization.data(withJSONObject: out)
+    print(String(data: jsonData, encoding: .utf8)!)
+}} catch {{
+    let out: [String: Any] = ["ok": false, "error": String(describing: error)]
+    let jsonData = try! JSONSerialization.data(withJSONObject: out)
+    print(String(data: jsonData, encoding: .utf8)!)
+}}
+"""
+    proc = subprocess.run([swift, "-e", swift_code], capture_output=True, text=True, check=False)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        warnings.append(f"CoreAudio AVAudioFile check unavailable: {proc.stderr.strip()[:200]}")
+        return errors, warnings, info
+    try:
+        res = json.loads(proc.stdout.strip().splitlines()[-1])
+    except Exception as exc:
+        warnings.append(f"CoreAudio AVAudioFile parse error: {exc}")
+        return errors, warnings, info
+    info = {"checked": True, **res}
+    if not res.get("ok"):
+        errors.append({"check": "coreaudio_tail_seek", "message": f"AVAudioFile read failed: {res.get('error')}"})
+        return errors, warnings, info
+    ca_dur = float(res["dur_s"])
+    if abs(ca_dur - dur_s) > 2.5:
+        errors.append({
+            "check": "coreaudio_duration_mismatch",
+            "coreaudio_duration_sec": round(ca_dur, 3),
+            "decoded_duration_sec": round(dur_s, 3),
+            "message": f"CoreAudio duration {ca_dur:.2f}s disagrees with decoded duration {dur_s:.2f}s",
+        })
+    for pr in res.get("probes", []):
+        if int(pr["frames"]) == 0 or float(pr["rms_db"]) <= silence_db:
+            errors.append({
+                "check": "coreaudio_tail_silent",
+                "time_sec": round(float(pr["t"]), 3),
+                "frames": int(pr["frames"]),
+                "rms_dbfs": round(float(pr["rms_db"]), 2),
+                "message": f"CoreAudio tail dead/silent at {float(pr['t']):.2f}s",
+            })
+    return errors, warnings, info
+
+
+def verify_render_delivery(
+    path: str,
+    *,
+    max_peak_dbfs: float = -1.0,
+    silence_threshold_dbfs: float = -55.0,
+    max_interior_silence_sec: float = 2.5,
+    max_tail_silence_sec: float = 8.0,
+    min_duration_sec: float | None = None,
+    max_duration_sec: float | None = None,
+    flac_32bit_safe: bool = True,
+    coreaudio_tail_seek: bool = False,
+    seams_sec: list[float] | None = None,
+    max_seam_rms_delta_db: float = 3.0,
+    max_seam_click_ratio: float = 1.8,
+) -> dict:
+    """Verify delivery-grade audio integrity across the entire decoded stream start-to-EOF.
+
+    Checks full-PCM duration vs header, zero NaN/Inf samples, sample peak headroom (including MP3
+    MDCT overshoot), 0.25s sub-window interior & tail silence, hottest-10s dynamic headroom,
+    32-bit signed 2 GiB FLAC player/OS cliff, optional macOS CoreAudio tail-seek, and optional seams.
+    Physical verification never certifies musical quality.
+    """
+    src = Path(_text(path, "path")).expanduser().resolve()
+    if not src.is_file():
+        raise PocketError(f"Audio render does not exist: {src}")
+    for nm, val in (
+        ("max_peak_dbfs", max_peak_dbfs),
+        ("silence_threshold_dbfs", silence_threshold_dbfs),
+        ("max_interior_silence_sec", max_interior_silence_sec),
+        ("max_tail_silence_sec", max_tail_silence_sec),
+        ("max_seam_rms_delta_db", max_seam_rms_delta_db),
+        ("max_seam_click_ratio", max_seam_click_ratio),
+    ):
+        if type(val) not in (int, float) or not math.isfinite(val):
+            raise PocketError(f"{nm} must be a finite number")
+    if max_interior_silence_sec < 0.0 or max_tail_silence_sec < 0.0:
+        raise PocketError("max_interior_silence_sec and max_tail_silence_sec must be >= 0")
+    if type(flac_32bit_safe) is not bool or type(coreaudio_tail_seek) is not bool:
+        raise PocketError("flac_32bit_safe and coreaudio_tail_seek must be booleans")
+
+    file_size = int(src.stat().st_size)
+    digest = sha256_file(src)
+    sr, ch, header_dur_s, fmt_name = _probe_audio_header(src)
+
+    errors: list[dict] = []
+    warnings: list[str] = []
+
+    if flac_32bit_safe and src.suffix.lower() == ".flac":
+        if file_size >= _GIB2_BYTES:
+            errors.append({
+                "check": "flac_32bit_cliff",
+                "file_size_bytes": file_size,
+                "limit_bytes": _GIB2_BYTES,
+                "message": "FLAC exceeds signed 32-bit 2 GiB offset limit (2,147,483,647 bytes); macOS CoreAudio may truncate tail",
+            })
+        elif file_size >= _SAFE_FLAC_WARN_BYTES:
+            warnings.append(
+                f"FLAC size ({file_size / (1024 ** 2):.1f} MiB) is within 50 MiB of the 2 GiB 32-bit CoreAudio cliff"
+            )
+
+    # Stream entire file in 10s chunks and evaluate 0.25s sub-windows start-to-EOF.
+    sub_frames = max(1, round(sr * 0.25))
+    chunk_frames = sub_frames * 40  # 10.0 seconds per chunk
+    total_frames = 0
+    nonfinite_samples = 0
+    sum_sq_total = 0.0
+    max_abs = 0.0
+    hottest_10s_rms_db = -120.0
+    sub_rms_db: list[float] = []
+    rem = np.zeros((0, ch), dtype=np.float64)
+
+    def _consume_block(block: np.ndarray) -> None:
+        nonlocal total_frames, nonfinite_samples, sum_sq_total, max_abs, hottest_10s_rms_db, rem
+        if block.size == 0:
+            return
+        finite_mask = np.isfinite(block)
+        if not np.all(finite_mask):
+            nonfinite_samples += int(block.size - int(np.sum(finite_mask)))
+            block = np.where(finite_mask, block, 0.0)
+        total_frames += len(block)
+        sum_sq_total += float(np.sum(block * block))
+        blk_pk = float(np.max(np.abs(block)))
+        if blk_pk > max_abs:
+            max_abs = blk_pk
+        blk_rms = math.sqrt(float(np.mean(block * block)) + 1e-24)
+        blk_db = 20.0 * math.log10(max(blk_rms, 1e-12))
+        if len(block) >= sub_frames * 4 and blk_db > hottest_10s_rms_db:
+            hottest_10s_rms_db = blk_db
+        combined = np.vstack([rem, block]) if len(rem) > 0 else block
+        n_subs = len(combined) // sub_frames
+        if n_subs > 0:
+            reshaped = combined[: n_subs * sub_frames].reshape(n_subs, sub_frames, ch)
+            rms_vals = np.sqrt(np.mean(reshaped * reshaped, axis=(1, 2)) + 1e-24)
+            sub_rms_db.extend((20.0 * np.log10(np.maximum(rms_vals, 1e-12))).tolist())
+            rem = combined[n_subs * sub_frames :]
+        else:
+            rem = combined
+
+    used_soundfile = False
+    try:
+        with sf.SoundFile(str(src)) as af:
+            used_soundfile = True
+            while True:
+                blk = af.read(chunk_frames, dtype="float64", always_2d=True)
+                if len(blk) == 0:
+                    break
+                _consume_block(blk)
+    except Exception:
+        used_soundfile = False
+
+    if not used_soundfile:
+        # Reset all stream accumulators before restarting a complete decode via ffmpeg so any
+        # chunks consumed before soundfile raised are never double-counted.
+        total_frames = 0
+        nonfinite_samples = 0
+        sum_sq_total = 0.0
+        max_abs = 0.0
+        hottest_10s_rms_db = -120.0
+        sub_rms_db.clear()
+        rem = np.zeros((0, ch), dtype=np.float64)
+
+        ffmpeg = _find_tool("ffmpeg")
+        if not ffmpeg:
+            raise PocketError(f"Cannot decode {src.name} with soundfile and ffmpeg is unavailable")
+        cmd = [ffmpeg, "-v", "error", "-i", str(src), "-f", "f32le", "-ac", str(ch), "-ar", str(sr), "pipe:1"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        bytes_per_chunk = chunk_frames * ch * 4
+        assert proc.stdout is not None
+        leftover = b""
+        while True:
+            raw = proc.stdout.read(bytes_per_chunk)
+            if not raw:
+                break
+            buf = leftover + raw
+            n_f = len(buf) // (4 * ch)
+            used = n_f * 4 * ch
+            leftover = buf[used:]
+            if n_f > 0:
+                arr = np.frombuffer(buf[:used], dtype="<f4").reshape(n_f, ch).astype(np.float64)
+                _consume_block(arr)
+        _, stderr_bytes = proc.communicate()
+        if proc.returncode != 0:
+            raise PocketError(f"ffmpeg decode failed on {src.name}: {stderr_bytes.decode('utf-8', 'replace')[:200]}")
+
+    if len(rem) > 0:
+        rms_rem = math.sqrt(float(np.mean(rem * rem)) + 1e-24)
+        sub_rms_db.append(20.0 * math.log10(max(rms_rem, 1e-12)))
+
+    decoded_dur_s = total_frames / float(sr) if sr > 0 else 0.0
+    if total_frames == 0:
+        errors.append({"check": "empty_audio", "message": "Decoded audio contains zero frames"})
+    mean_rms = math.sqrt(sum_sq_total / max(float(total_frames * ch), 1.0))
+    mean_rms_db = 20.0 * math.log10(max(mean_rms, 1e-12))
+    peak_db = 20.0 * math.log10(max(max_abs, 1e-12))
+    if hottest_10s_rms_db <= -119.0:
+        hottest_10s_rms_db = mean_rms_db
+
+    if nonfinite_samples > 0:
+        errors.append({
+            "check": "nonfinite_samples",
+            "count": nonfinite_samples,
+            "message": f"Decoded audio contains {nonfinite_samples} NaN/Inf samples",
+        })
+    if peak_db > float(max_peak_dbfs) + 1e-6:
+        errors.append({
+            "check": "peak_ceiling",
+            "peak_dbfs": round(peak_db, 3),
+            "max_peak_dbfs": float(max_peak_dbfs),
+            "message": f"Sample peak {peak_db:.2f} dBFS exceeds ceiling {max_peak_dbfs:.2f} dBFS",
+        })
+    if header_dur_s is not None and abs(decoded_dur_s - header_dur_s) > 1.0:
+        errors.append({
+            "check": "truncated_stream",
+            "decoded_duration_sec": round(decoded_dur_s, 3),
+            "header_duration_sec": round(header_dur_s, 3),
+            "message": f"Decoded PCM duration ({decoded_dur_s:.2f}s) disagrees with header ({header_dur_s:.2f}s)",
+        })
+    if min_duration_sec is not None and decoded_dur_s < float(min_duration_sec):
+        errors.append({
+            "check": "min_duration",
+            "decoded_duration_sec": round(decoded_dur_s, 3),
+            "min_duration_sec": float(min_duration_sec),
+            "message": f"Duration {decoded_dur_s:.2f}s is below minimum {min_duration_sec:.2f}s",
+        })
+    if max_duration_sec is not None and decoded_dur_s > float(max_duration_sec):
+        errors.append({
+            "check": "max_duration",
+            "decoded_duration_sec": round(decoded_dur_s, 3),
+            "max_duration_sec": float(max_duration_sec),
+            "message": f"Duration {decoded_dur_s:.2f}s exceeds maximum {max_duration_sec:.2f}s",
+        })
+
+    # Silence run analysis (leading, interior, trailing).
+    sub_step = sub_frames / float(sr)
+    silent_flags = [db <= float(silence_threshold_dbfs) for db in sub_rms_db]
+    leading_silent_subs = 0
+    for fl in silent_flags:
+        if fl:
+            leading_silent_subs += 1
+        else:
+            break
+    tail_silent_subs = 0
+    for fl in reversed(silent_flags):
+        if fl:
+            tail_silent_subs += 1
+        else:
+            break
+    leading_silence_s = round(leading_silent_subs * sub_step, 3)
+    tail_silence_s = round(tail_silent_subs * sub_step, 3)
+
+    interior_runs: list[dict] = []
+    max_interior_s = 0.0
+    start_idx = leading_silent_subs
+    end_idx = max(start_idx, len(silent_flags) - tail_silent_subs)
+    run_start: int | None = None
+    for idx in range(start_idx, end_idx):
+        if silent_flags[idx]:
+            if run_start is None:
+                run_start = idx
+        elif run_start is not None:
+            run_s = (idx - run_start) * sub_step
+            if run_s > max_interior_s:
+                max_interior_s = run_s
+            if run_s > float(max_interior_silence_sec) + 1e-9:
+                interior_runs.append({
+                    "start_sec": round(run_start * sub_step, 3),
+                    "end_sec": round(idx * sub_step, 3),
+                    "duration_sec": round(run_s, 3),
+                })
+            run_start = None
+    if run_start is not None:
+        run_s = (end_idx - run_start) * sub_step
+        if run_s > max_interior_s:
+            max_interior_s = run_s
+        if run_s > float(max_interior_silence_sec) + 1e-9:
+            interior_runs.append({
+                "start_sec": round(run_start * sub_step, 3),
+                "end_sec": round(end_idx * sub_step, 3),
+                "duration_sec": round(run_s, 3),
+            })
+
+    if interior_runs:
+        errors.append({
+            "check": "interior_silence",
+            "max_interior_silence_sec": round(max_interior_s, 3),
+            "threshold_sec": float(max_interior_silence_sec),
+            "spans": interior_runs[:10],
+            "message": f"Contiguous interior silence ({max_interior_s:.2f}s) exceeds {max_interior_silence_sec:.2f}s",
+        })
+    if tail_silence_s > float(max_tail_silence_sec) + 1e-9:
+        errors.append({
+            "check": "tail_silence",
+            "tail_silence_sec": tail_silence_s,
+            "threshold_sec": float(max_tail_silence_sec),
+            "message": f"Trailing dead silence ({tail_silence_s:.2f}s) exceeds {max_tail_silence_sec:.2f}s",
+        })
+
+    coreaudio_info: dict = {"checked": False}
+    if coreaudio_tail_seek:
+        ca_errs, ca_warns, coreaudio_info = _check_coreaudio_tail(src, decoded_dur_s, float(silence_threshold_dbfs))
+        errors.extend(ca_errs)
+        warnings.extend(ca_warns)
+
+    seam_results: list[dict] = []
+    if seams_sec:
+        for s_t in seams_sec:
+            st = float(s_t)
+            seg = _read_audio_span_f64(src, st - 2.0, 4.0, sr, ch)
+            if len(seg) < round(3.0 * sr):
+                warnings.append(f"Seam at {st:.2f}s could not be read cleanly")
+                continue
+            mid = len(seg) // 2
+            pre = seg[:mid]
+            post = seg[mid:]
+            rms_pre = 20.0 * math.log10(max(math.sqrt(float(np.mean(pre * pre))), 1e-12))
+            rms_post = 20.0 * math.log10(max(math.sqrt(float(np.mean(post * post))), 1e-12))
+            rms_delta = abs(rms_post - rms_pre)
+            diffs = np.abs(np.diff(seg, axis=0))
+            local_win = diffs[max(0, mid - 64) : min(len(diffs), mid + 64)]
+            bg_ref = float(np.percentile(diffs, 99.0)) + 1e-9
+            click_ratio = float(np.max(local_win)) / bg_ref if local_win.size > 0 else 0.0
+            seam_ok = (rms_delta <= float(max_seam_rms_delta_db)) and (click_ratio <= float(max_seam_click_ratio))
+            seam_entry = {
+                "seam_sec": round(st, 3),
+                "rms_pre_dbfs": round(rms_pre, 2),
+                "rms_post_dbfs": round(rms_post, 2),
+                "rms_delta_db": round(rms_delta, 2),
+                "click_ratio": round(click_ratio, 3),
+                "passed": seam_ok,
+            }
+            seam_results.append(seam_entry)
+            if not seam_ok:
+                errors.append({
+                    "check": "seam_artifact",
+                    **seam_entry,
+                    "message": f"Seam at {st:.2f}s exceeded RMS delta or click ratio threshold",
+                })
+
+    return {
+        "schema": DELIVERY_VERIFY_SCHEMA,
+        "path": str(src),
+        "sha256": digest,
+        "format": fmt_name,
+        "file_size_bytes": file_size,
+        "sample_rate": sr,
+        "channels": ch,
+        "header_duration_sec": round(header_dur_s, 3) if header_dur_s is not None else None,
+        "decoded_duration_sec": round(decoded_dur_s, 3),
+        "nonfinite_samples": nonfinite_samples,
+        "peak_dbfs": round(peak_db, 3),
+        "mean_rms_dbfs": round(mean_rms_db, 3),
+        "hottest_10s_rms_dbfs": round(hottest_10s_rms_db, 3),
+        "leading_silence_sec": leading_silence_s,
+        "max_interior_silence_sec": round(max_interior_s, 3),
+        "tail_silence_sec": tail_silence_s,
+        "interior_silence_spans": interior_runs,
+        "coreaudio_tail_seek": coreaudio_info,
+        "seam_checks": seam_results,
+        "passed": len(errors) == 0,
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "errors": errors,
+        "warnings": warnings,
+        "read_only": True,
+        "verdict_policy": "Delivery verification measures technical audio integrity only; never certifies musical quality.",
+    }
+
+
+def _measure_transition_energy_profile(
+    master_path: Path,
+    transitions: list[dict],
+    base_bpm: float,
+    tempo_curve: list | None,
+    *,
+    hole_threshold_db: float = -6.0,
+    bump_threshold_db: float = 4.5,
+) -> dict[str, dict]:
+    """Scan 2-second sliding RMS inside each transition vs 8s pre/post reference windows on master audio."""
+    sr, ch, _, _ = _probe_audio_header(master_path)
+    results: dict[str, dict] = {}
+    win_s = 2.0
+    step_s = 0.25
+    ref_pad_s = 8.0
+
+    for tr in transitions:
+        tid = tr["transition_id"]
+        ov_b0, ov_b1 = tr["overlap_beats"]
+        ov_s0 = _beat_to_sec(float(ov_b0), base_bpm, tempo_curve)
+        ov_s1 = _beat_to_sec(float(ov_b1), base_bpm, tempo_curve)
+        scan_s0 = ov_s0 if ov_s1 - ov_s0 >= 1.5 else max(0.0, float(tr["swap_sec"]) - 2.0)
+        scan_s1 = ov_s1 if ov_s1 - ov_s0 >= 1.5 else float(tr["swap_sec"]) + 2.0
+
+        read_s0 = max(0.0, scan_s0 - ref_pad_s)
+        read_dur = (scan_s1 + ref_pad_s) - read_s0
+        seg = _read_audio_span_f64(master_path, read_s0, read_dur, sr, ch)
+        if len(seg) < round(sr * 1.0):
+            results[tid] = {
+                "pre_rms_dbfs": None,
+                "post_rms_dbfs": None,
+                "min_overlap_rms_dbfs": None,
+                "max_overlap_rms_dbfs": None,
+                "energy_dip_db": None,
+                "overlap_bump_db": None,
+                "energy_hole_flag": False,
+                "energy_bump_flag": False,
+            }
+            continue
+
+        def _slice_rms_db(t0: float, t1: float) -> float | None:
+            i0 = max(0, round((t0 - read_s0) * sr))
+            i1 = min(len(seg), round((t1 - read_s0) * sr))
+            if i1 - i0 < max(16, round(0.1 * sr)):
+                return None
+            sl = seg[i0:i1]
+            return 20.0 * math.log10(max(math.sqrt(float(np.mean(sl * sl))), 1e-12))
+
+        pre_db = _slice_rms_db(max(read_s0, scan_s0 - ref_pad_s), scan_s0)
+        post_db = _slice_rms_db(scan_s1, scan_s1 + ref_pad_s)
+        refs = [v for v in (pre_db, post_db) if v is not None]
+        ref_db = float(np.mean(refs)) if refs else -18.0
+
+        win_f = max(32, round(win_s * sr))
+        step_f = max(16, round(step_s * sr))
+        i_start = max(0, round((scan_s0 - read_s0) * sr))
+        i_end = min(len(seg), round((scan_s1 - read_s0) * sr))
+        slide_dbs: list[float] = []
+        if i_end - i_start >= win_f:
+            for pos in range(i_start, i_end - win_f + 1, step_f):
+                sl = seg[pos : pos + win_f]
+                slide_dbs.append(20.0 * math.log10(max(math.sqrt(float(np.mean(sl * sl))), 1e-12)))
+        else:
+            whole = _slice_rms_db(scan_s0, scan_s1)
+            if whole is not None:
+                slide_dbs.append(whole)
+
+        if not slide_dbs:
+            min_db = max_db = ref_db
+        else:
+            min_db = min(slide_dbs)
+            max_db = max(slide_dbs)
+        dip_db = round(min_db - ref_db, 2)
+        bump_db = round(max_db - ref_db, 2)
+        results[tid] = {
+            "pre_rms_dbfs": round(pre_db, 2) if pre_db is not None else None,
+            "post_rms_dbfs": round(post_db, 2) if post_db is not None else None,
+            "min_overlap_rms_dbfs": round(min_db, 2),
+            "max_overlap_rms_dbfs": round(max_db, 2),
+            "energy_dip_db": dip_db,
+            "overlap_bump_db": bump_db,
+            "energy_hole_flag": bool(dip_db < float(hole_threshold_db)),
+            "energy_bump_flag": bool(bump_db > float(bump_threshold_db)),
+        }
+    return results
+
+
+def _verify_manifest_integrity(
+    m_path: Path,
+    manifest: dict,
+    *,
+    allow_als_mismatch: bool = False,
+) -> tuple[bool, str | None]:
     """Verify build_manifest.json.sha256 sidecar and staged media/ALS digests against tampering."""
     sha_sidecar = m_path.parent / "build_manifest.json.sha256"
     if sha_sidecar.is_file():
@@ -2107,8 +2711,160 @@ def _verify_manifest_integrity(m_path: Path, manifest: dict) -> None:
                 raise PocketError(f"Collected media integrity mismatch on {rel}")
     als_sha = manifest.get("als_sha256")
     als_p = Path(manifest["als_path"]) if manifest.get("als_path") else None
-    if als_sha and als_p is not None and als_p.is_file() and sha256_file(als_p) != als_sha:
-        raise PocketError("ALS file sha256 digest mismatch against build_manifest.json")
+    if als_sha and als_p is not None and als_p.is_file():
+        actual_als_sha = sha256_file(als_p)
+        if actual_als_sha != als_sha:
+            if not allow_als_mismatch:
+                raise PocketError("ALS file sha256 digest mismatch against build_manifest.json")
+            return True, actual_als_sha
+    return False, als_sha
+
+
+def _reconcile_manifest_from_als(
+    als_path: Path,
+    manifest: dict,
+) -> tuple[dict, dict]:
+    """Read edited .als arrangement clip bounds and master tempo so reconciled audition plans
+    match actual edited clip placement and tempo rather than stale manifest timings."""
+    try:
+        payload = als_path.read_bytes()
+        xml = gzip.decompress(payload) if payload[:2] == b"\x1f\x8b" else payload
+        if b"<!DOCTYPE" in xml.upper() or b"<!ENTITY" in xml.upper():
+            raise PocketError("Cannot reconcile edited ALS: XML entity declarations are not supported")
+        root = ET.fromstring(xml)
+    except (OSError, EOFError, zlib.error, ET.ParseError) as exc:
+        raise PocketError(f"Cannot read edited ALS for reconciliation: {exc}") from exc
+
+    song = root.find("LiveSet")
+    if root.tag != "Ableton" or song is None:
+        raise PocketError("Cannot reconcile edited ALS: expected Ableton LiveSet document")
+
+    audio_tracks = song.findall("Tracks/AudioTrack")
+    if len(audio_tracks) < 2:
+        raise PocketError("Cannot reconcile edited ALS: expected at least 2 AudioTrack decks")
+
+    deck_clips: dict[str, list[tuple[float, float, str]]] = {"A": [], "B": []}
+    for deck_key, tr in (("A", audio_tracks[0]), ("B", audio_tracks[1])):
+        clips: list[tuple[float, float, str]] = []
+        for clip in tr.findall("./DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events/AudioClip"):
+            cs_el = clip.find("CurrentStart")
+            ce_el = clip.find("CurrentEnd")
+            if cs_el is None or ce_el is None or "Value" not in cs_el.attrib or "Value" not in ce_el.attrib:
+                continue
+            try:
+                cs_v = float(cs_el.attrib["Value"])
+                ce_v = float(ce_el.attrib["Value"])
+            except ValueError as exc:
+                raise PocketError(f"Cannot reconcile edited ALS: non-numeric clip bounds on deck {deck_key}") from exc
+            if not (math.isfinite(cs_v) and math.isfinite(ce_v) and ce_v > cs_v):
+                raise PocketError(f"Cannot reconcile edited ALS: invalid clip bounds [{cs_v}, {ce_v}] on deck {deck_key}")
+            name_el = clip.find("Name")
+            cname = name_el.attrib.get("Value", "") if name_el is not None else ""
+            clips.append((cs_v, ce_v, cname))
+        clips.sort(key=lambda item: (item[0], item[1]))
+        deck_clips[deck_key] = clips
+
+    reconciled = copy.deepcopy(manifest)
+    slots = reconciled.get("slots") or []
+    deck_indices: dict[str, list[int]] = {"A": [], "B": []}
+    for idx, slot in enumerate(slots):
+        dk = str(slot.get("deck", "A" if idx % 2 == 0 else "B"))
+        if dk not in deck_indices:
+            raise PocketError(f"Cannot reconcile edited ALS: unsupported deck {dk!r} on slot {idx + 1}")
+        deck_indices[dk].append(idx)
+
+    for dk in ("A", "B"):
+        if len(deck_clips[dk]) != len(deck_indices[dk]):
+            raise PocketError(
+                f"Cannot reconcile edited ALS: deck {dk} has {len(deck_clips[dk])} arrangement clips "
+                f"but build_manifest.json expects {len(deck_indices[dk])}"
+            )
+
+    shifted_slot_count = 0
+    for dk in ("A", "B"):
+        for slot_idx, (cs_v, ce_v, _) in zip(deck_indices[dk], deck_clips[dk]):
+            slot = slots[slot_idx]
+            old_s = float(slot["arr_start_beat"])
+            old_e = float(slot["arr_end_beat"])
+            if abs(cs_v - old_s) > 1e-4 or abs(ce_v - old_e) > 1e-4:
+                shifted_slot_count += 1
+            slot["arr_start_beat"] = cs_v
+            slot["arr_end_beat"] = ce_v
+
+    for idx in range(1, len(slots)):
+        prev_s = slots[idx - 1]
+        cur_s = slots[idx]
+        if float(cur_s["arr_start_beat"]) < float(prev_s["arr_start_beat"]) - 1e-4:
+            raise PocketError(
+                f"Cannot reconcile edited ALS: slot {idx + 1} start ({cur_s['arr_start_beat']}) precedes "
+                f"slot {idx} start ({prev_s['arr_start_beat']}); clip ordering diverged from build_manifest.json"
+            )
+        ov_start = float(cur_s["arr_start_beat"])
+        ov_end = float(prev_s["arr_end_beat"])
+        ov_beats = max(0.0, ov_end - ov_start)
+        cur_s["overlap_from_prev"] = round(ov_beats, 6)
+        mode = cur_s.get("transition_mode", "sculpt")
+        if mode in ("hardcut", "stark", "chapter_breath") or ov_beats <= 0.0:
+            cur_s["swap_arr_beat"] = ov_start
+        else:
+            prev_swap_rel = float(cur_s.get("swap_beats", 0.5 * ov_beats))
+            if 0.0 < prev_swap_rel < ov_beats:
+                cur_s["swap_arr_beat"] = ov_start + prev_swap_rel
+            else:
+                cur_s["swap_arr_beat"] = 0.5 * (ov_start + ov_end)
+
+    # Reconcile MainTrack/MasterTrack tempo Manual & automation envelope.
+    reconciled_bpm = float(reconciled.get("tempo_bpm", 124.0))
+    reconciled_curve: list[list[float]] | None = None
+    mt = song.find("MainTrack")
+    if mt is None:
+        mt = song.find("MasterTrack")
+    if mt is not None:
+        man_el = mt.find("./DeviceChain/Mixer/Tempo/Manual")
+        if man_el is not None and "Value" in man_el.attrib:
+            try:
+                man_v = float(man_el.attrib["Value"])
+                if math.isfinite(man_v) and 20.0 <= man_v <= 400.0:
+                    reconciled_bpm = man_v
+            except ValueError:
+                pass
+        at_el = mt.find("./DeviceChain/Mixer/Tempo/AutomationTarget")
+        if at_el is not None and "Id" in at_el.attrib:
+            tid = at_el.attrib["Id"]
+            for env in mt.findall(".//AutomationEnvelopes/Envelopes/AutomationEnvelope"):
+                pid = env.find("./EnvelopeTarget/PointeeId")
+                if pid is not None and pid.attrib.get("Value") == tid:
+                    raw_pts: list[tuple[float, float]] = []
+                    for fe in env.findall("./Automation/Events/FloatEvent"):
+                        if "Time" in fe.attrib and "Value" in fe.attrib:
+                            t_v = float(fe.attrib["Time"])
+                            b_v = float(fe.attrib["Value"])
+                            if math.isfinite(t_v) and math.isfinite(b_v) and 20.0 <= b_v <= 400.0:
+                                raw_pts.append((t_v, b_v))
+                    raw_pts.sort(key=lambda p: p[0])
+                    nonneg = [(t_v, b_v) for t_v, b_v in raw_pts if t_v >= 0.0]
+                    neg = [(t_v, b_v) for t_v, b_v in raw_pts if t_v < 0.0]
+                    if nonneg:
+                        if nonneg[0][0] > 0.0 and neg:
+                            nonneg.insert(0, (0.0, neg[-1][1]))
+                        reconciled_curve = [[round(t_v, 6), round(b_v, 6)] for t_v, b_v in nonneg]
+                    elif neg:
+                        reconciled_bpm = neg[-1][1]
+                    break
+
+    tempo_changed = abs(reconciled_bpm - float(manifest.get("tempo_bpm", 124.0))) > 1e-4 or (
+        reconciled_curve != manifest.get("tempo_curve")
+    )
+    reconciled["tempo_bpm"] = reconciled_bpm
+    reconciled["tempo_curve"] = reconciled_curve
+    summary = {
+        "clips_reconciled": len(slots),
+        "shifted_slot_count": shifted_slot_count,
+        "tempo_reconciled": bool(tempo_changed),
+        "tempo_bpm": reconciled_bpm,
+        "tempo_points_count": len(reconciled_curve) if reconciled_curve else 0,
+    }
+    return reconciled, summary
 
 
 def set_audition_plan(
@@ -2119,6 +2875,8 @@ def set_audition_plan(
     post_roll_beats: float = 8.0,
     master_render_path: str | None = None,
     deck_render_paths: dict[str, str] | None = None,
+    master_only: bool = False,
+    reconcile_als: bool = False,
     render_rough_preview: bool = False,
     render_full_set: bool = False,
     staging_mode: str = "default",
@@ -2136,6 +2894,10 @@ def set_audition_plan(
         raise PocketError("render_rough_preview must be a boolean")
     if type(render_full_set) is not bool:
         raise PocketError("render_full_set must be a boolean")
+    if type(master_only) is not bool:
+        raise PocketError("master_only must be a boolean")
+    if type(reconcile_als) is not bool:
+        raise PocketError("reconcile_als must be a boolean")
     if staging_mode not in _VALID_STAGING_MODES:
         raise PocketError(f"Unsupported staging_mode {staging_mode!r}; expected one of {_VALID_STAGING_MODES}")
     if dsp_profile is not None and dsp_profile not in _VALID_DSP_PROFILES:
@@ -2152,7 +2914,15 @@ def set_audition_plan(
     manifest = json.loads(m_path.read_text(encoding="utf-8"))
     if manifest.get("schema") != "pocket.set-build/v1":
         raise PocketError("build_manifest_path must be a pocket.set-build/v1 manifest")
-    _verify_manifest_integrity(m_path, manifest)
+    als_reconciled, effective_als_sha = _verify_manifest_integrity(
+        m_path, manifest, allow_als_mismatch=reconcile_als
+    )
+    als_reconcile_summary: dict | None = None
+    if als_reconciled:
+        als_p_rec = Path(manifest["als_path"]) if manifest.get("als_path") else None
+        if als_p_rec is None or not als_p_rec.is_file():
+            raise PocketError("reconcile_als=True requires an existing als_path in build_manifest.json")
+        manifest, als_reconcile_summary = _reconcile_manifest_from_als(als_p_rec, manifest)
     slots = manifest.get("slots") or []
     if len(slots) < 2:
         raise PocketError("set_audition_plan requires at least 2 slots in build_manifest.json")
@@ -2231,14 +3001,32 @@ def set_audition_plan(
 
     out_dir.mkdir(parents=True, exist_ok=False)
     handoff_manifest_path: Path | None = None
+    bound_master_path: Path | None = None
+    bound_master_sha: str | None = None
     dsp_fidelity = "unbound_plan_only"
+    eff_clock_id = str(effective_als_sha or manifest.get("als_sha256") or "0000000000000000")[:16]
 
-    if master_render_path is not None or deck_render_paths is not None:
+    if master_only:
+        if not master_render_path:
+            raise PocketError("master_only=True requires master_render_path")
+        if deck_render_paths is not None:
+            raise PocketError("master_only=True cannot be combined with deck_render_paths")
+        m_file = Path(master_render_path).expanduser().resolve()
+        if not m_file.is_file():
+            raise PocketError(f"master_render_path does not exist: {m_file}")
+        sr_m, _, _, _ = _probe_audio_header(m_file)
+        sample_rate = sr_m
+        bound_master_path = m_file
+        bound_master_sha = sha256_file(m_file)
+        dsp_fidelity = "live_exported_master_only"
+    elif master_render_path is not None or deck_render_paths is not None:
         if not master_render_path or not isinstance(deck_render_paths, dict) or len(deck_render_paths) < 2:
             raise PocketError("Binding Live renders requires master_render_path and at least 2 deck_render_paths")
         m_file = Path(master_render_path).expanduser().resolve()
         m_asset = identify_audio(m_file)
         sample_rate = m_asset["sample_rate"]
+        bound_master_path = m_file
+        bound_master_sha = m_asset["sha256"]
         decks_desc = []
         for d_id, d_path_str in sorted(deck_render_paths.items()):
             d_file = Path(d_path_str).expanduser().resolve()
@@ -2246,7 +3034,7 @@ def set_audition_plan(
             decks_desc.append(
                 {
                     "id": str(d_id),
-                    "clock_id": manifest["als_sha256"][:16],
+                    "clock_id": eff_clock_id,
                     "rendition": manifest.get("branch_name", "main"),
                     "origin_frame": 0,
                     "path": str(d_file),
@@ -2270,14 +3058,14 @@ def set_audition_plan(
         ]
         handoff_doc = {
             "schema": HANDOFF_MANIFEST_SCHEMA,
-            "clock_id": manifest["als_sha256"][:16],
+            "clock_id": eff_clock_id,
             "rendition": manifest.get("branch_name", "main"),
             "alignment_producer": "pocket.set-audition/v1",
             "sample_rate": sample_rate,
             "deck_gain_basis": "common_print_gain",
             "master": {
                 "id": "master",
-                "clock_id": manifest["als_sha256"][:16],
+                "clock_id": eff_clock_id,
                 "rendition": manifest.get("branch_name", "main"),
                 "origin_frame": 0,
                 "path": str(m_file),
@@ -2301,14 +3089,14 @@ def set_audition_plan(
         )
         handoff_doc = {
             "schema": HANDOFF_MANIFEST_SCHEMA,
-            "clock_id": manifest["als_sha256"][:16],
+            "clock_id": eff_clock_id,
             "rendition": f"{manifest.get('branch_name', 'main')}_rough_preview",
             "alignment_producer": "pocket.set-audition/v1",
             "sample_rate": sample_rate,
             "deck_gain_basis": "common_print_gain",
             "master": {
                 "id": "master",
-                "clock_id": manifest["als_sha256"][:16],
+                "clock_id": eff_clock_id,
                 "rendition": f"{manifest.get('branch_name', 'main')}_rough_preview",
                 "origin_frame": 0,
                 "path": str(m_file),
@@ -2317,7 +3105,7 @@ def set_audition_plan(
             "decks": [
                 {
                     "id": d_id,
-                    "clock_id": manifest["als_sha256"][:16],
+                    "clock_id": eff_clock_id,
                     "rendition": f"{manifest.get('branch_name', 'main')}_rough_preview",
                     "origin_frame": 0,
                     "path": str(d_p),
@@ -2353,8 +3141,21 @@ def set_audition_plan(
         "build_manifest_path": str(m_path),
         "project_name": manifest.get("project_name"),
         "branch_name": manifest.get("branch_name"),
-        "als_sha256": manifest.get("als_sha256"),
+        "als_sha256": effective_als_sha or manifest.get("als_sha256"),
+        **(
+            {
+                "als_reconciled": True,
+                "original_als_sha256": manifest.get("als_sha256"),
+                **({"als_reconcile_summary": als_reconcile_summary} if als_reconcile_summary is not None else {}),
+            }
+            if als_reconciled
+            else {}
+        ),
+        "tempo_bpm": base_bpm,
+        "tempo_curve": tempo_curve,
         "sample_rate": sample_rate,
+        "master_only": master_only,
+        **({"master_render_path": str(bound_master_path), "master_render_sha256": bound_master_sha} if bound_master_path else {}),
         "dsp_fidelity": dsp_fidelity,
         "dsp_profile": dsp_profile,
         "staging_mode": staging_mode,
@@ -2376,8 +3177,13 @@ def set_audition_plan(
     return plan
 
 
-def _summarize_review_cues(batch_report: dict, plan: dict) -> list[dict]:
+def _summarize_review_cues(
+    batch_report: dict,
+    plan: dict,
+    energy_profiles: dict[str, dict] | None = None,
+) -> list[dict]:
     plan_by_id = {t["transition_id"]: t for t in plan.get("transitions", [])}
+    e_map = energy_profiles or {}
     out = []
     for cue_rep in batch_report.get("cues", []):
         cid = cue_rep["cue"]["id"]
@@ -2387,6 +3193,7 @@ def _summarize_review_cues(batch_report: dict, plan: dict) -> list[dict]:
         med_lags = [p["median_lag_ms"] for p in pairs if p.get("median_lag_ms") is not None]
         vm = so.get("vocal_lead_masking") or {}
         tr_meta = plan_by_id.get(cid, {})
+        ep = e_map.get(cid)
         out.append(
             {
                 "transition_id": cid,
@@ -2405,6 +3212,16 @@ def _summarize_review_cues(batch_report: dict, plan: dict) -> list[dict]:
                 "low_ownership_before": cue_rep["low_ownership"]["before"]["comparison"],
                 "low_ownership_after": cue_rep["low_ownership"]["after"]["comparison"],
                 "harmonic_relation": tr_meta.get("harmonic_relation"),
+                **(
+                    {
+                        "energy_dip_db": ep["energy_dip_db"],
+                        "overlap_bump_db": ep["overlap_bump_db"],
+                        "energy_hole_flag": ep["energy_hole_flag"],
+                        "energy_bump_flag": ep["energy_bump_flag"],
+                    }
+                    if ep is not None
+                    else {}
+                ),
                 # D3 human listening verdict is strictly separated from physical metrics.
                 "human_verdict": None,
             }
@@ -2435,7 +3252,87 @@ def set_audition_review(
     plan = json.loads(plan_p.read_text(encoding="utf-8"))
     if plan.get("schema") != PLAN_SCHEMA:
         raise PocketError("audition_plan_path must be a pocket.set-audition-plan/v1 document")
+
+    base_bpm = float(plan.get("tempo_bpm", 124.0))
+    tempo_curve = plan.get("tempo_curve")
+    is_master_only = bool(plan.get("master_only"))
     hm_path = plan.get("handoff_batch_manifest_path")
+
+    if is_master_only:
+        m_path_str = plan.get("master_render_path") or plan.get("full_set_render_path")
+        if not m_path_str or not Path(m_path_str).is_file():
+            raise PocketError("master_only audition_plan has no readable master_render_path")
+        m_path_obj = Path(m_path_str)
+        expected_master_sha = plan.get("master_render_sha256") or plan.get("full_set_render_sha256")
+        if not expected_master_sha:
+            raise PocketError("master_only audition_plan is missing master_render_sha256 binding")
+        actual_master_sha = sha256_file(m_path_obj)
+        if actual_master_sha != expected_master_sha:
+            raise PocketError(
+                f"Master render sha256 mismatch on {m_path_obj.name}: expected {expected_master_sha[:12]}, "
+                f"got {actual_master_sha[:12]}; re-run set_audition_plan to bind the new render bytes"
+            )
+        energy_profiles = _measure_transition_energy_profile(
+            m_path_obj, plan.get("transitions") or [], base_bpm, tempo_curve
+        )
+        delivery = verify_render_delivery(str(m_path_obj))
+        cue_cards = []
+        for tr in plan.get("transitions") or []:
+            tid = tr["transition_id"]
+            ep = energy_profiles.get(tid, {})
+            cue_cards.append(
+                {
+                    "transition_id": tid,
+                    "outgoing_label": tr.get("outgoing_label"),
+                    "incoming_label": tr.get("incoming_label"),
+                    "transition_mode": tr.get("transition_mode"),
+                    "outgoing_groove_profile": tr.get("outgoing_groove_profile"),
+                    "incoming_groove_profile": tr.get("incoming_groove_profile"),
+                    "harmonic_relation": tr.get("harmonic_relation"),
+                    "energy_dip_db": ep.get("energy_dip_db"),
+                    "overlap_bump_db": ep.get("overlap_bump_db"),
+                    "energy_hole_flag": bool(ep.get("energy_hole_flag", False)),
+                    "energy_bump_flag": bool(ep.get("energy_bump_flag", False)),
+                    "pre_rms_dbfs": ep.get("pre_rms_dbfs"),
+                    "post_rms_dbfs": ep.get("post_rms_dbfs"),
+                    "human_verdict": None,
+                }
+            )
+        dips = [c["energy_dip_db"] for c in cue_cards if c["energy_dip_db"] is not None]
+        bumps = [c["overlap_bump_db"] for c in cue_cards if c["overlap_bump_db"] is not None]
+        out_dir.mkdir(parents=True, exist_ok=False)
+        review = {
+            "schema": REVIEW_SCHEMA,
+            "audition_plan_path": str(plan_p),
+            "project_name": plan.get("project_name"),
+            "branch_name": plan.get("branch_name"),
+            "als_sha256": plan.get("als_sha256"),
+            "dsp_fidelity": plan.get("dsp_fidelity"),
+            "master_only": True,
+            "bands_profile": bands_profile,
+            "flam_threshold_ms": flam_threshold_ms,
+            "hashed_files_count": 1,
+            "sequencing_warnings": plan.get("sequencing_warnings") or [],
+            "tempo_fold_warnings": plan.get("tempo_fold_warnings") or [],
+            "delivery_verification": delivery,
+            "summary": {
+                "transition_count": len(cue_cards),
+                "energy_hole_count": sum(1 for c in cue_cards if c["energy_hole_flag"]),
+                "energy_bump_count": sum(1 for c in cue_cards if c["energy_bump_flag"]),
+                "worst_energy_dip_db": min(dips) if dips else None,
+                "worst_overlap_bump_db": max(bumps) if bumps else None,
+                "delivery_passed": delivery["passed"],
+                "human_verdicts_recorded": 0,
+            },
+            "transitions": cue_cards,
+            "verdict_policy": (
+                "Physical master-only transition energy & delivery diagnostics never certify musical quality; "
+                "record attributed D3 human listening verdicts (keep/drop/tweak) separately after auditioning."
+            ),
+        }
+        (out_dir / "audition_review.json").write_text(json.dumps(review, indent=2, sort_keys=True), encoding="utf-8")
+        return review
+
     if not hm_path or not Path(hm_path).is_file():
         raise PocketError("audition_plan has no bound renders or rough preview; pass renders or render_rough_preview=True")
 
@@ -2444,7 +3341,13 @@ def set_audition_review(
         bands_profile=bands_profile,
         flam_threshold_ms=flam_threshold_ms,
     )
-    cue_cards = _summarize_review_cues(batch, plan)
+    timeline_master = plan.get("master_render_path") or plan.get("full_set_render_path")
+    energy_profiles: dict[str, dict] | None = None
+    if timeline_master and Path(timeline_master).is_file():
+        energy_profiles = _measure_transition_energy_profile(
+            Path(timeline_master), plan.get("transitions") or [], base_bpm, tempo_curve
+        )
+    cue_cards = _summarize_review_cues(batch, plan, energy_profiles=energy_profiles)
 
     out_dir.mkdir(parents=True, exist_ok=False)
     branch_diff = None
@@ -2494,6 +3397,17 @@ def set_audition_review(
         }
         (out_dir / "branch_diff.json").write_text(json.dumps(branch_diff, indent=2, sort_keys=True), encoding="utf-8")
 
+    energy_summary: dict = {}
+    if energy_profiles is not None:
+        dips = [c["energy_dip_db"] for c in cue_cards if c.get("energy_dip_db") is not None]
+        bumps = [c["overlap_bump_db"] for c in cue_cards if c.get("overlap_bump_db") is not None]
+        energy_summary = {
+            "energy_hole_count": sum(1 for c in cue_cards if c.get("energy_hole_flag")),
+            "energy_bump_count": sum(1 for c in cue_cards if c.get("energy_bump_flag")),
+            "worst_energy_dip_db": min(dips) if dips else None,
+            "worst_overlap_bump_db": max(bumps) if bumps else None,
+        }
+
     review = {
         "schema": REVIEW_SCHEMA,
         "audition_plan_path": str(plan_p),
@@ -2508,6 +3422,7 @@ def set_audition_review(
         "tempo_fold_warnings": plan.get("tempo_fold_warnings") or [],
         "summary": {
             **batch["summary"],
+            **energy_summary,
             "human_verdicts_recorded": 0,
         },
         "transitions": cue_cards,

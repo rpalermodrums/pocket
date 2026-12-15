@@ -76,13 +76,17 @@ PUBLIC_CAPABILITIES = (
     ('score_bar1_beat1_parity', 'aural_drum_grid', 'audio', 'score_bar1_beat1_parity', True, 'Score quarter-note rotations q in {0..3} and sub-sixteenth kick step-0 alignment.'),
     ('verify_kick_step0_lock', 'aural_drum_grid', 'audio', 'verify_kick_step0_lock', True, 'Verify low-band (<=140 Hz) kick onset alignment at step 0 relative to Bar-1 Beat-1.'),
     ('aural_layer_audit', 'aural_handoff', 'audio', 'aural_layer_audit', True, 'Audit host vs layer audio for sub-sixteenth phase lock, chroma clash, 300-3500 Hz crowding, and sub floor continuity.'),
+    ('analyze_grid_stability', 'aural_handoff', 'audio', 'analyze_grid_stability', True, 'Measure genre-agnostic phrase-by-phrase onset phase stability, linear BPM drift, outro breakdowns, and macro Bar-1 hints.'),
+    ('measure_overlap_flams', 'aural_handoff', 'audio', 'measure_overlap_flams', True, 'Measure direct Track-A-outro vs Track-B-intro beat-folded cross-correlation, Beat-1/Beat-3 swap risk, and mid-range snare collisions.'),
     ('aural_harmonic_compatibility', 'aural_harmony', 'audio', 'aural_harmonic_compatibility', True, 'Compare chroma pitch-class profiles and classify universal tonal-center relations between two AURAL editions.'),
+    ('recommend_harmonic_pitch_shift', 'aural_harmony', 'audio', 'recommend_harmonic_pitch_shift', True, 'Rank integer semitone pitch-lock shifts for a layer chroma against a host chroma with small-shift naturalness bias.'),
     ('aural_compare_editions', 'aural_compare', 'audio', 'aural_compare_editions', True, 'Time-aligned bar/slice comparison of two sibling AURAL editions across chord symbols, split-register chroma, spectral bands and optional melody masking.'),
     ('aural_to_material', 'aural_bridge', 'audio', 'aural_to_material', False, 'Project verified AURAL score or layer evidence into immutable Pocket Core material, time-map, harmony progression and structure artifacts.'),
     ('material_to_aural_score', 'aural_bridge', 'audio', 'material_to_aural_score', False, 'Attach a Pocket Core material, time-map and optional harmony progression to an unscored AURAL edition as a validated polyphonic score.'),
     ('create_aural_record_bag', 'record_bag', 'selection', 'create_aural_bag', False, 'Create an immutable record bag enriched with verified AURAL measurements separate from listener verdicts.'),
     ('cluster_groove_chapters', 'whisker', 'selection', 'cluster_groove_chapters', True, 'Cluster tracks into feel/brightness chapters and flag >25% subdivision_pivot transitions while preserving baseline order.'),
     ('discover_external_tools', 'acquisition', 'acquisition', 'discover_tools', True, 'Discover optional yt-dlp, ffmpeg, ffprobe, and deno executables across PATH and standard bin directories.'),
+    ('audit_crate_candidates', 'acquisition', 'acquisition', 'audit_crate_candidates', True, 'Audit local crate files/directories for junk titles, duration outliers, unreadable streams, and byte-SHA duplicates.'),
     ('inspect_dsp_capabilities', 'dsp_adapters', 'dsp', 'inspect_capabilities', True, 'Inspect local ffmpeg (libsoxr/librubberband), rubberband, optional pedalboard, and versioned DSP profiles.'),
     ('discover_dsp_adapters', 'dsp_adapters', 'dsp', 'discover_adapters', True, 'Discover structured offline DSP adapter availability and versioned resampling/warping profiles.'),
     ('list_dsp_profiles', 'dsp_adapters', 'dsp', 'list_profiles', True, 'List all versioned offline DSP profiles and current runtime availability.'),
@@ -98,6 +102,8 @@ PUBLIC_CAPABILITIES = (
     ('prepare_pitch_locked_slot_media', 'set_build_als', 'set', 'prepare_pitch_locked_slot_media', False, 'Prepare pre-warped pitch-locked slot media with beat-quantized pre-roll and preserved Beat-1 warp markers.'),
     ('set_audition_plan', 'set_audition', 'set', 'audition_plan', False, 'Extract transition audition windows from a build_manifest.json and emit a handoff batch manifest for Live exports or opt-in rough previews.'),
     ('set_audition_review', 'set_audition', 'set', 'audition_review', False, 'Run single-hash multi-cue physical transition diagnostics and optional branch diffs while keeping human verdicts strictly separate.'),
+    ('validate_als_integrity', 'thread', 'set', 'validate_als_integrity', True, 'Validate Live 12 .als XML structural integrity gates (non-leaf Value, unique IDs, Pointee headroom, media & overlap checks).'),
+    ('verify_render_delivery', 'set_audition', 'set', 'verify_render_delivery', True, 'Verify delivery-grade rendered audio start-to-EOF for peak headroom, silence gaps, 32-bit 2 GiB FLAC safety, and optional CoreAudio tail-seek.'),
     ('stem_extract_eq', 'stem_isolation', 'audio', 'stem_extract_eq', False, 'Carve a clean stem via deterministic Mid/Side focus and Butterworth EQ with sealed acoustic receipts (zero-artifact default).'),
     ('stem_model_inspect', 'stem_isolation', 'audio', 'stem_model_inspect', True, 'Inspect a local SAM Audio (strongly recommended) or custom stem-separation runtime and checkpoint offline.'),
     ('stem_separate_sam', 'stem_isolation', 'audio', 'stem_separate_sam', False, 'Separate target and residual stems using Meta SAM Audio (recommended) or a custom local adapter with reconstruction auditing.'),
@@ -211,13 +217,17 @@ _HANDLE_FAMILIES = {
     'score_bar1_beat1_parity': ((), ()),
     'verify_kick_step0_lock': ((), ()),
     'aural_layer_audit': ((), ()),
+    'analyze_grid_stability': ((), ()),
+    'measure_overlap_flams': ((), ()),
     'aural_harmonic_compatibility': ((), ()),
+    'recommend_harmonic_pitch_shift': ((), ()),
     'aural_compare_editions': (('pocket.aural/v1',), ()),
     'aural_to_material': (('pocket.time-map/v1',), ('pocket.material/v1', 'pocket.time-map/v1', 'pocket.harmony-progression/v1', 'pocket.material-structure/v1')),
     'material_to_aural_score': (('pocket.material/v1', 'pocket.time-map/v1', 'pocket.harmony-progression/v1', 'pocket.material-structure/v1'), ()),
     'create_aural_record_bag': ([], ['pocket.record-bag-handle/v1']),
     'cluster_groove_chapters': ((), ()),
     'discover_external_tools': ((), ()),
+    'audit_crate_candidates': ((), ()),
     'inspect_dsp_capabilities': ((), ()),
     'discover_dsp_adapters': ((), ()),
     'list_dsp_profiles': ((), ()),
@@ -233,6 +243,8 @@ _HANDLE_FAMILIES = {
     'prepare_pitch_locked_slot_media': ((), ()),
     'set_audition_plan': ((), ('pocket.set-audition-plan/v1',)),
     'set_audition_review': ((), ('pocket.set-audition-review/v1',)),
+    'validate_als_integrity': ((), ()),
+    'verify_render_delivery': ((), ()),
     'stem_extract_eq': ((), ('pocket.stem-extract/v1',)),
     'stem_model_inspect': ((), ()),
     'stem_separate_sam': ((), ('pocket.stem-separation/v1',)),
@@ -511,6 +523,9 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
         if name == 'discover_external_tools':
             profile = 'local-tool-discovery/v1'
             prerequisites = ['Scans PATH and standard macOS/Linux bin directories for yt-dlp, ffmpeg, ffprobe, and deno without executing subprocesses']
+        if name == 'audit_crate_candidates':
+            profile = 'local-crate-hygiene/v1'
+            prerequisites = ['Local audio files or directories; read-only junk-title, duration, unreadable-stream, and byte-SHA duplicate audit']
         if module == 'dsp_adapters':
             profile = 'versioned-offline-dsp-adapters/v1'
             prerequisites = (
@@ -523,7 +538,13 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
             prerequisites = ['Existing build_manifest.json (pocket.set-build/v1) and fresh output_dir; bind Live master/deck renders or opt into render_rough_preview (preview_only_not_live_dsp)']
         if name == 'set_audition_review':
             profile = 'pocket.set-audition-plan/v1'
-            prerequisites = ['Existing audition_plan.json (pocket.set-audition-plan/v1) with bound renders or rough preview and fresh output_dir; physical diagnostics never certify musical quality']
+            prerequisites = ['Existing audition_plan.json (pocket.set-audition-plan/v1) with bound renders, master_only render, or rough preview and fresh output_dir; physical diagnostics never certify musical quality']
+        if name == 'validate_als_integrity':
+            profile = 'live-12-als-integrity/v1'
+            prerequisites = ['Existing saved Ableton Live .als file; read-only verification of Gates 1-4 (XML containers, unique list IDs, Pointee headroom, media & overlaps)']
+        if name == 'verify_render_delivery':
+            profile = 'delivery-render-verification/v1'
+            prerequisites = ['Existing rendered audio file (WAV/FLAC/MP3); read-only full-PCM peak, silence, 32-bit 2 GiB FLAC safety, and optional CoreAudio tail-seek checks']
         if name == 'aural_build':
             profile = 'portable-aural-sqlite/v1'
             prerequisites = ['Local audio source and fresh output_path; optional Peek JSONs, annotations, or pocket.audio-note-hypotheses/v1 handle; no downloads or DAW']
@@ -571,9 +592,15 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
         elif name == 'aural_layer_audit':
             profile = 'aural-handoff-alignment/v1'
             prerequisites = ['Matching-sample-rate local host and layer audio files; measures phase lock, chroma clash, mid crowding and sub floor without audio edits']
+        elif name in ('analyze_grid_stability', 'measure_overlap_flams'):
+            profile = 'aural-handoff-alignment/v1'
+            prerequisites = ['Local audio files with declared timing/slot specs; genre-agnostic read-only rhythmic stability, Beat-1/Beat-3 swap, and mid-range snare collision diagnostics']
         elif name == 'aural_harmonic_compatibility':
             profile = 'portable-aural-sqlite/v1'
             prerequisites = ['Two existing AURAL editions with harmony.chroma profiles; computes pitch-class relation hypotheses without key-label lock-in']
+        elif name == 'recommend_harmonic_pitch_shift':
+            profile = 'portable-aural-sqlite/v1'
+            prerequisites = ['Host and layer 12-bin chroma profiles; ranks integer semitone shifts with small-shift naturalness bias without mutating audio']
         elif name == 'aural_compare_editions':
             profile = 'portable-aural-sqlite/v1'
             prerequisites = ['Two sibling AURAL editions sharing source geometry/time basis; optional hashed melody handle/edition; bare melody_audio_path refused']
@@ -610,6 +637,11 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
                                        'set_build_als': 'pocket.set-build/v1',
                                        'set_audition_plan': 'pocket.set-audition-plan/v1',
                                        'set_audition_review': 'pocket.set-audition-review/v1',
+                                       'validate_als_integrity': 'pocket.als-integrity/v1',
+                                       'verify_render_delivery': 'pocket.render-delivery/v1',
+                                       'analyze_grid_stability': 'pocket.grid-stability/v1',
+                                       'measure_overlap_flams': 'pocket.overlap-flams/v1',
+                                       'audit_crate_candidates': 'pocket.crate-audit/v1',
                                        'stem_extract_eq': 'pocket.stem-extract/v1',
                                        'stem_model_inspect': 'pocket.stem-model-inspect/v1',
                                        'stem_separate_sam': 'pocket.stem-separation/v1',
