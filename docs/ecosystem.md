@@ -318,20 +318,20 @@ download the printable
 
         <div class="eco-stat-grid eco-tabular">
           <div class="eco-stat-card">
-            <div class="eco-stat-label">Attack Rise</div>
-            <div id="metric-attack" class="eco-stat-val eco-mono">4.2 ms</div>
+            <div class="eco-stat-label">Measured Peak (Web Audio)</div>
+            <div id="metric-attack" class="eco-stat-val eco-mono">Idle</div>
           </div>
           <div class="eco-stat-card">
-            <div class="eco-stat-label">Spectral Centroid</div>
-            <div id="metric-centroid" class="eco-stat-val eco-mono">1,280 Hz</div>
+            <div class="eco-stat-label">Measured FFT Centroid</div>
+            <div id="metric-centroid" class="eco-stat-val eco-mono">Idle</div>
           </div>
           <div class="eco-stat-card">
-            <div class="eco-stat-label">Sub Mono Corr</div>
-            <div id="metric-corr" class="eco-stat-val eco-mono eco-text-emerald">+0.996</div>
+            <div class="eco-stat-label">Selected Topology</div>
+            <div id="metric-corr" class="eco-stat-val eco-mono eco-text-emerald">velocity_rhodes</div>
           </div>
           <div class="eco-stat-card">
-            <div class="eco-stat-label">Audio Thread Allocs</div>
-            <div class="eco-stat-val eco-mono eco-text-cyan">0 B (RTSan ✓)</div>
+            <div class="eco-stat-label">Preview Runtime</div>
+            <div class="eco-stat-val eco-mono eco-text-cyan">Illustrative Web Audio</div>
           </div>
         </div>
       </div>

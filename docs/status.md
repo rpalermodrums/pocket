@@ -2,15 +2,16 @@
 
 > **In brief.** Pocket is free and open source under AGPL-3.0-only
 > ([licensing](../LICENSING.md)), public and in early development
-> (`0.5.0.dev0`). Most of the toolkit — AURAL whole-recording stores, Chalk
+> (`0.5.0`). Most of the toolkit — AURAL whole-recording stores, Chalk
 > transcription and notation, Clasp local micro-app hosting, musical context
 > and practice review, harmony and MIDI tools, stem isolation and explicit
 > offline DSP — works locally with no DAW required. Ableton Live adapters are
 > optional and narrowly qualified.
 
-The package version is `0.5.0.dev0`, a development version (`0.4.0` was the
-last release under the MIT License). The [changelog](../CHANGELOG.md) separates
-development milestones from published releases. Pocket hasn't been published to
+The current tagged version is `0.5.0`, Pocket's first release under
+AGPL-3.0-only (`0.4.0` was the last release under the MIT License). The
+[changelog](../CHANGELOG.md) and [0.5 release notes](releases/0.5.0.md)
+summarize what landed in this milestone. Pocket hasn't been published to
 a package index yet, so install it from a checkout as described in
 [your first experiment](getting-started.md). Its distribution name is
 `pocket-music`; the unrelated package named `pocket` on PyPI is a different
