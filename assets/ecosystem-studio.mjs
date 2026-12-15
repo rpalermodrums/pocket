@@ -777,6 +777,7 @@ const REPO_COLOR = {
     }
 
     let activePackets = [];
+    let renderedNodesKey = "";
 
     function renderActiveGraph(fitAfter = false) {
       const g = GRAPHS[canvasState.graphId];
@@ -803,10 +804,8 @@ const REPO_COLOR = {
       const edgesGroup = document.getElementById("world-edges");
       const packetsGroup = document.getElementById("world-packets");
       const nodesGroup = document.getElementById("world-nodes");
-      zonesGroup.innerHTML = "";
       edgesGroup.innerHTML = "";
       packetsGroup.innerHTML = "";
-      nodesGroup.innerHTML = "";
       activePackets = [];
 
       const isLight = !darkMedia.matches;
@@ -814,23 +813,29 @@ const REPO_COLOR = {
       const textMain = isLight ? "#132f45" : "#f5f1e8";
       const textMuted = isLight ? "#446174" : "#a9bac6";
       const labelBg = isLight ? "#f5f1e8" : "#10222f";
+      const nextNodesKey = `${canvasState.graphId}:${isLight ? "L" : "D"}`;
+      const reuseNodes = renderedNodesKey === nextNodesKey && nodesGroup.children.length === g.nodes.length;
 
-      g.zones.forEach(z => {
-        const zg = svgEl("g");
-        zg.appendChild(svgEl("rect", {
-          x: z.x, y: z.y, width: z.w, height: z.h, rx: 18,
-          fill: z.color, "fill-opacity": isLight ? "0.05" : "0.06",
-          stroke: z.color, "stroke-opacity": "0.3", "stroke-width": "1.6", "stroke-dasharray": "6 5"
-        }));
-        const lbl = svgEl("text", {
-          x: z.x + 18, y: z.y + 24,
-          fill: textMain, "fill-opacity": "0.75",
-          "font-size": "11.5", "font-weight": "800", "letter-spacing": "0.06em"
+      if (!reuseNodes) {
+        zonesGroup.innerHTML = "";
+        nodesGroup.innerHTML = "";
+        g.zones.forEach(z => {
+          const zg = svgEl("g");
+          zg.appendChild(svgEl("rect", {
+            x: z.x, y: z.y, width: z.w, height: z.h, rx: 18,
+            fill: z.color, "fill-opacity": isLight ? "0.05" : "0.06",
+            stroke: z.color, "stroke-opacity": "0.3", "stroke-width": "1.6", "stroke-dasharray": "6 5"
+          }));
+          const lbl = svgEl("text", {
+            x: z.x + 18, y: z.y + 24,
+            fill: textMain, "fill-opacity": "0.75",
+            "font-size": "11.5", "font-weight": "800", "letter-spacing": "0.06em"
+          });
+          lbl.textContent = z.label;
+          zg.appendChild(lbl);
+          zonesGroup.appendChild(zg);
         });
-        lbl.textContent = z.label;
-        zg.appendChild(lbl);
-        zonesGroup.appendChild(zg);
-      });
+      }
 
       const nodeMap = Object.fromEntries(g.nodes.map(n => [n.id, n]));
       const activeJourney = g.journeys.find(j => j.id === canvasState.journeyId) || g.journeys[0];
@@ -916,117 +921,133 @@ const REPO_COLOR = {
         }
       });
 
-      g.nodes.forEach((n, nIdx) => {
-        const rc = (REPO_COLOR[n.repo] || REPO_COLOR.bus).hex;
-        const isSelected = canvasState.selectedNodeId === n.id;
-        const inJourney = !hasJourney || activeJourney.nodes.includes(n.id);
-        const isNeighbor = !canvasState.selectedNodeId || connectedNodesOfSelected.has(n.id);
-        const dim = (hasJourney && !inJourney) || (!hasJourney && canvasState.selectedNodeId && !isNeighbor);
-
-        const ng = svgEl("g", {
-          class: "eco-svg-clickable",
-          role: "button",
-          tabindex: "0",
-          "aria-label": `${n.title}. ${n.drill ? "Double-click or use Sub-Chart button to drill down." : ""}`,
-          "data-node-id": n.id,
-          opacity: dim ? "0.34" : "1"
+      if (reuseNodes) {
+        Array.from(nodesGroup.children).forEach((ng) => {
+          const nid = ng.getAttribute("data-node-id");
+          const isSelected = canvasState.selectedNodeId === nid;
+          const inJourney = !hasJourney || activeJourney.nodes.includes(nid);
+          const isNeighbor = !canvasState.selectedNodeId || connectedNodesOfSelected.has(nid);
+          const dim = (hasJourney && !inJourney) || (!hasJourney && canvasState.selectedNodeId && !isNeighbor);
+          ng.setAttribute("opacity", dim ? "0.34" : "1");
+          const glow = ng.querySelector(".eco-node-glow");
+          if (glow) glow.setAttribute("stroke-opacity", isSelected ? "0.55" : "0");
+          const body = ng.querySelector(".eco-node-body");
+          if (body) body.setAttribute("stroke-width", isSelected ? "3" : "1.9");
         });
+      } else {
+        g.nodes.forEach((n, nIdx) => {
+          const rc = (REPO_COLOR[n.repo] || REPO_COLOR.bus).hex;
+          const isSelected = canvasState.selectedNodeId === n.id;
+          const inJourney = !hasJourney || activeJourney.nodes.includes(n.id);
+          const isNeighbor = !canvasState.selectedNodeId || connectedNodesOfSelected.has(n.id);
+          const dim = (hasJourney && !inJourney) || (!hasJourney && canvasState.selectedNodeId && !isNeighbor);
 
-        const clipId = `clip-${canvasState.graphId}-${nIdx}`;
-        const clip = svgEl("clipPath", { id: clipId });
-        clip.appendChild(svgEl("rect", { x: n.x + 4, y: n.y + 4, width: n.w - 8, height: n.h - 8, rx: 12 }));
-        ng.appendChild(clip);
+          const ng = svgEl("g", {
+            class: "eco-svg-clickable",
+            role: "button",
+            tabindex: "0",
+            "aria-label": `${n.title}. ${n.drill ? "Double-click or use Sub-Chart button to drill down." : ""}`,
+            "data-node-id": n.id,
+            opacity: dim ? "0.34" : "1"
+          });
 
-        if (isSelected) {
+          const clipId = `clip-${canvasState.graphId}-${nIdx}`;
+          const clip = svgEl("clipPath", { id: clipId });
+          clip.appendChild(svgEl("rect", { x: n.x + 4, y: n.y + 4, width: n.w - 8, height: n.h - 8, rx: 12 }));
+          ng.appendChild(clip);
+
           ng.appendChild(svgEl("rect", {
+            class: "eco-node-glow",
             x: n.x - 4, y: n.y - 4, width: n.w + 8, height: n.h + 8, rx: 18,
-            fill: "none", stroke: rc, "stroke-width": "2.6", "stroke-opacity": "0.55"
+            fill: "none", stroke: rc, "stroke-width": "2.6", "stroke-opacity": isSelected ? "0.55" : "0"
           }));
-        }
-        ng.appendChild(svgEl("rect", {
-          x: n.x, y: n.y, width: n.w, height: n.h, rx: 14,
-          fill: cardFill,
-          stroke: rc,
-          "stroke-width": isSelected ? "3" : "1.9"
-        }));
-
-        ng.appendChild(svgEl("rect", {
-          x: n.x + 1, y: n.y + 1, width: n.w - 2, height: 30, rx: 13,
-          fill: rc, "fill-opacity": isLight ? "0.15" : "0.22"
-        }));
-
-        const contentG = svgEl("g", { "clip-path": `url(#${clipId})` });
-
-        const repoTxt = svgEl("text", {
-          x: n.x + 13, y: n.y + 20,
-          fill: rc, "font-size": "10.5", "font-weight": "800", "font-family": "ui-monospace, monospace"
-        });
-        repoTxt.textContent = n.tag;
-        contentG.appendChild(repoTxt);
-
-        if (n.drill && n.drill !== canvasState.graphId) {
-          const badgeW = 88;
-          const bx = n.x + n.w - badgeW - 9, by = n.y + 6;
-          const drillG = svgEl("g", { class: "drill-trigger" });
-          drillG.appendChild(svgEl("rect", {
-            x: bx, y: by, width: badgeW, height: 19, rx: 6,
-            fill: rc, "fill-opacity": "0.92"
+          ng.appendChild(svgEl("rect", {
+            class: "eco-node-body",
+            x: n.x, y: n.y, width: n.w, height: n.h, rx: 14,
+            fill: cardFill,
+            stroke: rc,
+            "stroke-width": isSelected ? "3" : "1.9"
           }));
-          const dt = svgEl("text", {
-            x: bx + badgeW / 2, y: by + 13, "text-anchor": "middle",
-            fill: "#ffffff", "font-size": "9.8", "font-weight": "800", "font-family": "ui-monospace, monospace"
+
+          ng.appendChild(svgEl("rect", {
+            x: n.x + 1, y: n.y + 1, width: n.w - 2, height: 30, rx: 13,
+            fill: rc, "fill-opacity": isLight ? "0.15" : "0.22"
+          }));
+
+          const contentG = svgEl("g", { "clip-path": `url(#${clipId})` });
+
+          const repoTxt = svgEl("text", {
+            x: n.x + 13, y: n.y + 20,
+            fill: rc, "font-size": "10.5", "font-weight": "800", "font-family": "ui-monospace, monospace"
           });
-          dt.textContent = "SUB-CHART ↘";
-          drillG.appendChild(dt);
-          drillG.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            drillIntoGraph(n.drill);
-          });
-          contentG.appendChild(drillG);
-        }
+          repoTxt.textContent = n.tag;
+          contentG.appendChild(repoTxt);
 
-        const titleEl = svgEl("text", {
-          x: n.x + 13, y: n.y + 50,
-          fill: textMain, "font-size": "13.2", "font-weight": "800"
-        });
-        titleEl.textContent = n.title;
-        contentG.appendChild(titleEl);
-
-        (n.lines || []).forEach((line, li) => {
-          const lt = svgEl("text", {
-            x: n.x + 13, y: n.y + 71 + li * 18,
-            fill: textMuted, "font-size": "11.2", "font-weight": "500"
-          });
-          lt.textContent = `• ${line}`;
-          contentG.appendChild(lt);
-        });
-
-        ng.appendChild(contentG);
-        ng.appendChild(svgEl("circle", { cx: n.x, cy: n.y + n.h / 2, r: 4, fill: rc }));
-        ng.appendChild(svgEl("circle", { cx: n.x + n.w, cy: n.y + n.h / 2, r: 4, fill: rc }));
-
-        ng.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          selectCanvasNode(n.id, true, false);
-        });
-        ng.addEventListener("dblclick", (ev) => {
-          ev.stopPropagation();
           if (n.drill && n.drill !== canvasState.graphId) {
-            drillIntoGraph(n.drill);
+            const badgeW = 88;
+            const bx = n.x + n.w - badgeW - 9, by = n.y + 6;
+            const drillG = svgEl("g", { class: "drill-trigger" });
+            drillG.appendChild(svgEl("rect", {
+              x: bx, y: by, width: badgeW, height: 19, rx: 6,
+              fill: rc, "fill-opacity": "0.92"
+            }));
+            const dt = svgEl("text", {
+              x: bx + badgeW / 2, y: by + 13, "text-anchor": "middle",
+              fill: "#ffffff", "font-size": "9.8", "font-weight": "800", "font-family": "ui-monospace, monospace"
+            });
+            dt.textContent = "SUB-CHART ↘";
+            drillG.appendChild(dt);
+            drillG.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              drillIntoGraph(n.drill);
+            });
+            contentG.appendChild(drillG);
           }
-        });
-        ng.addEventListener("keydown", (ev) => {
-          if (ev.key === "Enter" && ev.shiftKey && n.drill) {
-            ev.preventDefault();
-            drillIntoGraph(n.drill);
-          } else if (ev.key === "Enter" || ev.key === " ") {
-            ev.preventDefault();
-            selectCanvasNode(n.id, true, false);
-          }
-        });
 
-        nodesGroup.appendChild(ng);
-      });
+          const titleEl = svgEl("text", {
+            x: n.x + 13, y: n.y + 50,
+            fill: textMain, "font-size": "13.2", "font-weight": "800"
+          });
+          titleEl.textContent = n.title;
+          contentG.appendChild(titleEl);
+
+          (n.lines || []).forEach((line, li) => {
+            const lt = svgEl("text", {
+              x: n.x + 13, y: n.y + 71 + li * 18,
+              fill: textMuted, "font-size": "11.2", "font-weight": "500"
+            });
+            lt.textContent = `• ${line}`;
+            contentG.appendChild(lt);
+          });
+
+          ng.appendChild(contentG);
+          ng.appendChild(svgEl("circle", { cx: n.x, cy: n.y + n.h / 2, r: 4, fill: rc }));
+          ng.appendChild(svgEl("circle", { cx: n.x + n.w, cy: n.y + n.h / 2, r: 4, fill: rc }));
+
+          ng.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            selectCanvasNode(n.id, true, false);
+          });
+          ng.addEventListener("dblclick", (ev) => {
+            ev.stopPropagation();
+            if (n.drill && n.drill !== canvasState.graphId) {
+              drillIntoGraph(n.drill);
+            }
+          });
+          ng.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" && ev.shiftKey && n.drill) {
+              ev.preventDefault();
+              drillIntoGraph(n.drill);
+            } else if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              selectCanvasNode(n.id, true, false);
+            }
+          });
+
+          nodesGroup.appendChild(ng);
+        });
+        renderedNodesKey = nextNodesKey;
+      }
 
       if (fitAfter) {
         fitCanvasToView();
@@ -1520,24 +1541,22 @@ const REPO_COLOR = {
     }
 
     function triggerSynthLabEngine(engineId, vel = 0.75) {
+      document.getElementById("metric-corr").textContent = engineId;
       const ctx = ensureAudio();
+      if (!ctx) {
+        document.getElementById("metric-attack").textContent = audioEnabled ? "Idle" : "Muted";
+        document.getElementById("metric-centroid").textContent = audioEnabled ? "Idle" : "Muted";
+        return;
+      }
+      if (state.scopePaused) {
+        state.scopePaused = false;
+        const pauseBtn = document.getElementById("btn-scope-pause");
+        if (pauseBtn) pauseBtn.textContent = "Pause Scope";
+        requestAnimationFrame(drawDspScope);
+      }
       const morph = Number(document.getElementById("ctrl-morph").value) / 100;
       const drive = Number(document.getElementById("ctrl-drive").value) / 100;
       const space = Number(document.getElementById("ctrl-space").value) / 100;
-      const profiles = {
-        velocity_rhodes: { atk: (18 - vel * 15.8).toFixed(1), cen: Math.round(520 + vel * 1650 + morph * 450), corr: "+0.992" },
-        vocal_pad: { atk: (185 - vel * 45).toFixed(1), cen: Math.round(680 + morph * 740), corr: "+0.941" },
-        hand_drums: { atk: (1.4 + (1 - vel) * 2.3).toFixed(1), cen: Math.round(490 + morph * 880), corr: "+0.998" },
-        foley_morph: { atk: "2.1", cen: Math.round(1120 + morph * 1450), corr: "+0.964" },
-        techno_kick: { atk: "1.8", cen: Math.round(145 + drive * 310 + morph * 180), corr: "+0.997" },
-        unison_ladder: { atk: "14.5", cen: Math.round(420 + morph * 2600), corr: "+0.918" },
-        karplus_wdf: { atk: "2.6", cen: Math.round(840 + morph * 1720 + drive * 400), corr: "+0.989" }
-      };
-      const p = profiles[engineId] || profiles.velocity_rhodes;
-      document.getElementById("metric-attack").textContent = `${p.atk} ms`;
-      document.getElementById("metric-centroid").textContent = `${new Intl.NumberFormat().format(p.cen)} Hz`;
-      document.getElementById("metric-corr").textContent = p.corr;
-      if (!ctx) return;
       const t0 = ctx.currentTime;
 
       if (engineId === "velocity_rhodes") {
@@ -1618,7 +1637,32 @@ const REPO_COLOR = {
       const fg = getCanvasFg(), splitX = 345;
       ctx.strokeStyle = "rgba(148,163,184,0.22)"; ctx.beginPath(); ctx.moveTo(0, h/2); ctx.lineTo(splitX-10, h/2); ctx.moveTo(splitX, 10); ctx.lineTo(splitX, h-10); ctx.stroke();
       const timeBuf = new Uint8Array(analyser ? analyser.fftSize : 512), freqBuf = new Uint8Array(analyser ? analyser.frequencyBinCount : 256);
-      if (analyser) { analyser.getByteTimeDomainData(timeBuf); analyser.getByteFrequencyData(freqBuf); } else timeBuf.fill(128);
+      if (analyser && audioEnabled) {
+        analyser.getByteTimeDomainData(timeBuf);
+        analyser.getByteFrequencyData(freqBuf);
+        let peak = 0;
+        for (let i = 0; i < timeBuf.length; i++) {
+          const amp = Math.abs((timeBuf[i] - 128) / 128);
+          if (amp > peak) peak = amp;
+        }
+        let weightedHz = 0, magSum = 0;
+        const binHz = (audioCtx ? audioCtx.sampleRate : 48000) / analyser.fftSize;
+        for (let k = 1; k < freqBuf.length; k++) {
+          const mag = freqBuf[k];
+          weightedHz += k * binHz * mag;
+          magSum += mag;
+        }
+        const atkEl = document.getElementById("metric-attack");
+        const cenEl = document.getElementById("metric-centroid");
+        if (atkEl) atkEl.textContent = peak > 0.004 ? `${(20 * Math.log10(peak)).toFixed(1)} dBFS` : "Idle";
+        if (cenEl) cenEl.textContent = magSum > 24 && peak > 0.004 ? `${new Intl.NumberFormat().format(Math.round(weightedHz / magSum))} Hz` : "Idle";
+      } else {
+        timeBuf.fill(128);
+        const atkEl = document.getElementById("metric-attack");
+        const cenEl = document.getElementById("metric-centroid");
+        if (atkEl) atkEl.textContent = audioEnabled ? "Idle" : "Muted";
+        if (cenEl) cenEl.textContent = audioEnabled ? "Idle" : "Muted";
+      }
       ctx.beginPath();
       const sliceW = (splitX - 18) / timeBuf.length;
       for (let i = 0; i < timeBuf.length; i++) {
@@ -1634,13 +1678,13 @@ const REPO_COLOR = {
         { name: "air", bins: [96, 200], color: "#f43f5e" }
       ].forEach((b, idx) => {
         let sum = 0, cnt = 0;
-        if (analyser) { for (let k = b.bins[0]; k < Math.min(b.bins[1], freqBuf.length); k++) { sum += freqBuf[k]; cnt++; } }
+        if (analyser && audioEnabled) { for (let k = b.bins[0]; k < Math.min(b.bins[1], freqBuf.length); k++) { sum += freqBuf[k]; cnt++; } }
         const barH = Math.max(6, (cnt > 0 ? (sum / cnt) / 255 : 0.06) * 118), bx = splitX + 16 + idx * 38;
         ctx.fillStyle = b.color; ctx.globalAlpha = 0.85; ctx.beginPath(); ctx.roundRect(bx, h - 28 - barH, 26, barH, 5); ctx.fill();
         ctx.globalAlpha = 1; ctx.fillStyle = fg; ctx.font = "600 10px ui-monospace, monospace"; ctx.fillText(b.name, bx, h - 12);
       });
       ctx.fillStyle = fg; ctx.globalAlpha = 0.72; ctx.font = "600 10px ui-monospace, monospace";
-      ctx.fillText("OSCILLOSCOPE (ZERO-ALLOC)", 10, 16); ctx.fillText("5-BAND SPECTRUM", splitX + 16, 16);
+      ctx.fillText("WEB AUDIO OSCILLOSCOPE", 10, 16); ctx.fillText("5-BAND SPECTRUM", splitX + 16, 16);
       ctx.restore();
       if (!state.scopePaused) requestAnimationFrame(drawDspScope);
     }

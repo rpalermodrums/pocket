@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pocket-music"
-version = "0.5.0.dev0"
+version = "0.5.0"
 description = "The musical toolkit for agents: composable tools for recordings, MIDI and arrangements."
 requires-python = ">=3.11"
 readme = "README.md"
