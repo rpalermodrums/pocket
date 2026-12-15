@@ -1640,22 +1640,29 @@ const REPO_COLOR = {
       if (analyser && audioEnabled) {
         analyser.getByteTimeDomainData(timeBuf);
         analyser.getByteFrequencyData(freqBuf);
+        const floatTimeBuf = new Float32Array(analyser.fftSize);
+        const floatFreqBuf = new Float32Array(analyser.frequencyBinCount);
+        analyser.getFloatTimeDomainData(floatTimeBuf);
+        analyser.getFloatFrequencyData(floatFreqBuf);
         let peak = 0;
-        for (let i = 0; i < timeBuf.length; i++) {
-          const amp = Math.abs((timeBuf[i] - 128) / 128);
+        for (let i = 0; i < floatTimeBuf.length; i++) {
+          const amp = Math.abs(floatTimeBuf[i]);
           if (amp > peak) peak = amp;
         }
         let weightedHz = 0, magSum = 0;
         const binHz = (audioCtx ? audioCtx.sampleRate : 48000) / analyser.fftSize;
-        for (let k = 1; k < freqBuf.length; k++) {
-          const mag = freqBuf[k];
-          weightedHz += k * binHz * mag;
-          magSum += mag;
+        for (let k = 1; k < floatFreqBuf.length; k++) {
+          const db = floatFreqBuf[k];
+          if (Number.isFinite(db) && db > -140) {
+            const linMag = Math.pow(10, db / 20);
+            weightedHz += k * binHz * linMag;
+            magSum += linMag;
+          }
         }
         const atkEl = document.getElementById("metric-attack");
         const cenEl = document.getElementById("metric-centroid");
         if (atkEl) atkEl.textContent = peak > 0.004 ? `${(20 * Math.log10(peak)).toFixed(1)} dBFS` : "Idle";
-        if (cenEl) cenEl.textContent = magSum > 24 && peak > 0.004 ? `${new Intl.NumberFormat().format(Math.round(weightedHz / magSum))} Hz` : "Idle";
+        if (cenEl) cenEl.textContent = magSum > 1e-6 && peak > 0.004 ? `${new Intl.NumberFormat().format(Math.round(weightedHz / magSum))} Hz` : "Idle";
       } else {
         timeBuf.fill(128);
         const atkEl = document.getElementById("metric-attack");
