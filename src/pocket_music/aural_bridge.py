@@ -158,13 +158,14 @@ def aural_to_material(
                     if m["pickup"]:
                         bar_one_qn = _qn_from_pair(m["duration_qn"])
                     pair_m = (m["beats"], m["beat_type"])
-                    if pair_m != last_m:
+                    is_bar_one_after_pickup = bool(m_start > 0 and m_start == bar_one_qn)
+                    if pair_m != last_m or is_bar_one_after_pickup:
                         entry = {
                             "at_qn": qn(m_start),
                             "numerator": m["beats"],
                             "denominator": m["beat_type"],
                             "bar_number": m["number"],
-                            "partial_previous_bar": bool(m_start > 0 and m_start == bar_one_qn),
+                            "partial_previous_bar": is_bar_one_after_pickup,
                         }
                         meter_def.append(entry)
                         last_m = pair_m
@@ -204,6 +205,7 @@ def aural_to_material(
                         if item["event_id"] is not None:
                             segs_by_event[item["event_id"]].append(item)
 
+                    is_perc = bool(part.get("percussion", False)) or any(v["clef"] == "percussion" for v in part["voices"])
                     clip_note_ids = []
                     for ev in part["events"]:
                         segs = sorted(segs_by_event.get(ev["id"], []), key=lambda it: _qn_from_pair(it["start_qn"]))
@@ -230,7 +232,7 @@ def aural_to_material(
                                 rounding_errors.append({"event_id": ev["id"], "error_frames": [err_s, err_e]})
 
                         concert_wp = None
-                        if segs and segs[0]["written_pitch"] is not None:
+                        if not is_perc and segs and segs[0]["written_pitch"] is not None:
                             wp_raw = segs[0]["written_pitch"]
                             if part["transpose_chromatic"] or part["transpose_diatonic"]:
                                 concert_wp = transpose_written_pitch(
@@ -246,7 +248,7 @@ def aural_to_material(
                             dur_qn,
                             ev["midi_note"],
                             ev["velocity"],
-                            channel=(p_idx % 15) + 1,
+                            channel=10 if is_perc else ((p_idx % 15) + 1 if (p_idx % 15) + 1 != 10 else 11),
                             role=part["id"],
                             voice=f"{part['id']}:{ev['voice']}",
                             written_pitch=concert_wp,

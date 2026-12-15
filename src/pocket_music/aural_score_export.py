@@ -13,7 +13,7 @@ from fractions import Fraction
 from itertools import groupby
 from pathlib import Path
 
-from .aural_score import read_score
+from .aural_score import GM_DRUM_STAFF_MAP, read_score
 from .aural_store import _reader
 from .errors import PocketError
 from .harmony_model import (
@@ -184,6 +184,10 @@ def _grid(denominators, limit, format_name):
     return grid
 
 
+def _is_percussion_part(part: dict) -> bool:
+    return bool(part.get("percussion", False)) or any(v["clef"] == "percussion" for v in part["voices"])
+
+
 def _midi(score, parts, losses):
     mido = _mido()
     clock = _Clock(score)
@@ -192,8 +196,9 @@ def _midi(score, parts, losses):
     ppq = math.lcm(960, grid)
     if ppq > 32767:
         ppq = grid * (32767 // grid)
-    channels = [channel for channel in range(16) if channel != 9]
-    if len(parts) > len(channels):
+    pitched_channels = [channel for channel in range(16) if channel != 9]
+    pitched_parts = [p for p in parts if not _is_percussion_part(p)]
+    if len(pitched_parts) > len(pitched_channels):
         raise PocketError("SMF export supports up to 15 independent pitched parts")
     midi = mido.MidiFile(type=1, ticks_per_beat=ppq, charset="utf-8")
 
@@ -233,7 +238,10 @@ def _midi(score, parts, losses):
     end_qn = _q(score["measures"][-1]["start_qn"]) + _q(score["measures"][-1]["duration_qn"])
     conductor.append((round(end_qn * ppq), 2, mido.MetaMessage("end_of_track")))
     track("Conductor", conductor)
-    for channel, part in zip(channels, parts):
+    pitched_iter = iter(pitched_channels)
+    for part in parts:
+        is_perc = _is_percussion_part(part)
+        channel = 9 if is_perc else next(pitched_iter)
         messages = [(0, 0, mido.Message("program_change", channel=channel, program=part["midi_program"]))]
         previous = {}
         for event in sorted(part["events"], key=lambda e: e["start_frame"]):
@@ -257,6 +265,116 @@ def _midi(score, parts, losses):
                                                  (ticks[1], "note_off", 0, 1)):
                 messages.append((tick, order, mido.Message(kind, note=note, channel=channel, velocity=velocity)))
         track(part["name"], messages)
+    data = io.BytesIO()
+    midi.save(file=data)
+    return data.getvalue(), ppq
+
+
+def export_quantized_midi_bytes(score: dict, parts: list[dict] | None = None) -> tuple[bytes, int]:
+    """Export Bar-1-Beat-1 grid-quantized SMF Type 1 directly from score notation (Ableton / DAW ready)."""
+    mido = _mido()
+    selected = score["parts"] if parts is None else parts
+    clock = _Clock(score)
+    denoms = [
+        *(pos.denominator for pos in clock.qns),
+        *(_q(m["start_qn"]).denominator for m in score["measures"]),
+        *(_q(m["duration_qn"]).denominator for m in score["measures"]),
+    ]
+    for p in selected:
+        for row in p["notation"]:
+            denoms.append(_q(row["start_qn"]).denominator)
+            denoms.append(_q(row["duration_qn"]).denominator)
+    grid = _grid(denoms, 32767, "Quantized SMF")
+    ppq = math.lcm(960, grid)
+    if ppq > 32767:
+        ppq = grid * (32767 // grid)
+
+    pitched_channels = [ch for ch in range(16) if ch != 9]
+    pitched_parts = [p for p in selected if not _is_percussion_part(p)]
+    if len(pitched_parts) > len(pitched_channels):
+        raise PocketError("Quantized SMF export supports up to 15 independent pitched parts")
+    midi = mido.MidiFile(type=1, ticks_per_beat=ppq, charset="utf-8")
+
+    def _add_track(name: str, messages: list[tuple[int, int, object]]) -> None:
+        tr = midi.add_track(name)
+        last = 0
+        for tick, _, msg in sorted(messages, key=lambda row: row[:2]):
+            tr.append(msg.copy(time=max(0, tick - last)))
+            last = max(last, tick)
+
+    conductor: list[tuple[int, int, object]] = []
+    for qn, tempo in zip(clock.qns, clock.tempos):
+        conductor.append((int(qn * ppq), 0, mido.MetaMessage("set_tempo", tempo=tempo)))
+    last_meter = None
+    measure_starts: dict[int, Fraction] = {}
+    for m in score["measures"]:
+        m_start = _q(m["start_qn"])
+        measure_starts[m["number"]] = m_start
+        meter = (m["beats"], m["beat_type"])
+        if meter != last_meter:
+            conductor.append((int(m_start * ppq), 1, mido.MetaMessage("time_signature", numerator=meter[0], denominator=meter[1])))
+            last_meter = meter
+    for ks in score.get("key_signatures", []):
+        if ks["mode"] in ("major", "minor"):
+            conductor.append((int(_q(ks["at_qn"]) * ppq), 1, mido.MetaMessage("key_signature", key=_abc_key_name(ks["fifths"], ks["mode"]))))
+    for reh in score.get("rehearsals", []):
+        conductor.append((int(measure_starts[reh["measure_number"]] * ppq), 1, mido.MetaMessage("marker", text=reh["label"])))
+    end_qn = _q(score["measures"][-1]["start_qn"]) + _q(score["measures"][-1]["duration_qn"])
+    conductor.append((round(end_qn * ppq), 2, mido.MetaMessage("end_of_track")))
+    _add_track("Conductor", conductor)
+
+    swing_eighths = (score.get("provenance") or {}).get("swing_feel") == "swing_eighths"
+    pickup_shift = _q(score["measures"][0]["duration_qn"]) if score["measures"] and score["measures"][0].get("pickup") else Fraction(0)
+
+    def _swing_qn(q: Fraction) -> Fraction:
+        if not swing_eighths:
+            return q
+        rel = q - pickup_shift
+        if rel - math.floor(float(rel)) == Fraction(1, 2):
+            return q + Fraction(1, 6)
+        return q
+
+    pitched_iter = iter(pitched_channels)
+    for part in selected:
+        is_perc = _is_percussion_part(part)
+        channel = 9 if is_perc else next(pitched_iter)
+        ev_by_id = {e["id"]: e for e in part["events"]}
+        # Merge tied notation atoms belonging to the same event_id into one continuous quantized note span
+        spans: dict[str, list[Fraction]] = {}
+        for row in part["notation"]:
+            eid = row.get("event_id")
+            if not eid or eid not in ev_by_id:
+                continue
+            s0 = _q(row["start_qn"])
+            s1 = s0 + _q(row["duration_qn"])
+            if eid not in spans:
+                spans[eid] = [s0, s1]
+            else:
+                spans[eid][0] = min(spans[eid][0], s0)
+                spans[eid][1] = max(spans[eid][1], s1)
+        # De-overlap identical MIDI notes per part cleanly (applying 2:1 swing playback when declared)
+        by_note: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
+        for eid, (s0, s1) in spans.items():
+            ev = ev_by_id[eid]
+            t0 = round(_swing_qn(s0) * ppq)
+            t1 = max(t0 + 1, round(_swing_qn(s1) * ppq))
+            by_note[int(ev["midi_note"])].append((t0, t1, int(ev["velocity"])))
+        messages: list[tuple[int, int, object]] = [
+            (0, 0, mido.Message("program_change", channel=channel, program=part["midi_program"]))
+        ]
+        for note, items in by_note.items():
+            items.sort(key=lambda x: (x[0], -x[2]))
+            prev_end = -1
+            for idx_n, (t0, t1, vel) in enumerate(items):
+                if t0 < prev_end:
+                    continue
+                if idx_n + 1 < len(items) and t1 > items[idx_n + 1][0]:
+                    t1 = max(t0 + 1, items[idx_n + 1][0])
+                messages.append((t0, 2, mido.Message("note_on", note=note, channel=channel, velocity=max(1, min(127, vel)))))
+                messages.append((t1, 1, mido.Message("note_off", note=note, channel=channel, velocity=0)))
+                prev_end = t1
+        _add_track(part["name"], messages)
+
     data = io.BytesIO()
     midi.save(file=data)
     return data.getvalue(), ppq
@@ -350,36 +468,48 @@ def _abc(score, parts, losses):
             label = f"v{len(voices) + 1}"
             voices.append((part, v, label))
             staves[v["staff"]].append(label)
-            definitions.append(f'V:{label} clef={v["clef"]} transpose={part["transpose_chromatic"]} '
+            abc_clef = "perc" if v["clef"] == "percussion" else v["clef"]
+            definitions.append(f'V:{label} clef={abc_clef} transpose={part["transpose_chromatic"]} '
                                f'name="{_label(part["name"])}"')
         staff_ids = [s[0] if len(s) == 1 else "(" + " ".join(s) + ")" for _, s in sorted(staves.items())]
         groups.append(staff_ids[0] if len(staff_ids) == 1 else "{" + " ".join(staff_ids) + "}")
 
     # Header key: use first key_signature if concert-only or single part, else K:none + per-voice K:
-    if has_key_sigs and len(parts) == 1:
+    if has_key_sigs and len(parts) == 1 and not _is_percussion_part(parts[0]):
         ks0 = ks_at.get(Fraction(0), {"fifths": 0, "mode": "none"})
         tf = _transpose_fifths(parts[0])
         written_fifths = ks0["fifths"] - tf if ks0["mode"] != "none" else 0
         if ks0["mode"] != "none" and not (-7 <= written_fifths <= 7):
             raise PocketError("Transposed key signature fifths outside [-7, 7]", code="unsupported_profile")
         header_key = _abc_key_name(written_fifths, ks0["mode"])
-    elif has_key_sigs and all(p["transpose_chromatic"] == 0 and p["transpose_diatonic"] == 0 for p in parts):
+    elif (
+        has_key_sigs
+        and all(
+            not _is_percussion_part(p) and p["transpose_chromatic"] == 0 and p["transpose_diatonic"] == 0
+            for p in parts
+        )
+    ):
         ks0 = ks_at.get(Fraction(0), {"fifths": 0, "mode": "none"})
         header_key = _abc_key_name(ks0["fifths"], ks0["mode"])
     else:
         header_key = "none"
 
     lines.extend(["%%score " + " ".join(groups), *definitions, f"K:{header_key}"])
+    first_pitched_v_idx = next((idx for idx, (pt, _, _) in enumerate(voices) if not _is_percussion_part(pt)), -1)
     for v_idx, (part, voice, label) in enumerate(voices):
-        lines.extend([f"V:{label}", f"%%MIDI program {part['midi_program']}"])
-        # Decision 5b: ensemble places chord symbols on top/lead staff (first voice of first part);
+        is_perc = _is_percussion_part(part)
+        if is_perc:
+            lines.extend([f"V:{label}", "%%MIDI channel 10", f"%%MIDI program {part['midi_program']}"])
+        else:
+            lines.extend([f"V:{label}", f"%%MIDI program {part['midi_program']}"])
+        # Decision 5b: ensemble places chord symbols on the first non-percussion voice;
         # individual part exports (len(parts) == 1) place chord symbols on the part's first voice.
-        show_harmony = (v_idx == 0)
+        show_harmony = (v_idx == first_pitched_v_idx) and not is_perc
         harm_at = _harmony_map_for_part(score, part) if show_harmony else {}
         harm_changes = sorted(harm_at)
-        tf = _transpose_fifths(part) if has_key_sigs else 0
+        tf = _transpose_fifths(part) if (has_key_sigs and not is_perc) else 0
         active_ks = {"fifths": 0, "mode": "none"}
-        if has_key_sigs and Fraction(0) in ks_at:
+        if has_key_sigs and not is_perc and Fraction(0) in ks_at:
             ks0 = ks_at[Fraction(0)]
             wf = ks0["fifths"] - tf if ks0["mode"] != "none" else 0
             if ks0["mode"] != "none" and not (-7 <= wf <= 7):
@@ -387,6 +517,8 @@ def _abc(score, parts, losses):
             active_ks = {"fifths": wf, "mode": ks0["mode"]}
             if header_key == "none" and ks0["mode"] != "none":
                 lines.append(f"K:{_abc_key_name(wf, ks0['mode'])}")
+        elif is_perc and header_key != "none":
+            lines.append("K:none")
 
         by_measure = measures_by_part[part["id"]]
         last_meter = meter
@@ -544,7 +676,21 @@ def _xml_harmony(measure, chord: dict, offset_divs: int = 0):
         _element(harm, "offset", offset_divs)
 
 
-def _xml_voice(measure, rows, voice_number, staff, divisions, part_id, directions, harmonies, losses):
+def _xml_voice(
+    measure,
+    rows,
+    voice_number,
+    staff,
+    divisions,
+    part_id,
+    directions,
+    harmonies,
+    losses,
+    *,
+    is_percussion: bool = False,
+    events_by_id: dict[str, dict] | None = None,
+    part_prefix: str = "P1",
+):
     groups = _group_voice_rows(rows)
     next_tempo = 0
     next_harm = 0
@@ -569,12 +715,25 @@ def _xml_voice(measure, rows, voice_number, staff, divisions, part_id, direction
             if n_idx > 0:
                 _element(note, "chord")
             written = n["written_pitch"]
+            drum_notehead = None
+            drum_inst_id = None
             if written:
-                pitch = _element(note, "pitch")
-                _element(pitch, "step", written["step"])
-                if written["alter"]:
-                    _element(pitch, "alter", written["alter"])
-                _element(pitch, "octave", written["octave"])
+                if is_percussion:
+                    unp = _element(note, "unpitched")
+                    _element(unp, "display-step", written["step"])
+                    _element(unp, "display-octave", written["octave"])
+                    if events_by_id and n["event_id"] in events_by_id:
+                        gm = events_by_id[n["event_id"]]["midi_note"]
+                        _, _, nh, _ = GM_DRUM_STAFF_MAP.get(gm, ("B", 4, "normal", "Percussion"))
+                        if nh != "normal":
+                            drum_notehead = nh
+                        drum_inst_id = f"{part_prefix}-D{gm}"
+                else:
+                    pitch = _element(note, "pitch")
+                    _element(pitch, "step", written["step"])
+                    if written["alter"]:
+                        _element(pitch, "alter", written["alter"])
+                    _element(pitch, "octave", written["octave"])
             else:
                 _element(note, "rest")
             duration = _q(n["duration_qn"])
@@ -582,6 +741,8 @@ def _xml_voice(measure, rows, voice_number, staff, divisions, part_id, direction
             ties = {"start": ["start"], "continue": ["stop", "start"], "stop": ["stop"]}.get(n.get("tie"), [])
             for kind in ties:
                 _element(note, "tie", type=kind)
+            if drum_inst_id is not None:
+                _element(note, "instrument", id=drum_inst_id)
             _element(note, "voice", voice_number)
             written_length = duration * Fraction(tp["actual"], tp["normal"]) if tp else duration
             note_type = _TYPES.get(written_length)
@@ -596,6 +757,8 @@ def _xml_voice(measure, rows, voice_number, staff, divisions, part_id, direction
                 mod = _element(note, "time-modification")
                 _element(mod, "actual-notes", tp["actual"])
                 _element(mod, "normal-notes", tp["normal"])
+            if drum_notehead is not None:
+                _element(note, "notehead", drum_notehead)
             _element(note, "staff", staff)
             has_tp_mark = (n_idx == 0) and (tp_start or tp_stop)
             if ties or has_tp_mark:
@@ -608,6 +771,15 @@ def _xml_voice(measure, rows, voice_number, staff, divisions, part_id, direction
                     _element(notations, "tuplet", type="stop")
 
 
+_XML_CLEF_SIGN_LINE = {
+    "treble": ("G", 2),
+    "bass": ("F", 4),
+    "alto": ("C", 3),
+    "tenor": ("C", 4),
+    "percussion": ("percussion", 2),
+}
+
+
 def _musicxml(score, parts, losses):
     root = ET.Element("score-partwise", version="4.0")
     _element(_element(root, "work"), "work-title", score["title"])
@@ -615,24 +787,42 @@ def _musicxml(score, parts, losses):
     for i, part in enumerate(parts, 1):
         item = _element(listing, "score-part", id=f"P{i}")
         _element(item, "part-name", part["name"])
-        inst_id = f"P{i}-I1"
-        _element(_element(item, "score-instrument", id=inst_id), "instrument-name", part["name"])
-        midi = _element(item, "midi-instrument", id=inst_id)
-        _element(midi, "midi-program", part["midi_program"] + 1)
+        if _is_percussion_part(part):
+            gm_notes = sorted({e["midi_note"] for e in part["events"]})
+            if not gm_notes:
+                gm_notes = [36]
+            for gm in gm_notes:
+                inst_id = f"P{i}-D{gm}"
+                _, _, _, dlabel = GM_DRUM_STAFF_MAP.get(gm, ("B", 4, "normal", f"Percussion {gm}"))
+                _element(_element(item, "score-instrument", id=inst_id), "instrument-name", dlabel)
+            for gm in gm_notes:
+                inst_id = f"P{i}-D{gm}"
+                midi_el = _element(item, "midi-instrument", id=inst_id)
+                _element(midi_el, "midi-channel", 10)
+                _element(midi_el, "midi-program", part["midi_program"] + 1)
+                _element(midi_el, "midi-unpitched", gm + 1)
+        else:
+            inst_id = f"P{i}-I1"
+            _element(_element(item, "score-instrument", id=inst_id), "instrument-name", part["name"])
+            midi = _element(item, "midi-instrument", id=inst_id)
+            _element(midi, "midi-program", part["midi_program"] + 1)
 
     points = score["tempo"]
     ks_at = {_q(ks["at_qn"]): ks for ks in score.get("key_signatures", [])}
     rehearsal_at = {r["measure_number"]: r["label"] for r in score.get("rehearsals", [])}
 
+    first_pitched_part_i = next((idx for idx, pt in enumerate(parts, 1) if not _is_percussion_part(pt)), -1)
     for i, part in enumerate(parts, 1):
         part_xml = _element(root, "part", id=f"P{i}")
+        is_perc = _is_percussion_part(part)
+        events_by_id = {e["id"]: e for e in part["events"]}
         bars = _measured(score, part)
         last_meter, next_tempo = None, 0
         staves = {v["staff"]: v["clef"] for v in part["voices"]}
-        tf = _transpose_fifths(part) if ks_at else 0
-        # Decision 5b: ensemble puts harmony on top/lead part (i == 1); individual part export has len(parts) == 1 (i == 1).
+        tf = _transpose_fifths(part) if (ks_at and not is_perc) else 0
+        # Decision 5b: ensemble puts harmony on the first non-percussion part; individual part export has len(parts) == 1.
         part_harmonies = []
-        if i == 1:
+        if i == first_pitched_part_i and not is_perc:
             for row in score.get("harmony", []):
                 if row["part_id"] is not None and row["part_id"] != part["id"]:
                     continue
@@ -654,7 +844,7 @@ def _musicxml(score, parts, losses):
                               2**31 - 1, "MusicXML")
             attrs = _element(measure, "attributes")
             _element(attrs, "divisions", divisions)
-            if start in ks_at and ks_at[start]["mode"] != "none":
+            if not is_perc and start in ks_at and ks_at[start]["mode"] != "none":
                 ks_m = ks_at[start]
                 wf = ks_m["fifths"] - tf
                 if not (-7 <= wf <= 7):
@@ -673,12 +863,20 @@ def _musicxml(score, parts, losses):
                     _element(attrs, "staves", len(staves))
                 for staff, clef in sorted(staves.items()):
                     sig = _element(attrs, "clef", number=staff)
-                    _element(sig, "sign", "G" if clef == "treble" else "F")
-                    _element(sig, "line", 2 if clef == "treble" else 4)
-                if part["transpose_chromatic"] or part["transpose_diatonic"]:
+                    sign_val, line_val = _XML_CLEF_SIGN_LINE[clef]
+                    _element(sig, "sign", sign_val)
+                    _element(sig, "line", line_val)
+                if not is_perc and (part["transpose_chromatic"] or part["transpose_diatonic"]):
                     trans = _element(attrs, "transpose")
                     _element(trans, "diatonic", part["transpose_diatonic"])
                     _element(trans, "chromatic", part["transpose_chromatic"])
+            if i == 1 and j == 0 and (score.get("provenance") or {}).get("swing_feel") == "swing_eighths":
+                sw_dir = _element(measure, "direction", placement="above")
+                _element(_element(sw_dir, "direction-type"), "words", "Swing", **{"font-style": "italic"})
+                sw_el = _element(_element(sw_dir, "sound"), "swing")
+                _element(sw_el, "first", 2)
+                _element(sw_el, "second", 1)
+                _element(sw_el, "swing-type", "eighth")
             if i == 1 and m["number"] in rehearsal_at:
                 r_dir = _element(measure, "direction", placement="above")
                 _element(_element(r_dir, "direction-type"), "rehearsal", rehearsal_at[m["number"]])
@@ -695,28 +893,44 @@ def _musicxml(score, parts, losses):
                     directions if i == vi == 1 else [],
                     m_harmonies if vi == 1 else [],
                     losses,
+                    is_percussion=is_perc,
+                    events_by_id=events_by_id,
+                    part_prefix=f"P{i}",
                 )
     ET.indent(root)
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
-def aural_score_export(*, path: str, output_dir: str) -> dict:
-    """Write an ensemble score and individual parts in SMF, ABC and MusicXML in a fresh directory."""
-    with _reader(path) as (db, meta):
-        score = read_score(db, meta)
+def export_score_document(
+    score: dict,
+    *,
+    recording_id: str,
+    output_dir: str,
+    receipt_schema: str = "pocket.aural-score-export/v1",
+    extra_receipt_fields: dict | None = None,
+) -> dict:
+    """Write ensemble and per-part SMF, ABC, and MusicXML exports from a validated score dict."""
     destination = Path(output_dir).expanduser().absolute()
     if destination.exists() or destination.is_symlink():
         raise PocketError("Score output directory already exists")
     parts = score["parts"]
-    receipt = {"schema": "pocket.aural-score-export/v1", "recording_id": meta["recording_id"],
-               "source": score["source"],
-               "title": score["title"], "output_dir": str(destination), "exports": [],
-               "projection": {"midi": "Concert pitch, performed frames, velocity, key signatures and rehearsal markers. "
-                              "Written voices, staves, chord symbols, spelling, tie segments and tuplet groups are omitted.",
-                              "abc": "Written pitch with playback transposition, key signatures, chord stacks, chord symbols, "
-                              "rehearsals and selected score durations. Exact performance frames and velocities are omitted.",
-                              "musicxml": "Written pitch, transposition, key signatures, polyphonic chord stacks, chord symbols, "
-                              "rehearsals, voices, staves and selected score durations. Exact performance frames and velocities are omitted."}}
+    receipt = {
+        "schema": receipt_schema,
+        "recording_id": recording_id,
+        "source": score["source"],
+        "title": score["title"],
+        "output_dir": str(destination),
+        "exports": [],
+        "projection": {
+            "midi": "Concert pitch (plus GM Channel 10 for percussion parts), performed frames, velocity, key signatures and rehearsal markers. "
+            "Written voices, staves, chord symbols, spelling, tie segments and tuplet groups are omitted.",
+            "abc": "Written pitch with playback transposition, key signatures, chord stacks, chord symbols, "
+            "rehearsals and selected score durations. Exact performance frames and velocities are omitted.",
+            "musicxml": "Written pitch, unpitched percussion noteheads, transposition, key signatures, polyphonic chord stacks, chord symbols, "
+            "rehearsals, voices, staves and selected score durations. Exact performance frames and velocities are omitted.",
+        },
+        **(extra_receipt_fields or {}),
+    }
     files = {}
     for stem, selected in [("score", parts), *((f"part-{i}", [p]) for i, p in enumerate(parts, 1))]:
         losses = []
@@ -726,13 +940,25 @@ def aural_score_export(*, path: str, output_dir: str) -> dict:
         voice_map = []
         for part_number, part in enumerate(selected, 1):
             for voice_number, voice in enumerate(part["voices"], 1):
-                voice_map.append({"part_id": part["id"], "voice_id": voice["id"], "staff": voice["staff"],
-                                  "abc_voice": f"v{len(voice_map) + 1}", "musicxml_part": f"P{part_number}",
-                                  "musicxml_voice": voice_number, "midi_track": part_number})
-        receipt["exports"].append({"part_ids": [p["id"] for p in selected], "midi_ppq": ppq, "voices": voice_map,
-                                   "files": {fmt: stem + ext for fmt, ext in
-                                             (("midi", ".mid"), ("abc", ".abc"), ("musicxml", ".musicxml"))},
-                                   "losses": losses})
+                vm = {
+                    "part_id": part["id"],
+                    "voice_id": voice["id"],
+                    "staff": voice["staff"],
+                    "abc_voice": f"v{len(voice_map) + 1}",
+                    "musicxml_part": f"P{part_number}",
+                    "musicxml_voice": voice_number,
+                    "midi_track": part_number,
+                }
+                if _is_percussion_part(part):
+                    vm["midi_channel"] = 10
+                voice_map.append(vm)
+        receipt["exports"].append({
+            "part_ids": [p["id"] for p in selected],
+            "midi_ppq": ppq,
+            "voices": voice_map,
+            "files": {fmt: stem + ext for fmt, ext in (("midi", ".mid"), ("abc", ".abc"), ("musicxml", ".musicxml"))},
+            "losses": losses,
+        })
     files["receipt.json"] = (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode()
     try:
         destination.mkdir(parents=True, exist_ok=False)
@@ -752,3 +978,10 @@ def aural_score_export(*, path: str, output_dir: str) -> dict:
             destination.rmdir()
         raise
     return receipt
+
+
+def aural_score_export(*, path: str, output_dir: str) -> dict:
+    """Write an ensemble score and individual parts in SMF, ABC and MusicXML in a fresh directory."""
+    with _reader(path) as (db, meta):
+        score = read_score(db, meta)
+    return export_score_document(score, recording_id=meta["recording_id"], output_dir=output_dir)

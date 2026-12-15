@@ -16,6 +16,42 @@ from .errors import PocketError
 
 SCHEMA = "pocket.aural-score/v1"
 _STEPS = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+SUPPORTED_CLEFS = ("treble", "bass", "alto", "tenor", "percussion")
+
+# Standard 5-line drum staff display positions for GM Percussion MIDI notes:
+# midi_note -> (display_step, display_octave, notehead, label)
+GM_DRUM_STAFF_MAP: dict[int, tuple[str, int, str, str]] = {
+    35: ("F", 4, "normal", "Acoustic Bass Drum"),
+    36: ("F", 4, "normal", "Bass Drum"),
+    37: ("C", 5, "x", "Side Stick"),
+    38: ("C", 5, "normal", "Acoustic Snare"),
+    39: ("C", 5, "x", "Hand Clap"),
+    40: ("C", 5, "normal", "Electric Snare"),
+    41: ("A", 4, "normal", "Low Floor Tom"),
+    42: ("G", 5, "x", "Closed Hi-Hat"),
+    43: ("A", 4, "normal", "High Floor Tom"),
+    44: ("D", 4, "x", "Pedal Hi-Hat"),
+    45: ("B", 4, "normal", "Low Tom"),
+    46: ("G", 5, "circle-x", "Open Hi-Hat"),
+    47: ("D", 5, "normal", "Low-Mid Tom"),
+    48: ("E", 5, "normal", "Hi-Mid Tom"),
+    49: ("A", 5, "x", "Crash Cymbal 1"),
+    50: ("E", 5, "normal", "High Tom"),
+    51: ("F", 5, "x", "Ride Cymbal 1"),
+    52: ("A", 5, "x", "Chinese Cymbal"),
+    53: ("F", 5, "diamond", "Ride Bell"),
+    54: ("E", 5, "x", "Tambourine"),
+    55: ("A", 5, "x", "Splash Cymbal"),
+    56: ("E", 5, "triangle", "Cowbell"),
+    57: ("A", 5, "x", "Crash Cymbal 2"),
+    59: ("F", 5, "x", "Ride Cymbal 2"),
+}
+
+
+def drum_display_pitch(midi_note: int) -> dict:
+    """Return canonical 5-line percussion staff written_pitch for a GM drum MIDI note."""
+    step, octave, _, _ = GM_DRUM_STAFF_MAP.get(midi_note, ("B", 4, "normal", "Percussion"))
+    return {"step": step, "alter": 0, "octave": octave}
 
 
 def _fields(obj, required, label, optional=()):
@@ -109,16 +145,19 @@ def _check_voice(voice_id, voices):
         raise PocketError(f"Unknown voice {voice_id}")
 
 
-def _pitch(element, event, transpose):
+def _pitch(element, event, transpose, *, percussion=False):
     pitch = element["written_pitch"]
     _fields(pitch, "step alter octave", "written_pitch")
     if not isinstance(pitch["step"], str) or pitch["step"] not in _STEPS:
         raise PocketError("Written pitch requires step A through G")
     _integer(pitch["alter"], -2, 2, "written_pitch alter")
     _integer(pitch["octave"], 0, 9, "written_pitch octave")
-    sounding = 12 * (1 + pitch["octave"]) + _STEPS[pitch["step"]] + pitch["alter"] + transpose
-    if sounding != event["midi_note"] or element["voice"] != event["voice"]:
+    if element["voice"] != event["voice"]:
         raise PocketError(f"Written pitch or voice disagrees with sounding event {event['id']}")
+    if not percussion:
+        sounding = 12 * (1 + pitch["octave"]) + _STEPS[pitch["step"]] + pitch["alter"] + transpose
+        if sounding != event["midi_note"]:
+            raise PocketError(f"Written pitch or voice disagrees with sounding event {event['id']}")
 
 
 def _ties(event_id, segments):
@@ -134,40 +173,64 @@ def _ties(event_id, segments):
 
 
 def _tuplets(groups):
-    """Validate tuplets at onset-group granularity (monophonic lines are size-1 groups)."""
+    """Validate tuplets at onset-group granularity (supports equal-slot and unequal swing/rhythm tuplets)."""
     seen = set()
     for key, grp in groupby(groups, key=lambda entry: entry[2][0].get("tuplet", {}).get("id")):
         if key is None:
             continue
         entries = list(grp)
-        start, stop, items, bar = entries[0]
-        signature = items[0]["tuplet"]
-        if key in seen or len(entries) != signature["actual"]:
+        start0, _stop0, items0, bar = entries[0]
+        signature = items0[0]["tuplet"]
+        actual = signature["actual"]
+        if key in seen or len(entries) < 2 or len(entries) > actual:
             raise PocketError(f"Incomplete or reused tuplet group {key}")
         seen.add(key)
-        duration = stop - start
-        for i, (start, stop, items, current_bar) in enumerate(entries):
-            if (items[0].get("tuplet") != signature or current_bar != bar or stop - start != duration
-                    or (i and entries[i - 1][1] != start)):
-                raise PocketError(f"Tuplet {key} must have consecutive equal values in one measure")
+        for i, (st, en, items, current_bar) in enumerate(entries):
+            if items[0].get("tuplet") != signature or current_bar != bar or (i and entries[i - 1][1] != st):
+                raise PocketError(f"Tuplet {key} must be contiguous inside one measure")
+        durations = [en - st for st, en, _, _ in entries]
+        if len(entries) == actual and all(d == durations[0] for d in durations):
+            continue
+        # Unequal-duration tuplet (e.g. quarter + eighth inside a 3:2 triplet):
+        # Every member must be a positive integer multiple of unit = total_span / actual,
+        # summing to exactly actual units!
+        total_span = entries[-1][1] - start0
+        unit = total_span / actual
+        if unit <= 0 or any((d / unit).denominator != 1 for d in durations):
+            raise PocketError(f"Tuplet {key} members must divide its span cleanly into {actual} subdivisions")
+        if sum(int(d / unit) for d in durations) != actual:
+            raise PocketError(f"Incomplete or reused tuplet group {key}")
 
 
 def _part(part, measure_ends, frames, selected_complete):
-    _fields(part, "id name midi_program transpose_chromatic transpose_diatonic voices events notation", "part")
+    _fields(
+        part,
+        "id name midi_program transpose_chromatic transpose_diatonic voices events notation",
+        "part",
+        ("percussion",),
+    )
     _label(part["name"], "part name")
     _integer(part["midi_program"], 0, 127, "midi_program")
     _integer(part["transpose_chromatic"], -127, 127, "transpose_chromatic")
     _integer(part["transpose_diatonic"], -70, 70, "transpose_diatonic")
+    if "percussion" in part and type(part["percussion"]) is not bool:
+        raise PocketError("part percussion flag must be a boolean")
     voices = _index(_array(part["voices"], "voices"), "voice")
     staves = {}
     for voice in voices.values():
         _fields(voice, "id staff clef", "voice")
         staff, clef = voice["staff"], voice["clef"]
         _integer(staff, 1, len(voices), "staff")
-        if clef not in ("treble", "bass") or staves.setdefault(staff, clef) != clef:
-            raise PocketError("Declare one treble or bass clef per staff")
+        if clef not in SUPPORTED_CLEFS or staves.setdefault(staff, clef) != clef:
+            raise PocketError(f"Declare one supported clef ({', '.join(SUPPORTED_CLEFS)}) per staff")
     if set(staves) != set(range(1, len(staves) + 1)):
         raise PocketError("Staff numbers must be consecutive from one")
+    is_percussion = bool(part.get("percussion", False)) or any(c == "percussion" for c in staves.values())
+    if is_percussion:
+        if any(c != "percussion" for c in staves.values()):
+            raise PocketError("Percussion parts require clef='percussion' on every staff")
+        if part["transpose_chromatic"] != 0 or part["transpose_diatonic"] != 0:
+            raise PocketError("Percussion parts cannot declare pitch transposition")
     events = _index(part["events"], "event")
     for event in events.values():
         _fields(event, "id voice midi_note velocity start_frame end_frame", "event")
@@ -201,7 +264,7 @@ def _part(part, measure_ends, frames, selected_complete):
         else:
             if _id(event_id, "event_id") not in events:
                 raise PocketError(f"Notation refers to unknown event {event_id}")
-            _pitch(item, events[event_id], part["transpose_chromatic"])
+            _pitch(item, events[event_id], part["transpose_chromatic"], percussion=is_percussion)
             by_event[event_id].append((start, end, item))
         by_voice[item["voice"]].append((start, end, item, bar))
     for voice_id in voices:
@@ -219,17 +282,18 @@ def _part(part, measure_ends, frames, selected_complete):
                     raise PocketError(f"Voice {voice_id} cannot combine a rest with simultaneous notes")
                 first_dur = end_qn - start_qn
                 first_tup = items[0].get("tuplet")
-                seen_pitches = set()
+                seen_keys = set()
                 for st, en, it, _ in entries:
                     if en - st != first_dur or it.get("tuplet") != first_tup:
                         raise PocketError(
                             f"Simultaneous notes in voice {voice_id} at {it['id']} must share duration and tuplet"
                         )
                     wp = it["written_pitch"]
-                    pkey = (wp["step"], wp["alter"], wp["octave"])
-                    if pkey in seen_pitches:
+                    # For percussion, distinct drum MIDI notes (e.g. Snare 38 + Clap 39) may share a display line
+                    pkey = (events[it["event_id"]]["midi_note"],) if is_percussion else (wp["step"], wp["alter"], wp["octave"])
+                    if pkey in seen_keys:
                         raise PocketError(f"Duplicate written pitch in chord stack in voice {voice_id} at {it['id']}")
-                    seen_pitches.add(pkey)
+                    seen_keys.add(pkey)
             if start_qn < cursor or (selected_complete and start_qn != cursor):
                 raise PocketError(f"Voice {voice_id} has a gap or overlap at {items[0]['id']}")
             cursor = end_qn
