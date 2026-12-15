@@ -19,6 +19,21 @@ experiment**.
   official and community micro-apps with workspace scoping, strict schemas and
   `pocket.error/v3`.
 
+## Musical ecosystem
+
+How Pocket, AURAL and Clasp connect across open file seams to the wider
+seven-part musical toolkit.
+
+- [Ecosystem & interactive map](ecosystem.md): pan, zoom and drill into all
+  eight signal-flow schematics, play three live Web Audio labs, search the
+  73-component tool/crate/app atlas and inspect the seven-pillar matrix.
+- [Companion suites](ecosystem-companions.md): prose guide to **Pocket-Apps**,
+  **Amadeus**, **Barry**, **Kiln** and **DSP-Lab**, the two-hemisphere
+  zero-coupling open artifact seam and five cross-ecosystem workflows.
+- [8-sheet Landscape Architecture Atlas (PDF)](../assets/musical-ecosystem-architecture-atlas.pdf):
+  printable landscape diagrams for the full ecosystem and each repository's
+  internal sub-chart.
+
 ## AURAL
 
 Pocket's portable, time-indexed SQLite store (`pocket.aural/v1`) for

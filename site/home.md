@@ -11,6 +11,7 @@ compose them into whatever your music needs.
 
 [Run your first experiment](../docs/getting-started.md){: .primary-link }
 [Why Pocket](../docs/why-pocket.md){: .secondary-link }
+[Explore the ecosystem](../docs/ecosystem.md){: .secondary-link }
 
 <p class="hero-meta">Python 3.11+ · Command line · MCP · Free and open source (AGPL) · Early development</p>
 </div>
@@ -295,16 +296,52 @@ need a DAW, a model or an account.
 
 [Walk through your first experiment](../docs/getting-started.md) · [Learn the key ideas](../docs/concepts.md) · [Connect an agent](../docs/agents.md) · [Browse the provider reference](../reference/index.md)
 
+## The wider musical ecosystem
+
+Pocket, [AURAL](../docs/aural.md) and [Clasp](../docs/clasp.md) anchor a wider,
+seven-part open musical ecosystem. Rather than packing every musical concern
+into one giant program, the suite connects across open file seams (`.aural`
+SQLite, WAV, MIDI 1.0/2.0, MPE, MusicXML 4.0, `.sfz` and plain-text synth
+presets) to focused companion projects: **Pocket-Apps** (six zero-build browser
+workbenches over `pocket clasp`), **Amadeus** (exact `SL₂(ℤ)` algebraic music
+theory, xenharmonics and four-century score intelligence), **Barry** (proved
+Barry Harris `Q₄` sixth-diminished geometry and 16 improvisation studios),
+**Kiln** (11 zero-sample physical/modal/formant synthesis engines and CMA-ES
+patch matching) and **DSP-Lab** (twin zero-allocation real-time C++20 and Rust
+audio engines with `< 1e-7` parity).
+
+<div class="cards cards-3" markdown>
+<div class="card" markdown>
+[Interactive ecosystem map](../docs/ecosystem.md)
+{: .card-title }
+
+Pan, zoom and drill into 8 signal schematics, play 3 live Web Audio labs and search 73 tools, crates and apps.
+</div>
+<div class="card" markdown>
+[Companion suites](../docs/ecosystem-companions.md)
+{: .card-title }
+
+How Pocket-Apps, Amadeus, Barry, Kiln and DSP-Lab fit together across zero-coupling open files.
+</div>
+<div class="card" markdown>
+[8-sheet Architecture Atlas (PDF)](../assets/musical-ecosystem-architecture-atlas.pdf)
+{: .card-title }
+
+Printable landscape schematics covering the full ecosystem and each repository's internal sub-chart.
+</div>
+</div>
+
 ## Where it's heading
 
-Pocket isn't exclusive to any one genre, instrument or DAW. Its four-layer
-[architecture](../docs/architecture.md) pairs the [AURAL](../docs/aural.md)
-evidence backbone and Pocket's composable provider library with
-**[Clasp](../docs/clasp.md)**, Pocket's loopback-only (`127.0.0.1`) local
-gateway for focused official and community micro-apps. Longer term, after
-version 1, the aim is a responsive, living "band in a box": a practice partner
-that follows the form, comps, trades and adjusts to you in real time. Today's
-tools are the foundation for it: exact time, a portable evidence backbone in
-AURAL, and experiments you can always undo.
+Pocket isn't built around a single end-state use case, genre, instrument or
+DAW. Its four-layer [architecture](../docs/architecture.md) pairs the
+[AURAL](../docs/aural.md) evidence backbone and Pocket's composable provider
+library with **[Clasp](../docs/clasp.md)**, Pocket's loopback-only
+(`127.0.0.1`) local gateway for focused official and community micro-apps.
+Longer term, the aim is an ever-evolving, genre-agnostic suite of tools that
+gives music makers superpowers — leveling you up to produce incredible music on
+a computer while staying in flow. Today's foundation makes that possible: exact
+time, a portable evidence backbone in AURAL, composable local tools for people
+and agents, and experiments you can always undo.
 
-[Why Pocket](../docs/why-pocket.md) · [Architecture](../docs/architecture.md) · [Status and direction](../docs/status.md) · [Changelog](../CHANGELOG.md) · [Contributing](../CONTRIBUTING.md) · [GitHub](https://github.com/rpalermodrums/pocket)
+[Why Pocket](../docs/why-pocket.md) · [Ecosystem](../docs/ecosystem.md) · [Architecture](../docs/architecture.md) · [Status and direction](../docs/status.md) · [Changelog](../CHANGELOG.md) · [Contributing](../CONTRIBUTING.md) · [GitHub](https://github.com/rpalermodrums/pocket)
