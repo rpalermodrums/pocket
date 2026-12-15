@@ -138,13 +138,32 @@ def build_server(error_format=None):
     from .error_contracts import FORMATS
     if error_format not in FORMATS:
         raise ValueError("POCKET_ERROR_FORMAT must be legacy, v2 or v3")
+    _mcp_v2 = False
     try:
-        from mcp.server.fastmcp import FastMCP
-        from mcp.types import ToolAnnotations
-    except ImportError as exc:
-        raise SystemExit("Install Pocket's agent extra: python -m pip install -e '.[agent]'") from exc
-    from mcp.server.fastmcp.exceptions import ToolError
-    from mcp.types import TextContent
+        from mcp.server.fastmcp import FastMCP as _BaseMCPServer
+        from mcp.server.fastmcp.exceptions import ToolError
+        from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
+    except ImportError:
+        try:
+            from mcp.server.mcpserver import MCPServer as _BaseMCPServer
+            from mcp.server.mcpserver.exceptions import ToolError
+            from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
+            _mcp_v2 = True
+        except ImportError as exc:
+            raise SystemExit("Install Pocket's agent extra: python -m pip install -e '.[agent]'") from exc
+
+    if _mcp_v2:
+        if "input_schema" in Tool.model_fields and "inputSchema" not in Tool.model_fields:
+            Tool.inputSchema = property(lambda self: self.input_schema)  # type: ignore[attr-defined]
+            Tool.outputSchema = property(lambda self: self.output_schema)  # type: ignore[attr-defined]
+        if "is_error" in CallToolResult.model_fields and "isError" not in CallToolResult.model_fields:
+            CallToolResult.isError = property(lambda self: self.is_error)  # type: ignore[attr-defined]
+            CallToolResult.structuredContent = property(lambda self: self.structured_content)  # type: ignore[attr-defined]
+        if "read_only_hint" in ToolAnnotations.model_fields and "readOnlyHint" not in ToolAnnotations.model_fields:
+            ToolAnnotations.readOnlyHint = property(lambda self: self.read_only_hint)  # type: ignore[attr-defined]
+            ToolAnnotations.destructiveHint = property(lambda self: self.destructive_hint)  # type: ignore[attr-defined]
+            ToolAnnotations.idempotentHint = property(lambda self: self.idempotent_hint)  # type: ignore[attr-defined]
+            ToolAnnotations.openWorldHint = property(lambda self: self.open_world_hint)  # type: ignore[attr-defined]
 
     # Validate new public contracts before SDK convenience coercion/pre-parsing.
     # Legacy tools retain their established transport behavior.
@@ -178,10 +197,10 @@ def build_server(error_format=None):
     from .weave import plan_set_routes, record_plan_feedback, replan_set
     from .whisker import prepare_session, session_options, session_snapshot, update_session
 
-    class PocketServer(FastMCP):
+    class PocketServer(_BaseMCPServer):
         strict_providers: dict
 
-        async def call_tool(self, name, arguments):
+        async def call_tool(self, name, arguments, *extra):
             function = self.strict_providers.get(name)
             if function is not None:
                 failed = None
@@ -204,7 +223,8 @@ def build_server(error_format=None):
                 # the SDK's convenience parser coerces integers to floats even
                 # after strict validation, changing content-addressed identities.
                 try:
-                    return [TextContent(type='text', text=_compact_response(function)(**arguments))]
+                    content = [TextContent(type='text', text=_compact_response(function)(**arguments))]
+                    return CallToolResult(content=content, is_error=False) if _mcp_v2 else content
                 except PocketError as error:
                     message = str(error) if error_format == "legacy" else json.dumps(
                         error_envelope(error, version=error_format))
@@ -213,13 +233,14 @@ def build_server(error_format=None):
                     if error_format != "legacy":
                         raise ToolError(json.dumps(error_envelope(error, version=error_format))) from error
                     raise
-            return await super().call_tool(name, arguments)
+            return await super().call_tool(name, arguments, *extra)
 
         async def list_tools(self):
             result = await super().list_tools()
             for tool in result:
                 if tool.name in self.strict_providers:
-                    tool.inputSchema['additionalProperties'] = False
+                    schema = tool.input_schema if hasattr(tool, 'input_schema') else tool.inputSchema
+                    schema['additionalProperties'] = False
             return result
 
     server = PocketServer("Pocket", instructions=(

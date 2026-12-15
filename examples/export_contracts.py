@@ -23,8 +23,8 @@ from pocket_music.mcp_server import build_server
 async def build_contracts():
     server = build_server(error_format='legacy')
     tools = await server.list_tools()
-    manifest = [t.model_dump(mode='json', exclude_none=True) for t in tools]
-    schemas = {t.name: t.inputSchema for t in tools}
+    manifest = [t.model_dump(mode='json', by_alias=True, exclude_none=True) for t in tools]
+    schemas = {t.name: (t.input_schema if hasattr(t, 'input_schema') else t.inputSchema) for t in tools}
     registered = []
     for name, module, domain, operation, read_only, description in PUBLIC_CAPABILITIES:
         provider = getattr(importlib.import_module('pocket_music.'+module), name)
