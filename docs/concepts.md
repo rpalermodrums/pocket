@@ -25,7 +25,7 @@ did, what they covered and what they did not claim.
 | Python | `from pocket_music import context_resolve` | Scripts, notebooks and your own tools |
 | Command line | `pocket context-resolve --spec arguments.json` | The terminal and shell scripts |
 | MCP | the `context_resolve` tool | An AI agent working alongside you |
-| [Clasp](clasp.md) | `POST http://127.0.0.1:<port>/clasp/v1/call/context_resolve` | Focused local micro-apps in your browser |
+| [Clasp](clasp.md) | `POST http://127.0.0.1:<port>/clasp/v1/providers/context_resolve` | Focused local micro-apps in your browser |
 
 All four call the same Python function, so a result never depends on which door
 you came in through. CLI command names use hyphens, and MCP and Clasp provider

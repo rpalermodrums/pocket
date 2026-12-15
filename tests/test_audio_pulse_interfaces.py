@@ -35,7 +35,14 @@ def test_cli_retained_model_query_and_missing_optional_runtime(fixture, tmp_path
     expected = audio_model_inspect(**inspect)
     assert expected['status'] == 'unsupported' and not expected['artifacts']
     assert cli_call(tmp_path, 'audio_model_inspect', inspect) == expected
-    rows = capabilities_list(domain='audio', limit=50)['capabilities']
+    rows = []
+    cursor = None
+    while True:
+        page = capabilities_list(domain='audio', limit=50, cursor=cursor)
+        rows.extend(page['capabilities'])
+        cursor = page['next_cursor']
+        if cursor is None:
+            break
     by_name = {row['public_tool']: row for row in rows}
     assert by_name['audio_pulse_hypotheses']['status'] == 'requires_optional_setup'
     assert by_name['audio_pulse_submit']['required_profile'] == 'beat_this_cpu_v1/synthetic_cpu_v1'

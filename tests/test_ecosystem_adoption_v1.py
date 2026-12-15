@@ -758,3 +758,18 @@ def test_pr37_review_fixes_reconcile_timing_master_digest_metric_mod_and_ffmpeg_
         rep_fb = verify_render_delivery(str(wav_6s), max_peak_dbfs=-1.0, check_coreaudio_seek=False)
         assert rep_fb["passed"] is True
         assert rep_fb["duration_sec"] == pytest.approx(6.0, abs=0.05)
+
+
+def test_exact_duration_studio_grid_lock_does_not_overrun_source(tmp_path: Path) -> None:
+    """Regression: exact-length clip (72 beats == 36.0s at 120 BPM) with shifted downbeat phase must not overrun."""
+    tpl = write_minimal_template_als(tmp_path / "tpl.als")
+    # Place Beat-1 kick accents starting at +0.75s (1.5 beats) inside an exact 36.0s file
+    exact_wav = _write_click_groove(tmp_path / "exact_36s.wav", bpm=120.0, duration_sec=36.0, origin_sec=0.75)
+    res = set_build_als(
+        template_als_path=str(tpl),
+        output_dir=str(tmp_path / "exact_out"),
+        project_name="ExactDuration",
+        tempo_bpm=120.0,
+        slots=[{"deck": "A", "source_path": str(exact_wav), "duration_beats": 72.0, "native_bpm": 120.0}],
+    )
+    assert res["als_integrity"]["passed"] is True
