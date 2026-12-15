@@ -102,8 +102,9 @@ PUBLIC_CAPABILITIES = (
     ('prepare_pitch_locked_slot_media', 'set_build_als', 'set', 'prepare_pitch_locked_slot_media', False, 'Prepare pre-warped pitch-locked slot media with beat-quantized pre-roll and preserved Beat-1 warp markers.'),
     ('set_audition_plan', 'set_audition', 'set', 'audition_plan', False, 'Extract transition audition windows from a build_manifest.json and emit a handoff batch manifest for Live exports or opt-in rough previews.'),
     ('set_audition_review', 'set_audition', 'set', 'audition_review', False, 'Run single-hash multi-cue physical transition diagnostics and optional branch diffs while keeping human verdicts strictly separate.'),
-    ('validate_als_integrity', 'thread', 'set', 'validate_als_integrity', True, 'Validate Live 12 .als XML structural integrity gates (non-leaf Value, unique IDs, Pointee headroom, media & overlap checks).'),
+    ('validate_als_integrity', 'thread', 'set', 'validate_als_integrity', True, 'Validate Live 12 .als XML structural integrity gates (non-leaf Value, unique IDs, Pointee headroom, media, overlaps & solo-body filter drift).'),
     ('verify_render_delivery', 'set_audition', 'set', 'verify_render_delivery', True, 'Verify delivery-grade rendered audio start-to-EOF for peak headroom, silence gaps, 32-bit 2 GiB FLAC safety, and optional CoreAudio tail-seek.'),
+    ('audit_transition_structure', 'set_audition', 'set', 'audit_transition_structure', True, 'Preflight per-bar transition source energy for delayed incoming drops, outgoing late-overlap surges, and upper-register (>5 kHz) hat competition.'),
     ('stem_extract_eq', 'stem_isolation', 'audio', 'stem_extract_eq', False, 'Carve a clean stem via deterministic Mid/Side focus and Butterworth EQ with sealed acoustic receipts (zero-artifact default).'),
     ('stem_model_inspect', 'stem_isolation', 'audio', 'stem_model_inspect', True, 'Inspect a local SAM Audio (strongly recommended) or custom stem-separation runtime and checkpoint offline.'),
     ('stem_separate_sam', 'stem_isolation', 'audio', 'stem_separate_sam', False, 'Separate target and residual stems using Meta SAM Audio (recommended) or a custom local adapter with reconstruction auditing.'),
@@ -245,6 +246,7 @@ _HANDLE_FAMILIES = {
     'set_audition_review': ((), ('pocket.set-audition-review/v1',)),
     'validate_als_integrity': ((), ()),
     'verify_render_delivery': ((), ()),
+    'audit_transition_structure': ((), ()),
     'stem_extract_eq': ((), ('pocket.stem-extract/v1',)),
     'stem_model_inspect': ((), ()),
     'stem_separate_sam': ((), ('pocket.stem-separation/v1',)),
@@ -545,6 +547,9 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
         if name == 'verify_render_delivery':
             profile = 'delivery-render-verification/v1'
             prerequisites = ['Existing rendered audio file (WAV/FLAC/MP3); read-only full-PCM peak, silence, 32-bit 2 GiB FLAC safety, and optional CoreAudio tail-seek checks']
+        if name == 'audit_transition_structure':
+            profile = 'transition-structure-preflight/v1'
+            prerequisites = ['Consecutive slot specs pointing to local audio files; read-only per-bar ALL/SUB/HI preflight for delayed drops, outgoing surges, and upper-register hat clashes']
         if name == 'aural_build':
             profile = 'portable-aural-sqlite/v1'
             prerequisites = ['Local audio source and fresh output_path; optional Peek JSONs, annotations, or pocket.audio-note-hypotheses/v1 handle; no downloads or DAW']
@@ -639,6 +644,7 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
                                        'set_audition_review': 'pocket.set-audition-review/v1',
                                        'validate_als_integrity': 'pocket.als-integrity/v1',
                                        'verify_render_delivery': 'pocket.render-delivery/v1',
+                                       'audit_transition_structure': 'pocket.transition-structure/v1',
                                        'analyze_grid_stability': 'pocket.grid-stability/v1',
                                        'measure_overlap_flams': 'pocket.overlap-flams/v1',
                                        'audit_crate_candidates': 'pocket.crate-audit/v1',

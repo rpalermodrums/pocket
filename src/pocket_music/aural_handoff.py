@@ -3042,18 +3042,31 @@ def _zero_phase_beat_folded_phase_ms(
     bpm: float,
     *,
     low_band: bool = False,
+    band: str | None = None,
     bins_per_beat: int = 240,
 ) -> tuple[float, float]:
-    """Compute circular beat-folded onset peak phase in ms in [-beat_ms/2, +beat_ms/2] and peak contrast."""
+    """Compute circular beat-folded onset peak phase in ms in [-beat_ms/2, +beat_ms/2] and peak contrast.
+
+    ``band`` may be ``"low"`` (28-160 Hz), ``"perc"`` (200-6000 Hz, immune to rolling sub sine waves),
+    or ``"full"`` (broadband). If ``band`` is omitted, ``low_band=True`` selects ``"low"``.
+    """
     if len(mono) < max(256, round(0.5 * sr)):
         return 0.0, 0.0
     sig = mono.astype(np.float64, copy=False)
-    if low_band:
+    eff_band = band if band is not None else ("low" if low_band else "full")
+    if eff_band == "low":
         nyq = 0.5 * sr
         hi = min(160.0, nyq * 0.85)
         lo = min(28.0, hi * 0.4)
         sos = butter(4, [lo, hi], btype="bandpass", fs=sr, output="sos")
         if len(sig) > 32:
+            sig = sosfiltfilt(sos, sig)
+    elif eff_band == "perc":
+        nyq = 0.5 * sr
+        hi = min(6000.0, nyq * 0.85)
+        lo = min(200.0, hi * 0.4)
+        if hi > lo + 10.0 and len(sig) > 32:
+            sos = butter(4, [lo, hi], btype="bandpass", fs=sr, output="sos")
             sig = sosfiltfilt(sos, sig)
     hop = max(1, round(sr * 0.002))  # 2 ms hop
     n_hops = len(sig) // hop
@@ -3217,8 +3230,9 @@ def analyze_grid_stability(
             seg_pcm = af.read(f1 - f0, dtype="float64", always_2d=True)
             mono = np.mean(seg_pcm, axis=1)
             seg_rms_db = 20.0 * math.log10(max(math.sqrt(float(np.mean(mono * mono))), 1e-12))
-            low_ph, low_c = _zero_phase_beat_folded_phase_ms(mono, sr, bpm_f, low_band=True)
-            full_ph, full_c = _zero_phase_beat_folded_phase_ms(mono, sr, bpm_f, low_band=False)
+            low_ph, low_c = _zero_phase_beat_folded_phase_ms(mono, sr, bpm_f, band="low")
+            perc_ph, perc_c = _zero_phase_beat_folded_phase_ms(mono, sr, bpm_f, band="perc")
+            full_ph, full_c = _zero_phase_beat_folded_phase_ms(mono, sr, bpm_f, band="full")
             bb_ph, bb_c = _zero_phase_backbeat_phase_ms(mono, sr, bpm_f)
             # Prefer low-band when it has clear percussive pulse; fall back to full-band on melodic/hat grooves.
             use_low = low_c >= 2.2
@@ -3232,6 +3246,8 @@ def analyze_grid_stability(
                 "rms_dbfs": round(seg_rms_db, 2),
                 "low_phase_ms": round(low_ph, 2),
                 "low_contrast": round(low_c, 3),
+                "perc_phase_ms": round(perc_ph, 2),
+                "perc_contrast": round(perc_c, 3),
                 "full_phase_ms": round(full_ph, 2),
                 "full_contrast": round(full_c, 3),
                 "backbeat_phase_ms": round(bb_ph, 2),
@@ -3358,6 +3374,80 @@ def analyze_grid_stability(
             "note": "Insufficient simultaneous low-band and Beat-2/4 backbeat contrast to compare.",
         }
 
+    # Sub-sine-immune percussive attack band (200-6000 Hz) phase, drift, and masking diagnostics.
+    # Rolling low-frequency sub sine waves (e.g. 35-55 Hz) can pull low-band onset peaks 20-60+ ms
+    # away from the true crisp drum-attack grid; surface this divergence and percussive drift cleanly.
+    perc_active = [s for s in segments if s["rms_dbfs"] > -45.0 and s["perc_contrast"] >= 2.0]
+    perc_median_offset_ms = 0.0
+    perc_linear_drift_ms = 0.0
+    perc_implied_bpm = bpm_f
+    if perc_active:
+        p_ang = np.array([2.0 * math.pi * (s["perc_phase_ms"] / beat_ms) for s in perc_active], dtype=np.float64)
+        p_mean_ang = math.atan2(float(np.mean(np.sin(p_ang))), float(np.mean(np.cos(p_ang))))
+        p_ref_ms = (p_mean_ang / (2.0 * math.pi)) * beat_ms
+        p_wrapped = [p_ref_ms + _wrap_phase_delta_ms(s["perc_phase_ms"] - p_ref_ms, beat_ms) for s in perc_active]
+        perc_median_offset_ms = float(np.median(p_wrapped))
+        p_stable = [
+            (0.5 * (s["beat_start"] + s["beat_end"]), perc_median_offset_ms + _wrap_phase_delta_ms(s["perc_phase_ms"] - perc_median_offset_ms, beat_ms))
+            for s in perc_active
+            if abs(_wrap_phase_delta_ms(s["perc_phase_ms"] - perc_median_offset_ms, beat_ms)) < jump_w
+        ]
+        if len(p_stable) >= 2:
+            px = np.array([p[0] for p in p_stable], dtype=np.float64)
+            py_raw = [p[1] for p in p_stable]
+            py = [py_raw[0]]
+            for val in py_raw[1:]:
+                py.append(py[-1] + _wrap_phase_delta_ms(val - py[-1], beat_ms))
+            p_slope = float(np.polyfit(px, np.array(py, dtype=np.float64), 1)[0])
+            perc_linear_drift_ms = p_slope * (float(px[-1]) - float(px[0]))
+            p_spb = spb + (p_slope / 1000.0)
+            if p_spb > 0.05:
+                perc_implied_bpm = 60.0 / p_spb
+
+    sub_perc_both = [
+        s for s in segments
+        if s["rms_dbfs"] > -45.0 and s["low_contrast"] >= 1.8 and s["perc_contrast"] >= 2.2
+    ]
+    if sub_perc_both:
+        def _circ_med_ms2(vals: list[float]) -> float:
+            ang = np.array([2.0 * math.pi * (v / beat_ms) for v in vals], dtype=np.float64)
+            m_ang = math.atan2(float(np.mean(np.sin(ang))), float(np.mean(np.cos(ang))))
+            ref = (m_ang / (2.0 * math.pi)) * beat_ms
+            return float(np.median([ref + _wrap_phase_delta_ms(v - ref, beat_ms) for v in vals]))
+
+        sp_low_ms = _circ_med_ms2([s["low_phase_ms"] for s in sub_perc_both])
+        sp_perc_ms = _circ_med_ms2([s["perc_phase_ms"] for s in sub_perc_both])
+        sp_div_ms = _wrap_phase_delta_ms(sp_perc_ms - sp_low_ms, beat_ms)
+        sp_flag = bool(abs(sp_div_ms) >= 20.0)
+        sub_sine_masking = {
+            "flag": sp_flag,
+            "low_phase_ms": round(sp_low_ms, 2),
+            "perc_phase_ms": round(sp_perc_ms, 2),
+            "divergence_ms": round(sp_div_ms, 2),
+            "recommended_perc_origin_sec": round(max(0.0, origin_f + perc_median_offset_ms / 1000.0), 4),
+            "recommended_perc_bpm": round(perc_implied_bpm, 4),
+            "segments_compared": len(sub_perc_both),
+            "threshold_ms": 20.0,
+            "note": (
+                "200-6000 Hz percussive drum attacks diverge >= 20 ms from <=160 Hz low-band peaks "
+                "(rolling sub-bass wave may be masking the true transient downbeat)."
+                if sp_flag
+                else "Low-band and 200-6000 Hz percussive attacks align within 20 ms."
+            ),
+        }
+    else:
+        sub_sine_masking = {
+            "flag": False,
+            "low_phase_ms": None,
+            "perc_phase_ms": round(perc_median_offset_ms, 2) if perc_active else None,
+            "divergence_ms": None,
+            "recommended_perc_origin_sec": round(max(0.0, origin_f + perc_median_offset_ms / 1000.0), 4) if perc_active else round(origin_f, 4),
+            "recommended_perc_bpm": round(perc_implied_bpm, 4),
+            "segments_compared": 0,
+            "threshold_ms": 20.0,
+            "note": "Insufficient simultaneous low-band and percussive-band contrast to test sub-sine masking.",
+        }
+
     return {
         "schema": GRID_STABILITY_SCHEMA,
         "audio_path": str(src),
@@ -3369,11 +3459,16 @@ def analyze_grid_stability(
         "median_offset_ms": round(median_offset_ms, 2),
         "linear_drift_ms": round(linear_drift_ms, 2),
         "implied_bpm": round(implied_bpm, 4),
+        "perc_median_offset_ms": round(perc_median_offset_ms, 2),
+        "perc_linear_drift_ms": round(perc_linear_drift_ms, 2),
+        "perc_implied_bpm": round(perc_implied_bpm, 4),
         "drift_warning": drift_warning,
+        "perc_drift_warning": abs(perc_linear_drift_ms) >= drift_w,
         "breakdown_shift_warnings": breakdown_warnings,
         "recommended_trim_beats": recommended_trim_beats,
         "macro_bar1_hint": macro_bar1_hint,
         "backbeat_sub_divergence": backbeat_sub_divergence,
+        "sub_sine_masking": sub_sine_masking,
         "segment_count": len(segments),
         "active_segment_count": len(active),
         "segments": segments,
@@ -3390,15 +3485,16 @@ def _bar_folded_onset_envelope(
     native_bpm: float,
     *,
     bins_per_bar: int = 960,
-) -> tuple[np.ndarray, np.ndarray, float, float]:
-    """Build 4-beat bar-folded percussive+full and mid-snare (500-3500 Hz) onset profiles."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]:
+    """Build 4-beat bar-folded full, mid-snare (500-3500 Hz), and percussive (200-6000 Hz)
+    onset profiles, plus broadband RMS, mid-snare p99 dBFS, and upper-register (>5 kHz) RMS dBFS."""
     with sf.SoundFile(str(audio_path)) as af:
         sr = int(af.samplerate)
         f0 = max(0, round(start_sec * sr))
         f1 = min(int(af.frames), round((start_sec + dur_sec) * sr))
         if f1 - f0 < max(256, round(0.5 * sr)):
             z = np.zeros(bins_per_bar, dtype=np.float64)
-            return z, z, -120.0, -120.0
+            return z, z, z, -120.0, -120.0, -120.0
         af.seek(f0)
         pcm = af.read(f1 - f0, dtype="float64", always_2d=True)
     mono = np.mean(pcm, axis=1)
@@ -3415,6 +3511,20 @@ def _bar_folded_onset_envelope(
         mid_m = sosfiltfilt(sos_mid, mono)
     else:
         mid_m = mono
+    perc_lo = min(200.0, nyq * 0.25)
+    perc_hi = min(6000.0, nyq * 0.85)
+    if perc_hi > perc_lo * 1.2 and len(mono) > 32:
+        sos_perc = butter(4, [perc_lo, perc_hi], btype="bandpass", fs=sr, output="sos")
+        perc_m = sosfiltfilt(sos_perc, mono)
+    else:
+        perc_m = mono
+    hi_cut = min(5000.0, nyq * 0.80)
+    if hi_cut >= 1500.0 and hi_cut < nyq * 0.95 and len(mono) > 32:
+        sos_hi = butter(4, hi_cut, btype="highpass", fs=sr, output="sos")
+        hi_m = sosfiltfilt(sos_hi, mono)
+        hi_rms_db = 20.0 * math.log10(max(math.sqrt(float(np.mean(hi_m * hi_m))), 1e-12))
+    else:
+        hi_rms_db = -120.0
     mid_rms_db = 20.0 * math.log10(max(math.sqrt(float(np.mean(mid_m * mid_m))), 1e-12))
     w10 = max(1, round(sr * 0.010))
     n10 = len(mid_m) // w10
@@ -3429,22 +3539,27 @@ def _bar_folded_onset_envelope(
     n_hops = len(mono) // hop
     if n_hops < 16:
         z = np.zeros(bins_per_bar, dtype=np.float64)
-        return z, z, rms_db, mid_rms_db
+        return z, z, z, rms_db, mid_rms_db, hi_rms_db
     blk_f = mono[: n_hops * hop].reshape(n_hops, hop)
     blk_l = low_m[: n_hops * hop].reshape(n_hops, hop)
     blk_mid = mid_m[: n_hops * hop].reshape(n_hops, hop)
+    blk_perc = perc_m[: n_hops * hop].reshape(n_hops, hop)
     rms_f = np.sqrt(np.mean(blk_f * blk_f, axis=1) + 1e-18)
     rms_l = np.sqrt(np.mean(blk_l * blk_l, axis=1) + 1e-18)
     rms_mid = np.sqrt(np.mean(blk_mid * blk_mid, axis=1) + 1e-18)
+    rms_perc = np.sqrt(np.mean(blk_perc * blk_perc, axis=1) + 1e-18)
     odf_f = np.maximum(0.0, np.diff(rms_f, prepend=rms_f[0]))
     odf_l = np.maximum(0.0, np.diff(rms_l, prepend=rms_l[0]))
     odf_mid = np.maximum(0.0, np.diff(rms_mid, prepend=rms_mid[0]))
+    odf_perc = np.maximum(0.0, np.diff(rms_perc, prepend=rms_perc[0]))
     if float(np.max(odf_f)) > 1e-9:
         odf_f = odf_f / float(np.max(odf_f))
     if float(np.max(odf_l)) > 1e-9:
         odf_l = odf_l / float(np.max(odf_l))
     if float(np.max(odf_mid)) > 1e-9:
         odf_mid = odf_mid / float(np.max(odf_mid))
+    if float(np.max(odf_perc)) > 1e-9:
+        odf_perc = odf_perc / float(np.max(odf_perc))
     odf = 0.55 * odf_l + 0.45 * odf_f
 
     bar_sec = 4.0 * (60.0 / float(native_bpm))
@@ -3453,12 +3568,15 @@ def _bar_folded_onset_envelope(
     idx = np.clip((frac * bins_per_bar).astype(int), 0, bins_per_bar - 1)
     hist = np.bincount(idx, weights=odf, minlength=bins_per_bar).astype(np.float64)
     hist_mid = np.bincount(idx, weights=odf_mid, minlength=bins_per_bar).astype(np.float64)
+    hist_perc = np.bincount(idx, weights=odf_perc, minlength=bins_per_bar).astype(np.float64)
     sigma = max(1.0, bins_per_bar * 0.002)
     return (
         gaussian_filter1d(hist, sigma=sigma, mode="wrap"),
         gaussian_filter1d(hist_mid, sigma=sigma, mode="wrap"),
+        gaussian_filter1d(hist_perc, sigma=sigma, mode="wrap"),
         rms_db,
         mid_p90_db,
+        hi_rms_db,
     )
 
 
@@ -3508,16 +3626,20 @@ def measure_overlap_flams(
         dur_sec_a = ov_beats * (60.0 / bpm_a)
         dur_sec_b = ov_beats * (60.0 / bpm_b)
 
-        env_a, mid_a, rms_a, mid_rms_a = _bar_folded_onset_envelope(
+        env_a, mid_a, perc_a, rms_a, mid_rms_a, hi_rms_a = _bar_folded_onset_envelope(
             pa, outro_sec_a, dur_sec_a, bpm_a, bins_per_bar=bins_per_bar
         )
-        env_b, mid_b, rms_b, mid_rms_b = _bar_folded_onset_envelope(
+        env_b, mid_b, perc_b, rms_b, mid_rms_b, hi_rms_b = _bar_folded_onset_envelope(
             pb, src_start_b, dur_sec_b, bpm_b, bins_per_bar=bins_per_bar
         )
 
         bar_ms = 4.0 * (60000.0 / ov_bpm)
+        beat_ms = 60000.0 / ov_bpm
         ms_per_bin = bar_ms / float(bins_per_bar)
         max_shift_bins = max(1, min(bins_per_bar // 4, round(search_ms / ms_per_bin)))
+        # Sub-16th-note bounded window (<= 14% of a beat) avoids 16th-note ghost-snare aliases on fast breaks.
+        perc_search_ms = min(search_ms, max(20.0, 0.14 * beat_ms))
+        perc_shift_bins = max(1, min(max_shift_bins, round(perc_search_ms / ms_per_bin)))
 
         ea = env_a - float(np.mean(env_a))
         eb = env_b - float(np.mean(env_b))
@@ -3563,6 +3685,31 @@ def measure_overlap_flams(
             else:
                 severity = "locked"
 
+        # Sub-sine-immune percussive-band (200-6000 Hz) lag within sub-16th-note bounded window.
+        pa_c = perc_a - float(np.mean(perc_a))
+        pb_c = perc_b - float(np.mean(perc_b))
+        n_pa = float(np.linalg.norm(pa_c))
+        n_pb = float(np.linalg.norm(pb_c))
+        if n_pa <= 1e-12 or n_pb <= 1e-12:
+            perc_lag_ms = 0.0
+            perc_zero_corr = 0.0
+            perc_best_corr = 0.0
+        else:
+            pa_n = pa_c / n_pa
+            pb_n = pb_c / n_pb
+            perc_zero_corr = float(np.dot(pa_n, pb_n))
+            perc_best_corr = perc_zero_corr
+            perc_best_sh = 0
+            for sh in range(-perc_shift_bins, perc_shift_bins + 1):
+                c = float(np.dot(pa_n, np.roll(pb_n, -sh)))
+                if c > perc_best_corr:
+                    perc_best_corr = c
+                    perc_best_sh = sh
+            perc_lag_ms = round(perc_best_sh * ms_per_bin, 2)
+        perc_flam_flag = bool(
+            abs(perc_lag_ms) >= flam_thr and (perc_best_corr >= 0.25 or (perc_best_corr - perc_zero_corr) >= 0.04)
+        )
+
         # Mid-range snare/clap transient competition check (500-3500 Hz).
         ma_c = mid_a - float(np.mean(mid_a))
         mb_c = mid_b - float(np.mean(mid_b))
@@ -3579,6 +3726,12 @@ def measure_overlap_flams(
             and mid_contrast_b >= 2.2
             and mid_zero_corr < 0.35
         )
+        # Upper-register (> 5 kHz) hat/ride/cymbal competition check across the overlap.
+        upper_register_clash = bool(
+            hi_rms_a >= -34.0
+            and hi_rms_b >= -34.0
+            and abs(hi_rms_a - hi_rms_b) <= 10.0
+        )
 
         overlaps.append({
             "transition_id": f"T{idx + 1:02d}",
@@ -3594,12 +3747,19 @@ def measure_overlap_flams(
             "zero_lag_corr": round(zero_corr, 4),
             "cross_corr_peak": round(best_corr, 4),
             "corr_gain": round(best_corr - zero_corr, 4),
+            "perc_lag_ms": perc_lag_ms,
+            "perc_zero_lag_corr": round(perc_zero_corr, 4),
+            "perc_cross_corr_peak": round(perc_best_corr, 4),
+            "perc_flam_flag": perc_flam_flag,
             "half_bar_swap_corr": round(half_bar_swap_corr, 4),
             "beat1_beat3_swap_risk": beat1_beat3_swap_risk,
             "outgoing_mid_snare_dbfs": round(mid_rms_a, 2),
             "incoming_mid_snare_dbfs": round(mid_rms_b, 2),
             "mid_snare_zero_corr": round(mid_zero_corr, 4),
             "mid_snare_collision_flag": mid_snare_collision,
+            "outgoing_upper_hi_dbfs": round(hi_rms_a, 2),
+            "incoming_upper_hi_dbfs": round(hi_rms_b, 2),
+            "upper_register_clash_flag": upper_register_clash,
             "severity": severity,
             "suggested_incoming_origin_delta_ms": round(best_lag_ms, 2) if severity in ("flam_risk", "minor_offset") else 0.0,
         })
@@ -3610,8 +3770,10 @@ def measure_overlap_flams(
         "flam_risk_count": sum(1 for o in overlaps if o["severity"] == "flam_risk"),
         "minor_offset_count": sum(1 for o in overlaps if o["severity"] == "minor_offset"),
         "locked_count": sum(1 for o in overlaps if o["severity"] == "locked"),
+        "perc_flam_count": sum(1 for o in overlaps if o["perc_flam_flag"]),
         "beat1_beat3_swap_risk_count": sum(1 for o in overlaps if o["beat1_beat3_swap_risk"]),
         "mid_snare_collision_count": sum(1 for o in overlaps if o["mid_snare_collision_flag"]),
+        "upper_register_clash_count": sum(1 for o in overlaps if o["upper_register_clash_flag"]),
         "genre_agnostic": True,
         "overlaps": overlaps,
         "automatic_edit_authorized": False,

@@ -2921,8 +2921,8 @@ def set_build_als(
                 vol_pts[deck].extend([(end_b - fout_b, 0.85), (end_b, 0.0)])
             else:
                 vol_pts[deck].append((end_b, 0.85))
-            hp_pts[deck].extend([(start_b, _HANDOFF_HPF), (sw - 0.0625, _HANDOFF_HPF), (sw, _DEFAULT_EQ8_HPF)])
-            hi_pts[deck].extend([(start_b, -3.0), (sw, 0.0)])
+            hp_pts[deck].extend([(max(0.0, start_b - 0.0625), _DEFAULT_EQ8_HPF), (start_b, _HANDOFF_HPF), (sw - 0.0625, _HANDOFF_HPF), (sw, _DEFAULT_EQ8_HPF)])
+            hi_pts[deck].extend([(max(0.0, start_b - 0.0625), 0.0), (start_b, -3.0), (sw, 0.0)])
             if idx > 0 and overlap_prev > 0:
                 prev_deck = placed_slots[-1]["deck"]
                 lp_pts[prev_deck].extend([
@@ -2954,7 +2954,7 @@ def set_build_als(
                 vol_pts[deck].extend([(end_b - fout_b, 0.85), (end_b, 0.0)])
             else:
                 vol_pts[deck].append((end_b, 0.85))
-            hp_pts[deck].extend([(start_b, _HANDOFF_HPF), (sw - 0.0625, _HANDOFF_HPF), (sw, _DEFAULT_EQ8_HPF)])
+            hp_pts[deck].extend([(max(0.0, start_b - 0.0625), _DEFAULT_EQ8_HPF), (start_b, _HANDOFF_HPF), (sw - 0.0625, _HANDOFF_HPF), (sw, _DEFAULT_EQ8_HPF)])
             hi_pts[deck].append((start_b, 0.0))
             if idx > 0 and overlap_prev > 0:
                 prev_deck = placed_slots[-1]["deck"]
@@ -3015,8 +3015,8 @@ def set_build_als(
                 vol_pts[deck].extend([(end_b - fout_b, 0.85), (end_b, 0.0)])
             else:
                 vol_pts[deck].append((end_b, 0.85))
-            hp_pts[deck].extend([(start_b, _HANDOFF_HPF), (sw - 0.0625, _HANDOFF_HPF), (sw, _DEFAULT_EQ8_HPF)])
-            hi_pts[deck].extend([(start_b, -6.0), (b_mid, 0.0)])
+            hp_pts[deck].extend([(max(0.0, start_b - 0.0625), _DEFAULT_EQ8_HPF), (start_b, _HANDOFF_HPF), (sw - 0.0625, _HANDOFF_HPF), (sw, _DEFAULT_EQ8_HPF)])
+            hi_pts[deck].extend([(max(0.0, start_b - 0.0625), 0.0), (start_b, -6.0), (b_mid, 0.0)])
             if idx > 0 and overlap_prev > 0:
                 prev_deck = placed_slots[-1]["deck"]
                 # Darken Track A highs immediately at start_b (> 2.8 kHz -> 0), full exit at sw
@@ -3037,10 +3037,10 @@ def set_build_als(
                 vol_pts[deck].extend([(end_b - fout_b, 0.85), (end_b, 0.0)])
             else:
                 vol_pts[deck].append((end_b, 0.85))
-            hp_pts[deck].extend([(start_b, _HANDOFF_HPF), (sw - 0.0625, _HANDOFF_HPF), (sw, _DEFAULT_EQ8_HPF)])
+            hp_pts[deck].extend([(max(0.0, start_b - 0.0625), _DEFAULT_EQ8_HPF), (start_b, _HANDOFF_HPF), (sw - 0.0625, _HANDOFF_HPF), (sw, _DEFAULT_EQ8_HPF)])
             # Hold highs muffled Bars 1-2, gentle preview Bars 3-4, full open after swap Beat-1
-            lp_pts[deck].extend([(start_b, 1800.0), (b_mid, 4200.0), (sw, _DEFAULT_EQ8_LPF)])
-            hi_pts[deck].extend([(start_b, -18.0), (b_mid, -11.0), (sw, 0.0)])
+            lp_pts[deck].extend([(max(0.0, start_b - 0.0625), _DEFAULT_EQ8_LPF), (start_b, 1800.0), (b_mid, 4200.0), (sw, _DEFAULT_EQ8_LPF)])
+            hi_pts[deck].extend([(max(0.0, start_b - 0.0625), 0.0), (start_b, -18.0), (b_mid, -11.0), (sw, 0.0)])
             if slot_mid_spec is None and sw > start_b:
                 mid_pts[deck].extend([(max(0.0, start_b - 0.125), 0.0), (start_b, -14.0), (sw - 0.0625, -14.0), (sw, 0.0)])
             if idx > 0 and overlap_prev > 0:
@@ -3048,15 +3048,15 @@ def set_build_als(
                 if sparse_intro_meta is not None and cur_end > sw:
                     hold_b = sw + 0.5 * (cur_end - sw)
                     sparse_intro_meta["hold_until_beat"] = round(hold_b, 4)
-                    hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _DEFAULT_EQ8_HPF), (hold_b, _HANDOFF_HPF), (cur_end, 380.0)])
-                    hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (hold_b, -4.5), (cur_end, -10.0)])
+                    hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _DEFAULT_EQ8_HPF), (hold_b, _HANDOFF_HPF), (cur_end, 380.0), (cur_end + 0.125, _DEFAULT_EQ8_HPF)])
+                    hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (hold_b, -4.5), (cur_end, -10.0), (cur_end + 0.125, 0.0)])
                     if slot_mid_spec is None:
                         mid_pts[prev_deck].extend([(max(0.0, hold_b - 0.0625), 0.0), (hold_b, -14.0), (cur_end, -14.0), (cur_end + 0.125, 0.0)])
                     vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < sw - 0.0625]
                     vol_pts[prev_deck].extend([(sw, 0.85), (hold_b, 0.85), (cur_end, 0.0)])
                 else:
-                    hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _HANDOFF_HPF), (cur_end, 520.0)])
-                    hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (min(cur_end, sw + 4.0), -6.0), (cur_end, -12.0)])
+                    hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _HANDOFF_HPF), (cur_end, 520.0), (cur_end + 0.125, _DEFAULT_EQ8_HPF)])
+                    hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (min(cur_end, sw + 4.0), -6.0), (cur_end, -12.0), (cur_end + 0.125, 0.0)])
                     if cur_end > sw and slot_mid_spec is None:
                         mid_pts[prev_deck].extend([(max(0.0, sw - 0.0625), 0.0), (sw, -14.0), (cur_end, -14.0), (cur_end + 0.125, 0.0)])
                     if placed_slots[-1].get("fade_out_beats", 0.0) <= 0.0 and cur_end > sw:
@@ -3082,8 +3082,8 @@ def set_build_als(
             if swap_beats > 0:
                 sw = start_b + swap_beats
                 swap_arr_beat = sw
-                hp_pts[deck].extend([(start_b, _HANDOFF_HPF), (sw - 0.0625, _HANDOFF_HPF), (sw, _DEFAULT_EQ8_HPF)])
-                hi_pts[deck].extend([(start_b, -4.5), (max(start_b, sw - 4.0), -4.5), (min(end_b, sw + 4.0), 0.0)])
+                hp_pts[deck].extend([(max(0.0, start_b - 0.0625), _DEFAULT_EQ8_HPF), (start_b, _HANDOFF_HPF), (sw - 0.0625, _HANDOFF_HPF), (sw, _DEFAULT_EQ8_HPF)])
+                hi_pts[deck].extend([(max(0.0, start_b - 0.0625), 0.0), (start_b, -4.5), (max(start_b, sw - 4.0), -4.5), (min(end_b, sw + 4.0), 0.0)])
                 # DJ register ownership: tuck incoming Mid (-14 dB) until Bar-1 swap if explicit mid_gain_db not set
                 if slot_mid_spec is None and mode in ("harmonic_weave", "stem_handoff", "rotary_groove_blend"):
                     mid_pts[deck].extend([(max(0.0, start_b - 0.125), 0.0), (start_b, -14.0), (sw - 0.0625, -14.0), (sw, 0.0)])
@@ -3097,15 +3097,15 @@ def set_build_als(
                 if sparse_intro_meta is not None and cur_end > sw:
                     hold_b = sw + 0.5 * (cur_end - sw)
                     sparse_intro_meta["hold_until_beat"] = round(hold_b, 4)
-                    hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _DEFAULT_EQ8_HPF), (hold_b, _HANDOFF_HPF), (cur_end, 380.0)])
-                    hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (hold_b, -3.5), (cur_end, -7.5)])
+                    hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _DEFAULT_EQ8_HPF), (hold_b, _HANDOFF_HPF), (cur_end, 380.0), (cur_end + 0.125, _DEFAULT_EQ8_HPF)])
+                    hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (hold_b, -3.5), (cur_end, -7.5), (cur_end + 0.125, 0.0)])
                     if slot_mid_spec is None and mode in ("harmonic_weave", "stem_handoff", "rotary_groove_blend"):
                         mid_pts[prev_deck].extend([(max(0.0, hold_b - 0.0625), 0.0), (hold_b, -14.0), (cur_end, -14.0), (cur_end + 0.125, 0.0)])
                     vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < sw - 0.0625]
                     vol_pts[prev_deck].extend([(sw, 0.85), (hold_b, 0.85), (cur_end, 0.0)])
                 else:
-                    hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _HANDOFF_HPF), (cur_end, 520.0)])
-                    hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (min(cur_end, sw + 4.0), -4.5), (cur_end, -7.5)])
+                    hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _HANDOFF_HPF), (cur_end, 520.0), (cur_end + 0.125, _DEFAULT_EQ8_HPF)])
+                    hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (min(cur_end, sw + 4.0), -4.5), (cur_end, -7.5), (cur_end + 0.125, 0.0)])
                     if cur_end > sw and slot_mid_spec is None and mode in ("harmonic_weave", "stem_handoff", "rotary_groove_blend"):
                         mid_pts[prev_deck].extend([(max(0.0, sw - 0.0625), 0.0), (sw, -14.0), (cur_end, -14.0), (cur_end + 0.125, 0.0)])
                     if placed_slots[-1].get("fade_out_beats", 0.0) <= 0.0 and cur_end > sw:
