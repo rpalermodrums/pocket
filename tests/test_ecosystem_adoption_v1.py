@@ -36,6 +36,7 @@ from pocket_music.set_audition import (
     verify_render_delivery,
 )
 from pocket_music.set_build_als import (
+    build_continuous_tempo_curve,
     inject_float_windows_preserve_edges,
     merge_bool_pulses,
     set_build_als,
@@ -618,3 +619,142 @@ def test_phase5_als_integrity_envelope_monotonicity_and_sample_volume_bounds(tmp
     reasons = {ex["reason"] for ex in env_err["examples"]}
     assert "non_monotonic_time" in reasons
     assert "non_finite_value" in reasons
+
+
+def test_pr37_review_fixes_reconcile_timing_master_digest_metric_mod_and_ffmpeg_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tpl = write_minimal_template_als(tmp_path / "tpl.als")
+    w1 = _write_click_groove(tmp_path / "m1.wav", bpm=120.0, duration_sec=24.0)
+    w2 = _write_click_groove(tmp_path / "m2.wav", bpm=120.0, duration_sec=24.0)
+
+    # 1. Declared metric_mod_indices with overlap > 0.5 must accept build_continuous_tempo_curve step at st_next
+    mm_slots = [
+        {"deck": "A", "source_path": str(w1), "duration_beats": 32.0, "native_bpm": 120.0},
+        {
+            "deck": "B",
+            "source_path": str(w2),
+            "duration_beats": 32.0,
+            "overlap_from_prev": 8.0,
+            "native_bpm": 160.0,
+            "transition_mode": "sculpt",
+        },
+    ]
+    mm_curve = build_continuous_tempo_curve(mm_slots, metric_mod_indices=[1])
+    mm_res = set_build_als(
+        template_als_path=str(tpl),
+        output_dir=str(tmp_path / "set_mm"),
+        project_name="MetricModOverlap",
+        tempo_bpm=120.0,
+        tempo_curve=mm_curve,
+        metric_mod_indices=[1],
+        slots=mm_slots,
+    )
+    assert mm_res["als_integrity"]["passed"] is True
+
+    # 2. reconcile_als=True must read edited ALS clip boundaries & tempo, and refuse unmappable clip edits
+    built = set_build_als(
+        template_als_path=str(tpl),
+        output_dir=str(tmp_path / "set_rec"),
+        project_name="ReconcileTiming",
+        tempo_bpm=120.0,
+        slots=[
+            {"deck": "A", "source_path": str(w1), "duration_beats": 32.0, "native_bpm": 120.0},
+            {"deck": "B", "source_path": str(w2), "duration_beats": 32.0, "overlap_from_prev": 8.0, "native_bpm": 120.0},
+        ],
+    )
+    als_p = Path(built["als_path"])
+    root = ET.fromstring(gzip.decompress(als_p.read_bytes()))
+    tr_b = root.findall(".//Tracks/AudioTrack")[1]
+    clip_b = tr_b.find("./DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events/AudioClip")
+    assert clip_b is not None
+    # Shift Deck B clip from [24, 56] -> [28, 60] and change MainTrack Tempo/Manual from 120 -> 125
+    clip_b.find("CurrentStart").attrib["Value"] = "28.000000"
+    clip_b.find("CurrentEnd").attrib["Value"] = "60.000000"
+    mt_manual = root.find(".//MainTrack/DeviceChain/Mixer/Tempo/Manual")
+    assert mt_manual is not None
+    mt_manual.attrib["Value"] = "125.000000"
+    with gzip.open(als_p, "wb") as gz:
+        gz.write(b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8"))
+
+    sr = 24000
+    t = np.arange(sr * 30) / sr
+    sig = 0.25 * np.sin(2.0 * np.pi * 180.0 * t)
+    master_wav = tmp_path / "master_rec.wav"
+    sf.write(str(master_wav), np.column_stack([sig, sig]), sr, subtype="PCM_16")
+
+    plan = set_audition_plan(
+        build_manifest_path=str(tmp_path / "set_rec" / "build_manifest.json"),
+        output_dir=str(tmp_path / "aud_rec"),
+        master_render_path=str(master_wav),
+        master_only=True,
+        reconcile_als=True,
+    )
+    assert plan["als_reconciled"] is True
+    assert plan["tempo_bpm"] == pytest.approx(125.0)
+    assert plan["als_reconcile_summary"]["shifted_slot_count"] == 1
+    assert plan["als_reconcile_summary"]["tempo_reconciled"] is True
+    tr0 = plan["transitions"][0]
+    assert tr0["overlap_beats"] == [pytest.approx(28.0), pytest.approx(32.0)]
+    assert tr0["swap_sec"] == pytest.approx(30.0 * (60.0 / 125.0), abs=0.01)
+
+    # 3. Replacing master_wav bytes after planning must be refused by set_audition_review(master_only=True)
+    sig_alt = 0.22 * np.sin(2.0 * np.pi * 220.0 * t)
+    sf.write(str(master_wav), np.column_stack([sig_alt, sig_alt]), sr, subtype="PCM_16")
+    with pytest.raises(PocketError, match="Master render sha256 mismatch"):
+        set_audition_review(
+            audition_plan_path=plan["audition_plan_path"],
+            output_dir=str(tmp_path / "rev_tampered"),
+        )
+
+    # Deleting Deck B clip makes edited ALS unmappable -> reconcile_als=True must refuse
+    ev_b = tr_b.find("./DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events")
+    assert ev_b is not None
+    ev_b.remove(clip_b)
+    with gzip.open(als_p, "wb") as gz:
+        gz.write(b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8"))
+    with pytest.raises(PocketError, match="Cannot reconcile edited ALS"):
+        set_audition_plan(
+            build_manifest_path=str(tmp_path / "set_rec" / "build_manifest.json"),
+            output_dir=str(tmp_path / "aud_rec_bad"),
+            master_render_path=str(master_wav),
+            master_only=True,
+            reconcile_als=True,
+        )
+
+    # 4. verify_render_delivery must reset stream accumulators before restarting decode via ffmpeg
+    import shutil
+    if shutil.which("ffmpeg"):
+        wav_6s = tmp_path / "six_sec.wav"
+        t6 = np.arange(sr * 6) / sr
+        s6 = 0.25 * np.sin(2.0 * np.pi * 220.0 * t6)
+        sf.write(str(wav_6s), np.column_stack([s6, s6]), sr, subtype="PCM_16")
+
+        real_sf = sf.SoundFile
+
+        class _PartialFailSoundFile:
+            def __init__(self, path: str):
+                self._inner = real_sf(path)
+                self._calls = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self._inner.close()
+                return False
+
+            def read(self, frames: int, **kwargs):
+                self._calls += 1
+                if self._calls == 1:
+                    # Return a real 1-second prefix before failing mid-stream
+                    return self._inner.read(sr, **kwargs)
+                raise RuntimeError("simulated mid-stream soundfile failure")
+
+        # Keep header probe working, fail only on streaming SoundFile reads inside verify_render_delivery
+        orig_info = sf.info
+        monkeypatch.setattr(sf, "SoundFile", _PartialFailSoundFile)
+        monkeypatch.setattr(sf, "info", orig_info)
+        rep_fb = verify_render_delivery(str(wav_6s), max_peak_dbfs=-1.0, check_coreaudio_seek=False)
+        assert rep_fb["passed"] is True
+        assert rep_fb["duration_sec"] == pytest.approx(6.0, abs=0.05)

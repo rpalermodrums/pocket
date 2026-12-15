@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import copy
+import gzip
 import hashlib
 import itertools
 import json
@@ -11,6 +13,8 @@ import platform
 import shutil
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -2376,6 +2380,16 @@ def verify_render_delivery(
         used_soundfile = False
 
     if not used_soundfile:
+        # Reset all stream accumulators before restarting a complete decode via ffmpeg so any
+        # chunks consumed before soundfile raised are never double-counted.
+        total_frames = 0
+        nonfinite_samples = 0
+        sum_sq_total = 0.0
+        max_abs = 0.0
+        hottest_10s_rms_db = -120.0
+        sub_rms_db.clear()
+        rem = np.zeros((0, ch), dtype=np.float64)
+
         ffmpeg = _find_tool("ffmpeg")
         if not ffmpeg:
             raise PocketError(f"Cannot decode {src.name} with soundfile and ffmpeg is unavailable")
@@ -2706,6 +2720,153 @@ def _verify_manifest_integrity(
     return False, als_sha
 
 
+def _reconcile_manifest_from_als(
+    als_path: Path,
+    manifest: dict,
+) -> tuple[dict, dict]:
+    """Read edited .als arrangement clip bounds and master tempo so reconciled audition plans
+    match actual edited clip placement and tempo rather than stale manifest timings."""
+    try:
+        payload = als_path.read_bytes()
+        xml = gzip.decompress(payload) if payload[:2] == b"\x1f\x8b" else payload
+        if b"<!DOCTYPE" in xml.upper() or b"<!ENTITY" in xml.upper():
+            raise PocketError("Cannot reconcile edited ALS: XML entity declarations are not supported")
+        root = ET.fromstring(xml)
+    except (OSError, EOFError, zlib.error, ET.ParseError) as exc:
+        raise PocketError(f"Cannot read edited ALS for reconciliation: {exc}") from exc
+
+    song = root.find("LiveSet")
+    if root.tag != "Ableton" or song is None:
+        raise PocketError("Cannot reconcile edited ALS: expected Ableton LiveSet document")
+
+    audio_tracks = song.findall("Tracks/AudioTrack")
+    if len(audio_tracks) < 2:
+        raise PocketError("Cannot reconcile edited ALS: expected at least 2 AudioTrack decks")
+
+    deck_clips: dict[str, list[tuple[float, float, str]]] = {"A": [], "B": []}
+    for deck_key, tr in (("A", audio_tracks[0]), ("B", audio_tracks[1])):
+        clips: list[tuple[float, float, str]] = []
+        for clip in tr.findall("./DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events/AudioClip"):
+            cs_el = clip.find("CurrentStart")
+            ce_el = clip.find("CurrentEnd")
+            if cs_el is None or ce_el is None or "Value" not in cs_el.attrib or "Value" not in ce_el.attrib:
+                continue
+            try:
+                cs_v = float(cs_el.attrib["Value"])
+                ce_v = float(ce_el.attrib["Value"])
+            except ValueError as exc:
+                raise PocketError(f"Cannot reconcile edited ALS: non-numeric clip bounds on deck {deck_key}") from exc
+            if not (math.isfinite(cs_v) and math.isfinite(ce_v) and ce_v > cs_v):
+                raise PocketError(f"Cannot reconcile edited ALS: invalid clip bounds [{cs_v}, {ce_v}] on deck {deck_key}")
+            name_el = clip.find("Name")
+            cname = name_el.attrib.get("Value", "") if name_el is not None else ""
+            clips.append((cs_v, ce_v, cname))
+        clips.sort(key=lambda item: (item[0], item[1]))
+        deck_clips[deck_key] = clips
+
+    reconciled = copy.deepcopy(manifest)
+    slots = reconciled.get("slots") or []
+    deck_indices: dict[str, list[int]] = {"A": [], "B": []}
+    for idx, slot in enumerate(slots):
+        dk = str(slot.get("deck", "A" if idx % 2 == 0 else "B"))
+        if dk not in deck_indices:
+            raise PocketError(f"Cannot reconcile edited ALS: unsupported deck {dk!r} on slot {idx + 1}")
+        deck_indices[dk].append(idx)
+
+    for dk in ("A", "B"):
+        if len(deck_clips[dk]) != len(deck_indices[dk]):
+            raise PocketError(
+                f"Cannot reconcile edited ALS: deck {dk} has {len(deck_clips[dk])} arrangement clips "
+                f"but build_manifest.json expects {len(deck_indices[dk])}"
+            )
+
+    shifted_slot_count = 0
+    for dk in ("A", "B"):
+        for slot_idx, (cs_v, ce_v, _) in zip(deck_indices[dk], deck_clips[dk]):
+            slot = slots[slot_idx]
+            old_s = float(slot["arr_start_beat"])
+            old_e = float(slot["arr_end_beat"])
+            if abs(cs_v - old_s) > 1e-4 or abs(ce_v - old_e) > 1e-4:
+                shifted_slot_count += 1
+            slot["arr_start_beat"] = cs_v
+            slot["arr_end_beat"] = ce_v
+
+    for idx in range(1, len(slots)):
+        prev_s = slots[idx - 1]
+        cur_s = slots[idx]
+        if float(cur_s["arr_start_beat"]) < float(prev_s["arr_start_beat"]) - 1e-4:
+            raise PocketError(
+                f"Cannot reconcile edited ALS: slot {idx + 1} start ({cur_s['arr_start_beat']}) precedes "
+                f"slot {idx} start ({prev_s['arr_start_beat']}); clip ordering diverged from build_manifest.json"
+            )
+        ov_start = float(cur_s["arr_start_beat"])
+        ov_end = float(prev_s["arr_end_beat"])
+        ov_beats = max(0.0, ov_end - ov_start)
+        cur_s["overlap_from_prev"] = round(ov_beats, 6)
+        mode = cur_s.get("transition_mode", "sculpt")
+        if mode in ("hardcut", "stark", "chapter_breath") or ov_beats <= 0.0:
+            cur_s["swap_arr_beat"] = ov_start
+        else:
+            prev_swap_rel = float(cur_s.get("swap_beats", 0.5 * ov_beats))
+            if 0.0 < prev_swap_rel < ov_beats:
+                cur_s["swap_arr_beat"] = ov_start + prev_swap_rel
+            else:
+                cur_s["swap_arr_beat"] = 0.5 * (ov_start + ov_end)
+
+    # Reconcile MainTrack/MasterTrack tempo Manual & automation envelope.
+    reconciled_bpm = float(reconciled.get("tempo_bpm", 124.0))
+    reconciled_curve: list[list[float]] | None = None
+    mt = song.find("MainTrack")
+    if mt is None:
+        mt = song.find("MasterTrack")
+    if mt is not None:
+        man_el = mt.find("./DeviceChain/Mixer/Tempo/Manual")
+        if man_el is not None and "Value" in man_el.attrib:
+            try:
+                man_v = float(man_el.attrib["Value"])
+                if math.isfinite(man_v) and 20.0 <= man_v <= 400.0:
+                    reconciled_bpm = man_v
+            except ValueError:
+                pass
+        at_el = mt.find("./DeviceChain/Mixer/Tempo/AutomationTarget")
+        if at_el is not None and "Id" in at_el.attrib:
+            tid = at_el.attrib["Id"]
+            for env in mt.findall(".//AutomationEnvelopes/Envelopes/AutomationEnvelope"):
+                pid = env.find("./EnvelopeTarget/PointeeId")
+                if pid is not None and pid.attrib.get("Value") == tid:
+                    raw_pts: list[tuple[float, float]] = []
+                    for fe in env.findall("./Automation/Events/FloatEvent"):
+                        if "Time" in fe.attrib and "Value" in fe.attrib:
+                            t_v = float(fe.attrib["Time"])
+                            b_v = float(fe.attrib["Value"])
+                            if math.isfinite(t_v) and math.isfinite(b_v) and 20.0 <= b_v <= 400.0:
+                                raw_pts.append((t_v, b_v))
+                    raw_pts.sort(key=lambda p: p[0])
+                    nonneg = [(t_v, b_v) for t_v, b_v in raw_pts if t_v >= 0.0]
+                    neg = [(t_v, b_v) for t_v, b_v in raw_pts if t_v < 0.0]
+                    if nonneg:
+                        if nonneg[0][0] > 0.0 and neg:
+                            nonneg.insert(0, (0.0, neg[-1][1]))
+                        reconciled_curve = [[round(t_v, 6), round(b_v, 6)] for t_v, b_v in nonneg]
+                    elif neg:
+                        reconciled_bpm = neg[-1][1]
+                    break
+
+    tempo_changed = abs(reconciled_bpm - float(manifest.get("tempo_bpm", 124.0))) > 1e-4 or (
+        reconciled_curve != manifest.get("tempo_curve")
+    )
+    reconciled["tempo_bpm"] = reconciled_bpm
+    reconciled["tempo_curve"] = reconciled_curve
+    summary = {
+        "clips_reconciled": len(slots),
+        "shifted_slot_count": shifted_slot_count,
+        "tempo_reconciled": bool(tempo_changed),
+        "tempo_bpm": reconciled_bpm,
+        "tempo_points_count": len(reconciled_curve) if reconciled_curve else 0,
+    }
+    return reconciled, summary
+
+
 def set_audition_plan(
     *,
     build_manifest_path: str,
@@ -2756,6 +2917,12 @@ def set_audition_plan(
     als_reconciled, effective_als_sha = _verify_manifest_integrity(
         m_path, manifest, allow_als_mismatch=reconcile_als
     )
+    als_reconcile_summary: dict | None = None
+    if als_reconciled:
+        als_p_rec = Path(manifest["als_path"]) if manifest.get("als_path") else None
+        if als_p_rec is None or not als_p_rec.is_file():
+            raise PocketError("reconcile_als=True requires an existing als_path in build_manifest.json")
+        manifest, als_reconcile_summary = _reconcile_manifest_from_als(als_p_rec, manifest)
     slots = manifest.get("slots") or []
     if len(slots) < 2:
         raise PocketError("set_audition_plan requires at least 2 slots in build_manifest.json")
@@ -2975,7 +3142,15 @@ def set_audition_plan(
         "project_name": manifest.get("project_name"),
         "branch_name": manifest.get("branch_name"),
         "als_sha256": effective_als_sha or manifest.get("als_sha256"),
-        **({"als_reconciled": True, "original_als_sha256": manifest.get("als_sha256")} if als_reconciled else {}),
+        **(
+            {
+                "als_reconciled": True,
+                "original_als_sha256": manifest.get("als_sha256"),
+                **({"als_reconcile_summary": als_reconcile_summary} if als_reconcile_summary is not None else {}),
+            }
+            if als_reconciled
+            else {}
+        ),
         "tempo_bpm": base_bpm,
         "tempo_curve": tempo_curve,
         "sample_rate": sample_rate,
@@ -3088,6 +3263,15 @@ def set_audition_review(
         if not m_path_str or not Path(m_path_str).is_file():
             raise PocketError("master_only audition_plan has no readable master_render_path")
         m_path_obj = Path(m_path_str)
+        expected_master_sha = plan.get("master_render_sha256") or plan.get("full_set_render_sha256")
+        if not expected_master_sha:
+            raise PocketError("master_only audition_plan is missing master_render_sha256 binding")
+        actual_master_sha = sha256_file(m_path_obj)
+        if actual_master_sha != expected_master_sha:
+            raise PocketError(
+                f"Master render sha256 mismatch on {m_path_obj.name}: expected {expected_master_sha[:12]}, "
+                f"got {actual_master_sha[:12]}; re-run set_audition_plan to bind the new render bytes"
+            )
         energy_profiles = _measure_transition_energy_profile(
             m_path_obj, plan.get("transitions") or [], base_bpm, tempo_curve
         )

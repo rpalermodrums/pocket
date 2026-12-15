@@ -1069,8 +1069,17 @@ def _validate_tempo_curve_rules(
         b1, t1 = tempo_curve[k + 1]
         if (b1 - b0) <= 0.25 and abs(t1 - t0) >= 2.0:
             matches_mod = any(
-                (i in metric_mod_indices or float(slots[i].get("gap_before_beats", 0.0) or 0.0) > 0.0)
-                and (slot_starts[i - 1][1] - 0.5 <= b1 <= max(slot_starts[i][0], slot_starts[i - 1][1]) + 0.5)
+                (
+                    i in metric_mod_indices
+                    and (
+                        abs(b1 - slot_starts[i][0]) <= 0.5
+                        or abs(b1 - slot_starts[i - 1][1]) <= 0.5
+                    )
+                )
+                or (
+                    float(slots[i].get("gap_before_beats", 0.0) or 0.0) > 0.0
+                    and (slot_starts[i - 1][1] - 0.5 <= b1 <= slot_starts[i][0] + 0.5)
+                )
                 for i in range(1, len(slots))
             )
             if not matches_mod:
