@@ -9,6 +9,7 @@ import hashlib
 import itertools
 import json
 import math
+import os
 import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -36,7 +37,7 @@ from .aural_harmony import (
 from .aural_signal import DROPOUT_LAYER, measure_span_loudness
 from .aural_store import aural_query
 from .errors import PocketError
-from .thread import inspect_set
+from .thread import inspect_set, validate_als_integrity
 
 SCHEMA = "pocket.set-build/v1"
 _DEFAULT_EQ8_HPF = 32.0
@@ -44,6 +45,7 @@ _DEFAULT_EQ8_LPF = 19000.0
 _HANDOFF_HPF = 240.0
 _COLLISION_HPF_MIN_HZ = 150.0
 _VALID_ENVELOPE_PROFILES = ("strict", "cohesive")
+_VALID_STAGING_MODES = ("copy", "hardlink")
 _VALID_TRANSITION_MODES = (
     "sculpt",
     "hardcut",
@@ -57,6 +59,10 @@ _VALID_TRANSITION_MODES = (
     "breakbeat_quick_blend",
     "melodic_cadence_handoff",
     "isolator_dub_wash",
+    "harmonic_echo_clear",
+    "leadin_mute_drop",
+    "build_and_breath",
+    "echo_tail_breath",
     "auto",
 )
 _WARP_MODE_MAP = {
@@ -71,34 +77,107 @@ _VALID_LOUDNESS_MODES = ("manual", "headroom_contour")
 _DEFAULT_HEADROOM_TARGET_DB = -16.0
 
 
+_LIVE_MAX_SAMPLE_VOLUME = 2.0
+_SPARSE_INTRO_DEFICIT_DB = 4.0
+
+
 def _compute_headroom_gain_linear(
     source_path: str,
     src_start_sec: float,
     duration_beats: float,
     native_bpm: float,
     target_db: float,
+    *,
+    overlap_in_beats: float = 0.0,
+    overlap_out_beats: float = 0.0,
 ) -> tuple[float, dict]:
-    """Compute post-fader peak-protected clip gain matching active-body RMS to target_db."""
-    dur_s = duration_beats * (60.0 / native_bpm)
-    meas = measure_span_loudness(source_path, src_start_sec, src_start_sec + dur_s, compute_true_peak=False)
-    raw_rms_db = float(meas["active_rms_dbfs"])
-    p9995_lin = max(float(meas["p9995_linear"]), 1e-6)
-    desired_scale = 10.0 ** ((target_db - raw_rms_db) / 20.0)
+    """Compute post-fader peak-protected clip gain matching played-span active club-body RMS to target_db."""
+    spb = 60.0 / native_bpm
+    dur_s = duration_beats * spb
+    full_end_sec = src_start_sec + dur_s
+    meas_full = measure_span_loudness(source_path, src_start_sec, full_end_sec, compute_true_peak=False)
+
+    # Measure active club body inside the interior played span (excluding leading/trailing overlap fades
+    # when the remaining interior is at least 8 seconds), while protecting p9995 peaks over the full played span.
+    lead_s = max(0.0, overlap_in_beats * spb)
+    trail_s = max(0.0, overlap_out_beats * spb)
+    if (dur_s - lead_s - trail_s) >= 8.0 and (lead_s > 0.0 or trail_s > 0.0):
+        body_start_sec = src_start_sec + lead_s
+        body_end_sec = full_end_sec - trail_s
+        meas_body = measure_span_loudness(source_path, body_start_sec, body_end_sec, compute_true_peak=False)
+    else:
+        body_start_sec = src_start_sec
+        body_end_sec = full_end_sec
+        meas_body = meas_full
+
+    raw_active_rms_db = float(meas_full["active_rms_dbfs"])
+    body_rms_db = float(meas_body.get("body_rms_dbfs", meas_body["active_rms_dbfs"]))
+    p9995_lin = max(float(meas_full["p9995_linear"]), 1e-6)
+    desired_scale = 10.0 ** ((target_db - body_rms_db) / 20.0)
     base_gain = 0.85 * desired_scale
     post_fader_safe_max = 0.96 / (p9995_lin * 0.85)
     peak_protected = bool(base_gain > post_fader_safe_max)
-    gain_lin = float(np.clip(min(base_gain, post_fader_safe_max), 0.30, 2.40))
-    staged_rms_db = raw_rms_db + 20.0 * math.log10(gain_lin / 0.85)
+    uncapped_gain = min(base_gain, post_fader_safe_max)
+    sample_volume_clamped = bool(uncapped_gain > _LIVE_MAX_SAMPLE_VOLUME)
+    gain_lin = float(np.clip(uncapped_gain, 0.15, _LIVE_MAX_SAMPLE_VOLUME))
+    staged_rms_db = body_rms_db + 20.0 * math.log10(gain_lin / 0.85)
     return round(gain_lin, 4), {
-        "raw_active_rms_dbfs": round(raw_rms_db, 3),
-        "integrated_lufs": meas["integrated_lufs"],
-        "p9995_dbfs": meas["p9995_dbfs"],
-        "crest_factor_db": meas["crest_factor_db"],
+        "raw_active_rms_dbfs": round(raw_active_rms_db, 3),
+        "body_rms_dbfs": round(body_rms_db, 3),
+        "body_span_sec": [round(body_start_sec, 3), round(body_end_sec, 3)],
+        "integrated_lufs": meas_full["integrated_lufs"],
+        "p9995_dbfs": meas_full["p9995_dbfs"],
+        "crest_factor_db": meas_full["crest_factor_db"],
         "target_rms_dbfs": round(float(target_db), 3),
         "gain_linear": round(gain_lin, 4),
         "staged_rms_dbfs": round(float(staged_rms_db), 3),
         "peak_protected": peak_protected,
+        "sample_volume_clamped": sample_volume_clamped,
     }
+
+
+def _measure_sparse_intro_deficit_db(
+    source_path: str,
+    src_start_sec: float,
+    overlap_beats: float,
+    duration_beats: float,
+    native_bpm: float,
+) -> tuple[float, float, float] | None:
+    """Compare incoming overlap opening RMS against its post-overlap body RMS.
+
+    Returns (intro_rms_dbfs, body_rms_dbfs, deficit_db) or None when the clip has
+    insufficient overlap or post-overlap body to evaluate reliably.
+    """
+    if overlap_beats < 4.0 or duration_beats <= overlap_beats + 4.0:
+        return None
+    spb = 60.0 / max(native_bpm, 1.0)
+    ov_s = overlap_beats * spb
+    dur_s = duration_beats * spb
+    body_s = min(dur_s - ov_s, max(4.0 * spb, min(16.0 * spb, 12.0)))
+    if ov_s < 1.0 or body_s < 1.0:
+        return None
+    try:
+        with sf.SoundFile(source_path) as af:
+            sr = int(af.samplerate)
+            total = int(af.frames)
+            f0 = max(0, min(total - 1, int(round(max(0.0, src_start_sec) * sr))))
+            f_ov = max(f0 + 1, min(total, int(round((src_start_sec + ov_s) * sr))))
+            f_body = max(f_ov + 1, min(total, int(round((src_start_sec + ov_s + body_s) * sr))))
+            if (f_ov - f0) < int(0.5 * sr) or (f_body - f_ov) < int(0.5 * sr):
+                return None
+            af.seek(f0)
+            intro_pcm = af.read(f_ov - f0, dtype="float64", always_2d=True)
+            body_pcm = af.read(f_body - f_ov, dtype="float64", always_2d=True)
+    except (OSError, sf.LibsndfileError):
+        return None
+    intro_ms = float(np.mean(intro_pcm * intro_pcm))
+    body_ms = float(np.mean(body_pcm * body_pcm))
+    intro_db = 10.0 * math.log10(max(intro_ms, 1e-12))
+    body_db = 10.0 * math.log10(max(body_ms, 1e-12))
+    # Ignore effectively silent post-overlap spans.
+    if body_db < -40.0:
+        return None
+    return intro_db, body_db, body_db - intro_db
 
 
 def _text(value, name):
@@ -128,6 +207,134 @@ def _set_envelope_points(track, target_id, points):
     for eid, (t, v) in enumerate(sorted_pts, start=1):
         ET.SubElement(ev_el, "FloatEvent", {"Id": str(eid), "Time": f"{t:.4f}", "Value": f"{v:.6f}"})
     ET.SubElement(auto_el, "AutomationTransformViewState")
+
+
+def _eval_float_points(pts: list[tuple[float, float]], beat: float, default: float = 0.0) -> float:
+    if not pts:
+        return default
+    if beat <= pts[0][0]:
+        return pts[0][1]
+    for (t0, v0), (t1, v1) in itertools.pairwise(pts):
+        if beat <= t1:
+            if t1 <= t0:
+                return v1
+            return v0 + (v1 - v0) * ((beat - t0) / (t1 - t0))
+    return pts[-1][1]
+
+
+def inject_float_windows_preserve_edges(
+    track: ET.Element,
+    target_id: str | int,
+    windows: list[tuple[float, float, list[tuple[float, float]]]],
+    *,
+    default_value: float = 0.0,
+) -> list[tuple[float, float]]:
+    """Splice one or more float automation windows into a track envelope without clobbering surrounding points.
+
+    Each window is (start_beat, end_beat, [(beat, value), ...]). Existing envelope points strictly
+    inside [start_beat, end_beat] are replaced while edge boundary values just outside the window
+    are preserved seamlessly so transition envelopes, live FX moves, and mid-ducking compose cleanly.
+    """
+    envs = track.find("./AutomationEnvelopes/Envelopes")
+    if envs is None:
+        return []
+    existing: list[tuple[float, float]] = []
+    for env in envs.findall("./AutomationEnvelope"):
+        pid = env.find("./EnvelopeTarget/PointeeId")
+        if pid is not None and pid.attrib.get("Value") == str(target_id):
+            for fe in env.findall("./Automation/Events/FloatEvent"):
+                t_val = float(fe.attrib["Time"])
+                if t_val < -1000.0:
+                    continue
+                existing.append((t_val, float(fe.attrib["Value"])))
+            break
+    existing.sort(key=lambda x: x[0])
+
+    pts = list(existing) if existing else [(0.0, float(default_value))]
+    for w_start, w_end, w_pts in sorted(windows, key=lambda w: (float(w[0]), float(w[1]))):
+        ws = float(w_start)
+        we = float(w_end)
+        if we < ws:
+            raise PocketError(f"Automation window end_beat ({we}) must be >= start_beat ({ws})")
+        edge_lo = _eval_float_points(pts, ws, default_value)
+        edge_hi = _eval_float_points(pts, we, default_value)
+        kept = [(t, v) for t, v in pts if t < ws - 1e-4 or t > we + 1e-4]
+        kept.append((max(0.0, ws - 0.0625), edge_lo))
+        for pt_t, pt_v in w_pts:
+            kept.append((float(pt_t), float(pt_v)))
+        kept.append((we + 0.0625, edge_hi))
+        dedup = {round(t, 4): v for t, v in kept}
+        pts = sorted(dedup.items(), key=lambda x: x[0])
+
+    _set_envelope_points(track, target_id, pts)
+    return pts
+
+
+def merge_bool_pulses(
+    track: ET.Element,
+    target_id: str | int,
+    new_pulses: list[tuple[float, float]],
+    *,
+    end_beat: float | None = None,
+) -> list[tuple[float, bool]]:
+    """Merge boolean on-intervals [(start_beat, end_beat), ...] into a track BoolEvent envelope."""
+    envs = track.find("./AutomationEnvelopes/Envelopes")
+    if envs is None:
+        return []
+    existing_intervals: list[tuple[float, float]] = []
+    for env in list(envs.findall("./AutomationEnvelope")):
+        pid = env.find("./EnvelopeTarget/PointeeId")
+        if pid is not None and pid.attrib.get("Value") == str(target_id):
+            cur_on: float | None = None
+            for be in env.findall("./Automation/Events/BoolEvent"):
+                t_val = float(be.attrib["Time"])
+                if t_val < -1000.0:
+                    continue
+                is_true = be.attrib.get("Value", "false").lower() == "true"
+                if is_true and cur_on is None:
+                    cur_on = t_val
+                elif not is_true and cur_on is not None:
+                    existing_intervals.append((cur_on, t_val))
+                    cur_on = None
+            if cur_on is not None and end_beat is not None and float(end_beat) > cur_on:
+                existing_intervals.append((cur_on, float(end_beat)))
+            envs.remove(env)
+            break
+
+    all_iv = [(float(a), float(b)) for a, b in existing_intervals + list(new_pulses) if float(b) > float(a)]
+    all_iv.sort(key=lambda x: (x[0], x[1]))
+    merged: list[tuple[float, float]] = []
+    for a, b in all_iv:
+        if not merged or a > merged[-1][1] + 1e-4:
+            merged.append((a, b))
+        else:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+
+    events: list[tuple[float, bool]] = [(0.0, False)]
+    for a, b in merged:
+        events.append((round(a, 4), True))
+        events.append((round(b, 4), False))
+    if end_beat is not None:
+        eb = round(float(end_beat), 4)
+        if not events or events[-1][0] < eb:
+            events.append((eb, False))
+
+    dedup_ev: dict[float, bool] = {}
+    for t, flag in events:
+        dedup_ev[round(t, 4)] = flag
+    sorted_ev = sorted(dedup_ev.items(), key=lambda x: x[0])
+
+    next_id = max((int(e.attrib.get("Id", "0")) for e in envs.findall("./AutomationEnvelope")), default=-1) + 1
+    env_el = ET.SubElement(envs, "AutomationEnvelope", {"Id": str(next_id)})
+    et_el = ET.SubElement(env_el, "EnvelopeTarget")
+    ET.SubElement(et_el, "PointeeId", {"Value": str(target_id)})
+    auto_el = ET.SubElement(env_el, "Automation")
+    ev_el = ET.SubElement(auto_el, "Events")
+    ET.SubElement(ev_el, "BoolEvent", {"Id": "0", "Time": "-63072000", "Value": "false"})
+    for eid, (t, flag) in enumerate(sorted_ev, start=1):
+        ET.SubElement(ev_el, "BoolEvent", {"Id": str(eid), "Time": f"{t:.4f}", "Value": "true" if flag else "false"})
+    ET.SubElement(auto_el, "AutomationTransformViewState")
+    return sorted_ev
 
 
 def _load_dropouts_sec(slot: dict) -> list[tuple[float, float]]:
@@ -524,15 +731,35 @@ def _sanitize_template_filerefs(root, allowed_prefix: str) -> int:
     return cleared
 
 
-def _stage_media_file(src_path: Path, samples_dir: Path, asset: dict, fmt: str) -> tuple[Path, dict]:
+def _stage_media_file(
+    src_path: Path,
+    samples_dir: Path,
+    asset: dict,
+    fmt: str,
+    *,
+    staging_mode: str = "copy",
+) -> tuple[Path, dict]:
     if fmt not in ("preserve", "wav24"):
         raise PocketError("staging_audio_format must be 'preserve' or 'wav24'")
+    if staging_mode not in _VALID_STAGING_MODES:
+        raise PocketError(f"staging_mode must be one of {_VALID_STAGING_MODES}")
     digest_prefix = asset["sha256"][:12]
+    actual_mode = "copy"
     if fmt == "preserve":
         collected_name = f"{digest_prefix}_{src_path.name}"
         dst_sample = samples_dir / collected_name
         if not dst_sample.exists():
-            shutil.copy2(src_path, dst_sample)
+            if staging_mode == "hardlink":
+                try:
+                    os.link(src_path, dst_sample)
+                    actual_mode = "hardlink"
+                except OSError:
+                    shutil.copy2(src_path, dst_sample)
+                    actual_mode = "copy"
+            else:
+                shutil.copy2(src_path, dst_sample)
+        else:
+            actual_mode = staging_mode
         staged_sha = asset["sha256"]
         staged_subtype = asset.get("subtype")
     else:
@@ -549,6 +776,7 @@ def _stage_media_file(src_path: Path, samples_dir: Path, asset: dict, fmt: str) 
         "source_sha256": asset["sha256"],
         "staged_sha256": staged_sha,
         "staging_audio_format": fmt,
+        "staging_mode": actual_mode,
         "staged_subtype": staged_subtype,
         "relative_path": f"Samples/Imported/{collected_name}",
         "frames": asset["frames"],
@@ -559,6 +787,7 @@ def _stage_media_file(src_path: Path, samples_dir: Path, asset: dict, fmt: str) 
 def _resolve_track_targets(tr) -> dict:
     vol_el = tr.find("./DeviceChain/Mixer/Volume/AutomationTarget")
     eq8 = tr.find("./DeviceChain/DeviceChain/Devices/Eq8")
+    sg = tr.find("./DeviceChain/DeviceChain/Devices/StereoGain")
     sends = tr.findall("./DeviceChain/Mixer/Sends/TrackSendHolder")
     send_reverb = sends[0].find("./Send/AutomationTarget") if len(sends) > 0 else None
     send_delay = sends[1].find("./Send/AutomationTarget") if len(sends) > 1 else None
@@ -566,6 +795,9 @@ def _resolve_track_targets(tr) -> dict:
         "vol": vol_el.attrib["Id"] if vol_el is not None else None,
         "hp_freq": eq8.find("./Bands.0/ParameterA/Freq/AutomationTarget").attrib["Id"]
         if eq8 is not None and eq8.find("./Bands.0/ParameterA/Freq/AutomationTarget") is not None
+        else None,
+        "low_mid_gain": eq8.find("./Bands.1/ParameterA/Gain/AutomationTarget").attrib["Id"]
+        if eq8 is not None and eq8.find("./Bands.1/ParameterA/Gain/AutomationTarget") is not None
         else None,
         "mid_gain": eq8.find("./Bands.2/ParameterA/Gain/AutomationTarget").attrib["Id"]
         if eq8 is not None and eq8.find("./Bands.2/ParameterA/Gain/AutomationTarget") is not None
@@ -575,6 +807,9 @@ def _resolve_track_targets(tr) -> dict:
         else None,
         "lp_freq": eq8.find("./Bands.7/ParameterA/Freq/AutomationTarget").attrib["Id"]
         if eq8 is not None and eq8.find("./Bands.7/ParameterA/Freq/AutomationTarget") is not None
+        else None,
+        "mute": sg.find("./Mute/AutomationTarget").attrib["Id"]
+        if sg is not None and sg.find("./Mute/AutomationTarget") is not None
         else None,
         "send_reverb": send_reverb.attrib["Id"] if send_reverb is not None else None,
         "send_delay": send_delay.attrib["Id"] if send_delay is not None else None,
@@ -828,20 +1063,20 @@ def _validate_tempo_curve_rules(
     if not tempo_curve or len(tempo_curve) < 2:
         return
     coupled_set = set(coupled_ramp_indices or ())
-    # 1. Check no abrupt step tempo jump occurs outside declared metric_mod_indices.
+    # 1. Check no abrupt step tempo jump occurs outside declared metric_mod_indices or gap_before_beats > 0.
     for k in range(len(tempo_curve) - 1):
         b0, t0 = tempo_curve[k]
         b1, t1 = tempo_curve[k + 1]
         if (b1 - b0) <= 0.25 and abs(t1 - t0) >= 2.0:
             matches_mod = any(
-                i in metric_mod_indices
-                and (slot_starts[i][0] - 0.5 <= b1 <= max(slot_starts[i][0], slot_starts[i - 1][1]) + 0.5)
+                (i in metric_mod_indices or float(slots[i].get("gap_before_beats", 0.0) or 0.0) > 0.0)
+                and (slot_starts[i - 1][1] - 0.5 <= b1 <= max(slot_starts[i][0], slot_starts[i - 1][1]) + 0.5)
                 for i in range(1, len(slots))
             )
             if not matches_mod:
                 raise PocketError(
                     f"Step tempo jump ({t0:.2f} -> {t1:.2f} BPM at beat {b1:.2f}) refused outside "
-                    f"declared metric_mod_indices"
+                    f"declared metric_mod_indices or gap_before_beats"
                 )
     # 2. IMP-11 / IMP-30: Enforce constant-tempo plateau (0.00 BPM drift) across active overlaps,
     #    except at explicitly declared metric_mod_indices or coupled_ramp_indices (where both tracks
@@ -2068,6 +2303,7 @@ def set_build_als(
     parent_set_sha256: str | None = None,
     allow_breakdown_collision: bool = False,
     staging_audio_format: str = "preserve",
+    staging_mode: str = "copy",
     multi_warp: bool = True,
     warp_step_beats: int | str = 16,
     snap_backbeat: bool = True,
@@ -2088,12 +2324,15 @@ def set_build_als(
     opener_filter_bloom_beats: float = 0.0,
     strict_energy_floor: bool = True,
     strict_tempo_fold_check: bool = False,
+    sparse_intro_hold: bool = True,
 ) -> dict:
     """Build a new collected Ableton Live (.als) set with sealed lineage and safety gates."""
     _text(template_als_path, "template_als_path")
     _text(output_dir, "output_dir")
     _text(project_name, "project_name")
     _text(branch_name, "branch_name")
+    if type(sparse_intro_hold) is not bool:
+        raise PocketError("sparse_intro_hold must be a boolean")
     if type(allow_breakdown_collision) is not bool:
         raise PocketError("allow_breakdown_collision must be a boolean")
     if type(multi_warp) is not bool:
@@ -2114,6 +2353,8 @@ def set_build_als(
         raise PocketError("warp_step_beats must be an integer >= 2 or 'auto'")
     if staging_audio_format not in ("preserve", "wav24"):
         raise PocketError("staging_audio_format must be 'preserve' or 'wav24'")
+    if staging_mode not in _VALID_STAGING_MODES:
+        raise PocketError(f"Unsupported staging_mode {staging_mode!r}; expected one of {_VALID_STAGING_MODES}")
     if loudness_mode not in _VALID_LOUDNESS_MODES:
         raise PocketError(f"Unsupported loudness_mode {loudness_mode!r}; expected one of {_VALID_LOUDNESS_MODES}")
     if not isinstance(slots, list) or not slots:
@@ -2165,8 +2406,13 @@ def set_build_als(
         _validate_send_throw_spec(slot.get("reverb_throw"), "reverb_throw")
         _validate_send_throw_spec(slot.get("delay_throw"), "delay_throw")
         dur_b = float(slot["duration_beats"])
-        ov_p = float(slot.get("overlap_from_prev", 0.0)) if idx > 0 else 0.0
-        st_b = 0.0 if idx == 0 else max(0.0, pre_cur_end - ov_p)
+        gap_b = float(slot.get("gap_before_beats", 0.0) or 0.0) if idx > 0 else 0.0
+        if gap_b < 0.0 or not math.isfinite(gap_b):
+            raise PocketError(f"gap_before_beats on slot {idx + 1} must be >= 0")
+        ov_p = float(slot.get("overlap_from_prev", 0.0) or 0.0) if idx > 0 else 0.0
+        if gap_b > 0.0 and ov_p > 0.0:
+            raise PocketError(f"Slot {idx + 1} cannot set both gap_before_beats > 0 and overlap_from_prev > 0")
+        st_b = 0.0 if idx == 0 else max(0.0, pre_cur_end + gap_b - ov_p)
         en_b = st_b + dur_b
         pre_slot_starts.append((st_b, en_b))
         pre_cur_end = en_b
@@ -2266,11 +2512,13 @@ def set_build_als(
     targets = {key: _resolve_track_targets(tr) for key, tr in lane_map.items()}
     vol_pts = {key: [(0.0, 0.85 if key == "A" else 0.0)] for key in lane_map}
     hp_pts = {key: [(0.0, _DEFAULT_EQ8_HPF if key != "B" else _HANDOFF_HPF)] for key in lane_map}
+    low_mid_pts = {key: [(0.0, 0.0)] for key in lane_map}
     mid_pts = {key: [(0.0, 0.0)] for key in lane_map}
     hi_pts = {key: [(0.0, 0.0 if key != "B" else -6.0)] for key in lane_map}
     lp_pts = {key: [(0.0, _DEFAULT_EQ8_LPF)] for key in lane_map}
     rev_pts = {key: [(0.0, 0.0)] for key in lane_map}
     del_pts = {key: [(0.0, 0.0)] for key in lane_map}
+    mute_pulses: dict[str, list[tuple[float, float]]] = {key: [] for key in lane_map}
 
     cur_end = 0.0
     placed_slots = []
@@ -2290,7 +2538,8 @@ def set_build_als(
         asset = identify_audio(src_path)
         label = slot.get("label", src_path.stem)
         dur_beats = float(slot["duration_beats"])
-        overlap_prev = float(slot.get("overlap_from_prev", 0.0)) if idx > 0 else 0.0
+        gap_before_beats = float(slot.get("gap_before_beats", 0.0) or 0.0) if idx > 0 else 0.0
+        overlap_prev = float(slot.get("overlap_from_prev", 0.0) or 0.0) if idx > 0 else 0.0
         default_swap = (
             float(round((overlap_prev / 2.0) / 4.0) * 4.0) if overlap_prev >= 8.0 else overlap_prev / 2.0
         )
@@ -2304,8 +2553,19 @@ def set_build_als(
         if slot.get("gain_linear") is not None:
             gain_linear = float(slot["gain_linear"])
         elif loudness_mode == "headroom_contour" and resolved_targets_db is not None:
+            next_ov = (
+                float(slots[idx + 1].get("overlap_from_prev", 0.0) or 0.0)
+                if (idx + 1) < len(slots)
+                else 0.0
+            )
             gain_linear, stage_info = _compute_headroom_gain_linear(
-                str(src_path), src_start_sec, dur_beats, native_bpm, resolved_targets_db[idx]
+                str(src_path),
+                src_start_sec,
+                dur_beats,
+                native_bpm,
+                resolved_targets_db[idx],
+                overlap_in_beats=overlap_prev,
+                overlap_out_beats=next_ov,
             )
             loudness_staging.append({"slot": idx + 1, "label": label, **stage_info})
         else:
@@ -2439,11 +2699,13 @@ def set_build_als(
 
         # Collect source audio into Samples/Imported (byte-for-byte preserve or opt-in wav24).
         slot_fmt = slot.get("staging_audio_format", staging_audio_format)
-        dst_sample, media_entry = _stage_media_file(src_path, samples_dir, asset, slot_fmt)
+        dst_sample, media_entry = _stage_media_file(
+            src_path, samples_dir, asset, slot_fmt, staging_mode=staging_mode
+        )
         collected_name = dst_sample.name
         collected_media[collected_name] = media_entry
 
-        start_b = 0.0 if idx == 0 else max(0.0, cur_end - overlap_prev)
+        start_b = 0.0 if idx == 0 else max(0.0, cur_end + gap_before_beats - overlap_prev)
         end_b = start_b + dur_beats
         slot_bar_align = 1 if skip_aural_resnap else int(slot.get("bar_align_beats", bar_align_beats))
         raw_bar_off = slot.get("bar_offset_beats")
@@ -2543,6 +2805,31 @@ def set_build_als(
         fin_b = 0.0
         fout_b = float(slot.get("fade_out_beats", 0.0))
         swap_arr_beat = start_b
+        # Sparse-intro detection for overlapped entries: hold outgoing deck fuller past swap
+        # when incoming overlap opening is >= 4 dB quieter than incoming post-overlap body.
+        sparse_intro_meta: dict | None = None
+        slot_sparse_hold_enabled = (
+            bool(slot["sparse_intro_hold"])
+            if slot.get("sparse_intro_hold") is not None
+            else sparse_intro_hold
+        )
+        if (
+            idx > 0
+            and overlap_prev > 0
+            and slot_sparse_hold_enabled
+            and mode in ("sculpt", "harmonic_weave", "stem_handoff", "rotary_groove_blend", "breakbeat_quick_blend", "tight_hat_breakbeat")
+            and placed_slots[-1].get("fade_out_beats", 0.0) <= 0.0
+        ):
+            deficit_info = _measure_sparse_intro_deficit_db(
+                str(src_path), src_start_sec, overlap_prev, dur_beats, native_bpm
+            )
+            if deficit_info is not None and deficit_info[2] >= _SPARSE_INTRO_DEFICIT_DB:
+                sparse_intro_meta = {
+                    "applied": True,
+                    "intro_rms_dbfs": round(deficit_info[0], 2),
+                    "body_rms_dbfs": round(deficit_info[1], 2),
+                    "intro_deficit_db": round(deficit_info[2], 2),
+                }
         if mode in ("hardcut", "stark", "chapter_breath"):
             fin_b = float(slot.get("fade_in_beats", 1.0 if mode == "chapter_breath" else 0.0))
             if fin_b > 0:
@@ -2614,6 +2901,101 @@ def set_build_als(
                 vol_pts[prev_deck].extend(
                     [(max(start_b, sw - breath), 0.85), (sw, 0.0), (cur_end, 0.0)]
                 )
+        elif mode == "harmonic_echo_clear":
+            # Early outgoing LPF sweep + low-mid pocket carve + dub throw before Bar-5 swap
+            # to resolve semitone/chromatic harmonic clashes cleanly without cutting energy.
+            sw = start_b + (swap_beats if swap_beats > 0 else 0.5 * overlap_prev)
+            swap_arr_beat = sw
+            fin_b = float(slot.get("fade_in_beats", min(4.0, max(1.0, 0.25 * overlap_prev))))
+            vol_pts[deck].extend([(max(0.0, start_b - 0.0625), 0.0), (start_b, 0.0), (start_b + fin_b, 0.85)])
+            if fout_b > 0:
+                vol_pts[deck].extend([(end_b - fout_b, 0.85), (end_b, 0.0)])
+            else:
+                vol_pts[deck].append((end_b, 0.85))
+            hp_pts[deck].extend([(start_b, _HANDOFF_HPF), (sw - 0.0625, _HANDOFF_HPF), (sw, _DEFAULT_EQ8_HPF)])
+            hi_pts[deck].extend([(start_b, -3.0), (sw, 0.0)])
+            if idx > 0 and overlap_prev > 0:
+                prev_deck = placed_slots[-1]["deck"]
+                lp_pts[prev_deck].extend([
+                    (max(0.0, start_b - 0.0625), _DEFAULT_EQ8_LPF),
+                    (start_b, _DEFAULT_EQ8_LPF),
+                    (sw, 1400.0),
+                    (cur_end, 750.0),
+                    (cur_end + 0.125, _DEFAULT_EQ8_LPF),
+                ])
+                low_mid_pts[prev_deck].extend([
+                    (max(0.0, start_b - 0.0625), 0.0),
+                    (start_b + 1.0, -5.5),
+                    (cur_end, -5.5),
+                    (cur_end + 0.125, 0.0),
+                ])
+                rev_pts[prev_deck].extend([(max(0.0, start_b - 0.0625), 0.0), (sw, 0.32), (cur_end, 0.0)])
+                del_pts[prev_deck].extend([(max(0.0, start_b - 0.0625), 0.0), (sw, 0.30), (cur_end, 0.0)])
+                hp_pts[prev_deck].extend([(max(0.0, sw - 0.0625), _DEFAULT_EQ8_HPF), (sw, _HANDOFF_HPF), (cur_end + 0.125, _DEFAULT_EQ8_HPF)])
+                vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < sw]
+                vol_pts[prev_deck].extend([(sw, 0.85), (cur_end, 0.0)])
+        elif mode == "leadin_mute_drop":
+            # Outgoing stays present over incoming, cuts dry via Mute right before incoming drop,
+            # then both slam back in on Beat 1 before outgoing fades out cleanly.
+            sw = start_b + (swap_beats if swap_beats > 0 else 0.5 * overlap_prev)
+            swap_arr_beat = sw
+            mute_beats = float(slot.get("leadin_mute_beats", min(4.0, max(1.0, 0.25 * max(overlap_prev, 4.0)))))
+            vol_pts[deck].extend([(max(0.0, start_b - 0.0625), 0.0), (start_b, 0.85)])
+            if fout_b > 0:
+                vol_pts[deck].extend([(end_b - fout_b, 0.85), (end_b, 0.0)])
+            else:
+                vol_pts[deck].append((end_b, 0.85))
+            hp_pts[deck].extend([(start_b, _HANDOFF_HPF), (sw - 0.0625, _HANDOFF_HPF), (sw, _DEFAULT_EQ8_HPF)])
+            hi_pts[deck].append((start_b, 0.0))
+            if idx > 0 and overlap_prev > 0:
+                prev_deck = placed_slots[-1]["deck"]
+                m0 = max(start_b, sw - mute_beats)
+                mute_pulses[prev_deck].append((m0, sw))
+                hp_pts[prev_deck].extend([(max(0.0, sw - 0.0625), _DEFAULT_EQ8_HPF), (sw, _HANDOFF_HPF), (cur_end + 0.125, _DEFAULT_EQ8_HPF)])
+                vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < sw]
+                vol_pts[prev_deck].extend([(sw, 0.85), (cur_end, 0.0)])
+        elif mode == "build_and_breath":
+            # HPF + Reverb + Delay tension build on outgoing deck, then brief dry space before incoming Beat 1.
+            build_b = float(slot.get("build_beats", 8.0))
+            breath_b = float(slot.get("breath_beats", max(gap_before_beats, 1.0)))
+            swap_arr_beat = start_b
+            vol_pts[deck].extend([(max(0.0, start_b - 0.0625), 0.0), (start_b, 0.85)])
+            if fout_b > 0:
+                vol_pts[deck].extend([(end_b - fout_b, 0.85), (end_b, 0.0)])
+            else:
+                vol_pts[deck].append((end_b, 0.85))
+            hp_pts[deck].append((start_b, _DEFAULT_EQ8_HPF))
+            hi_pts[deck].append((start_b, 0.0))
+            if idx > 0:
+                prev_deck = placed_slots[-1]["deck"]
+                prev_end = float(placed_slots[-1]["arr_end_beat"])
+                dry_cut = max(float(placed_slots[-1]["arr_start_beat"]), start_b - breath_b)
+                b0 = max(float(placed_slots[-1]["arr_start_beat"]), dry_cut - build_b)
+                hp_pts[prev_deck].extend([(max(0.0, b0 - 0.0625), _DEFAULT_EQ8_HPF), (b0, _DEFAULT_EQ8_HPF), (dry_cut, 480.0), (start_b, _DEFAULT_EQ8_HPF)])
+                rev_pts[prev_deck].extend([(max(0.0, b0 - 0.0625), 0.0), (b0, 0.0), (dry_cut, 0.42), (start_b, 0.0)])
+                del_pts[prev_deck].extend([(max(0.0, b0 - 0.0625), 0.0), (b0, 0.0), (dry_cut, 0.36), (start_b, 0.0)])
+                vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < dry_cut - 0.0625]
+                vol_pts[prev_deck].extend([(max(0.0, dry_cut - 0.0625), 0.85), (dry_cut, 0.0), (max(prev_end, start_b), 0.0)])
+        elif mode == "echo_tail_breath":
+            # Throw final exposed outgoing beats into Ping-Pong Delay + Reverb across gap_before_beats.
+            throw_b = float(slot.get("echo_throw_beats", 4.0))
+            swap_arr_beat = start_b
+            fin_b = float(slot.get("fade_in_beats", 0.5))
+            vol_pts[deck].extend([(max(0.0, start_b - 0.0625), 0.0), (start_b, 0.0), (start_b + fin_b, 0.85)])
+            if fout_b > 0:
+                vol_pts[deck].extend([(end_b - fout_b, 0.85), (end_b, 0.0)])
+            else:
+                vol_pts[deck].append((end_b, 0.85))
+            hp_pts[deck].append((start_b, _DEFAULT_EQ8_HPF))
+            hi_pts[deck].append((start_b, 0.0))
+            if idx > 0:
+                prev_deck = placed_slots[-1]["deck"]
+                prev_end = float(placed_slots[-1]["arr_end_beat"])
+                t0 = max(float(placed_slots[-1]["arr_start_beat"]), prev_end - throw_b)
+                rev_pts[prev_deck].extend([(max(0.0, t0 - 0.0625), 0.0), (t0, 0.0), (prev_end, 0.46), (start_b, 0.0)])
+                del_pts[prev_deck].extend([(max(0.0, t0 - 0.0625), 0.0), (t0, 0.0), (prev_end, 0.48), (start_b, 0.0)])
+                vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < prev_end - 0.0625]
+                vol_pts[prev_deck].extend([(max(0.0, prev_end - 0.0625), 0.85), (prev_end, 0.0), (start_b, 0.0)])
         elif mode == "subdivision_pivot":
             b_mid = start_b + min(8.0, 0.5 * overlap_prev) if overlap_prev >= 8.0 else start_b + 0.5 * overlap_prev
             sw = start_b + (swap_beats if swap_beats > 0 else overlap_prev)
@@ -2654,13 +3036,23 @@ def set_build_als(
                 mid_pts[deck].extend([(max(0.0, start_b - 0.125), 0.0), (start_b, -14.0), (sw - 0.0625, -14.0), (sw, 0.0)])
             if idx > 0 and overlap_prev > 0:
                 prev_deck = placed_slots[-1]["deck"]
-                hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _HANDOFF_HPF), (cur_end, 520.0)])
-                hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (min(cur_end, sw + 4.0), -6.0), (cur_end, -12.0)])
-                if cur_end > sw and slot_mid_spec is None:
-                    mid_pts[prev_deck].extend([(max(0.0, sw - 0.0625), 0.0), (sw, -14.0), (cur_end, -14.0), (cur_end + 0.125, 0.0)])
-                if placed_slots[-1].get("fade_out_beats", 0.0) <= 0.0 and cur_end > sw:
+                if sparse_intro_meta is not None and cur_end > sw:
+                    hold_b = sw + 0.5 * (cur_end - sw)
+                    sparse_intro_meta["hold_until_beat"] = round(hold_b, 4)
+                    hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _DEFAULT_EQ8_HPF), (hold_b, _HANDOFF_HPF), (cur_end, 380.0)])
+                    hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (hold_b, -4.5), (cur_end, -10.0)])
+                    if slot_mid_spec is None:
+                        mid_pts[prev_deck].extend([(max(0.0, hold_b - 0.0625), 0.0), (hold_b, -14.0), (cur_end, -14.0), (cur_end + 0.125, 0.0)])
                     vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < sw - 0.0625]
-                    vol_pts[prev_deck].extend([(sw, 0.85), (cur_end, 0.0)])
+                    vol_pts[prev_deck].extend([(sw, 0.85), (hold_b, 0.85), (cur_end, 0.0)])
+                else:
+                    hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _HANDOFF_HPF), (cur_end, 520.0)])
+                    hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (min(cur_end, sw + 4.0), -6.0), (cur_end, -12.0)])
+                    if cur_end > sw and slot_mid_spec is None:
+                        mid_pts[prev_deck].extend([(max(0.0, sw - 0.0625), 0.0), (sw, -14.0), (cur_end, -14.0), (cur_end + 0.125, 0.0)])
+                    if placed_slots[-1].get("fade_out_beats", 0.0) <= 0.0 and cur_end > sw:
+                        vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < sw - 0.0625]
+                        vol_pts[prev_deck].extend([(sw, 0.85), (cur_end, 0.0)])
         else:
             # sculpt, harmonic_weave, stem_handoff, rotary_groove_blend, breakbeat_quick_blend
             fin_b = float(
@@ -2693,13 +3085,23 @@ def set_build_als(
             if idx > 0 and overlap_prev > 0:
                 prev_deck = placed_slots[-1]["deck"]
                 sw = start_b + swap_beats
-                hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _HANDOFF_HPF), (cur_end, 520.0)])
-                hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (min(cur_end, sw + 4.0), -4.5), (cur_end, -7.5)])
-                if cur_end > sw and slot_mid_spec is None and mode in ("harmonic_weave", "stem_handoff", "rotary_groove_blend"):
-                    mid_pts[prev_deck].extend([(max(0.0, sw - 0.0625), 0.0), (sw, -14.0), (cur_end, -14.0), (cur_end + 0.125, 0.0)])
-                if placed_slots[-1].get("fade_out_beats", 0.0) <= 0.0 and cur_end > sw:
+                if sparse_intro_meta is not None and cur_end > sw:
+                    hold_b = sw + 0.5 * (cur_end - sw)
+                    sparse_intro_meta["hold_until_beat"] = round(hold_b, 4)
+                    hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _DEFAULT_EQ8_HPF), (hold_b, _HANDOFF_HPF), (cur_end, 380.0)])
+                    hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (hold_b, -3.5), (cur_end, -7.5)])
+                    if slot_mid_spec is None and mode in ("harmonic_weave", "stem_handoff", "rotary_groove_blend"):
+                        mid_pts[prev_deck].extend([(max(0.0, hold_b - 0.0625), 0.0), (hold_b, -14.0), (cur_end, -14.0), (cur_end + 0.125, 0.0)])
                     vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < sw - 0.0625]
-                    vol_pts[prev_deck].extend([(sw, 0.85), (cur_end, 0.0)])
+                    vol_pts[prev_deck].extend([(sw, 0.85), (hold_b, 0.85), (cur_end, 0.0)])
+                else:
+                    hp_pts[prev_deck].extend([(sw - 0.0625, _DEFAULT_EQ8_HPF), (sw, _HANDOFF_HPF), (cur_end, 520.0)])
+                    hi_pts[prev_deck].extend([(max(start_b, sw - 4.0), 0.0), (min(cur_end, sw + 4.0), -4.5), (cur_end, -7.5)])
+                    if cur_end > sw and slot_mid_spec is None and mode in ("harmonic_weave", "stem_handoff", "rotary_groove_blend"):
+                        mid_pts[prev_deck].extend([(max(0.0, sw - 0.0625), 0.0), (sw, -14.0), (cur_end, -14.0), (cur_end + 0.125, 0.0)])
+                    if placed_slots[-1].get("fade_out_beats", 0.0) <= 0.0 and cur_end > sw:
+                        vol_pts[prev_deck] = [(t, v) for t, v in vol_pts[prev_deck] if t < sw - 0.0625]
+                        vol_pts[prev_deck].extend([(sw, 0.85), (cur_end, 0.0)])
 
         for cut in hpf_cuts:
             c0 = start_b + float(cut["rel_start_beat"])
@@ -2719,6 +3121,19 @@ def set_build_als(
         _append_mid_carves(mid_pts[deck], start_b, end_b, slot_mid_spec)
         _append_send_throws(rev_pts[deck], start_b, slot_rev_throw)
         _append_send_throws(del_pts[deck], start_b, slot_del_throw)
+
+        low_mid_carve_db = slot.get("low_mid_carve_db")
+        if low_mid_carve_db is not None and idx > 0 and overlap_prev > 0:
+            lm_db = float(low_mid_carve_db)
+            if not math.isfinite(lm_db) or not -15.0 <= lm_db <= 0.0:
+                raise PocketError("low_mid_carve_db must be a finite number in [-15.0, 0.0]")
+            prev_deck_lm = placed_slots[-1]["deck"]
+            low_mid_pts[prev_deck_lm].extend([
+                (max(0.0, start_b - 0.0625), 0.0),
+                (start_b + min(2.0, 0.25 * overlap_prev), lm_db),
+                (cur_end, lm_db),
+                (cur_end + 0.125, 0.0),
+            ])
 
         slot_chroma = (
             read_chroma_profile(str(Path(slot["aural_path"]).expanduser().resolve()))
@@ -2740,6 +3155,8 @@ def set_build_als(
                 "native_bpm": native_bpm,
                 "gain_linear": gain_linear,
                 "overlap_from_prev": overlap_prev,
+                **({"gap_before_beats": gap_before_beats} if gap_before_beats > 0.0 else {}),
+                **({"low_mid_carve_db": float(low_mid_carve_db)} if low_mid_carve_db is not None else {}),
                 "swap_beats": swap_beats,
                 "swap_arr_beat": swap_arr_beat,
                 "fade_in_beats": fin_b,
@@ -2766,6 +3183,7 @@ def set_build_als(
                 ),
                 **({"free_time_unwarped": True} if slot.get("free_time_unwarped") else {}),
                 **({"studio_grid_locked": True} if studio_grid_lock and skip_aural_resnap else {}),
+                **({"sparse_intro_hold": sparse_intro_meta} if sparse_intro_meta is not None else {}),
             }
         )
         cur_end = end_b
@@ -2842,7 +3260,9 @@ def set_build_als(
                 )
 
             slot_fmt = a_clip.get("staging_audio_format", staging_audio_format)
-            dst_sample, media_entry = _stage_media_file(src_path, samples_dir, asset, slot_fmt)
+            dst_sample, media_entry = _stage_media_file(
+                src_path, samples_dir, asset, slot_fmt, staging_mode=staging_mode
+            )
             collected_media[dst_sample.name] = media_entry
 
             clip_el, aux_play_meta = _build_clip(
@@ -2956,6 +3376,8 @@ def set_build_als(
             _set_envelope_points(tr, targets[key]["vol"], vol_pts[key])
         if targets[key]["hp_freq"] and len(hp_pts[key]) > 0:
             _set_envelope_points(tr, targets[key]["hp_freq"], hp_pts[key])
+        if targets[key].get("low_mid_gain") and len(low_mid_pts[key]) > 1:
+            _set_envelope_points(tr, targets[key]["low_mid_gain"], low_mid_pts[key])
         if targets[key]["mid_gain"] and len(mid_pts[key]) > 1:
             _set_envelope_points(tr, targets[key]["mid_gain"], mid_pts[key])
         if targets[key]["hi_gain"] and len(hi_pts[key]) > 0:
@@ -2966,6 +3388,8 @@ def set_build_als(
             _set_envelope_points(tr, targets[key]["send_reverb"], rev_pts[key])
         if targets[key]["send_delay"] and len(del_pts[key]) > 1:
             _set_envelope_points(tr, targets[key]["send_delay"], del_pts[key])
+        if targets[key].get("mute") and mute_pulses[key]:
+            merge_bool_pulses(tr, targets[key]["mute"], mute_pulses[key], end_beat=cur_end)
 
     mt = root.find(".//MainTrack")
     if mt is not None:
@@ -2976,14 +3400,49 @@ def set_build_als(
             if tempo_target is not None:
                 _set_envelope_points(mt, tempo_target.attrib["Id"], validated_tempo_curve)
 
+    # Ensure LiveSet/NextPointeeId has >= 10000 headroom over all XML IDs so Live 12 never flags ID collisions.
+    max_any_id = 0
+    for el in root.iter():
+        raw_id = el.attrib.get("Id")
+        if raw_id is not None:
+            try:
+                iv = int(raw_id)
+                if iv > max_any_id:
+                    max_any_id = iv
+            except ValueError:
+                pass
+    live_set_el = root.find("LiveSet")
+    if live_set_el is not None:
+        np_el = live_set_el.find("NextPointeeId")
+        target_next_pid = max_any_id + 10000
+        if np_el is None:
+            np_el = ET.Element("NextPointeeId", {"Value": str(target_next_pid)})
+            live_set_el.insert(0, np_el)
+        else:
+            try:
+                cur_np = int(np_el.attrib.get("Value", "0"))
+            except ValueError:
+                cur_np = 0
+            np_el.attrib["Value"] = str(max(cur_np, target_next_pid))
+
     als_path = dest / f"{project_name}.als"
     xml_bytes = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8")
     with gzip.open(als_path, "wb") as gz:
         gz.write(xml_bytes)
 
     als_sha = sha256_file(als_path)
-    # Round-trip validation through Pocket's Thread inspector.
+    # Round-trip validation through Pocket's Thread inspector and Live 12 structural integrity gates.
     thread_map = inspect_set(str(als_path))
+    has_coupled_ramp = any(bool(s.get("coupled_ramp")) for s in slots)
+    als_integrity = validate_als_integrity(
+        str(als_path),
+        strict_devices=False,
+        check_tempo_drift=not (bool(mod_set) or bool(coupled_set) or has_coupled_ramp),
+    )
+    if not als_integrity["passed"]:
+        raise PocketError(
+            f"Generated .als failed structural integrity validation: {als_integrity['errors'][:3]}"
+        )
 
     def _instantaneous_bpm(b_q: float) -> float:
         if not validated_tempo_curve:
@@ -3204,6 +3663,7 @@ def set_build_als(
         "total_beats": cur_end,
         "sanitized_template_filerefs": sanitized_refs,
         "staging_audio_format": staging_audio_format,
+        "staging_mode": staging_mode,
         "allow_breakdown_collision": allow_breakdown_collision,
         "breakdown_collisions": all_collisions,
         "energy_diagnostics": energy_diagnostics,
@@ -3218,7 +3678,10 @@ def set_build_als(
         "thread_validation": {
             "verified": True,
             "track_count": len(thread_map.get("tracks", [])),
+            "als_integrity_passed": als_integrity["passed"],
+            "als_integrity_warning_count": als_integrity["warning_count"],
         },
+        "als_integrity": als_integrity,
     }
     manifest_bytes = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
     manifest_path = dest / "build_manifest.json"

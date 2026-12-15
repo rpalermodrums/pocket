@@ -26,6 +26,7 @@ readings visible instead of silently forcing one answer.
 | `score_bar1_beat1_parity`, `verify_kick_step0_lock` | yes | Scores quarter-note bar rotations (`q` in `0..3`) and checks low-band (`<= 140 Hz`) transient alignment at step 0 (`pocket.bar1-parity/v1`, `pocket.kick-step0-lock/v1`) |
 | `aural_cue_candidates` | yes | Ranks evolving groove-sustaining windows using Beat-1 energy gates, spectral novelty and optional harmonic fit (`pocket.aural-cue-candidates/v1`) |
 | `compute_beat_locked_warps`, `compute_zero_phase_grid_lock` | yes | Computes adaptive beat-locked warp markers and zero-phase Beat-1 drift diagnostics from AURAL evidence or local audio |
+| `analyze_grid_stability` | yes | Evaluates phrase-by-phrase beat-folded onset stability (`pocket.grid-stability/v1`) across any recording — reporting steady-BPM linear drift (`linear_drift_ms`, `implied_bpm`), mid-recording or outro offbeat/rubato breakdown shifts, Beat-2/Beat-4 mid-high (`800–5500 Hz`) backbeat vs. low-band sub-bloom phase divergence (`backbeat_sub_divergence`), and advisory `recommended_trim_beats` (`automatic_edit_authorized: false`) |
 
 None of these providers certifies musical beat one. Syncopated intros, pickup
 measures and metric modulations stay open hypotheses for a person to confirm.
@@ -66,7 +67,8 @@ Depending on the options you pass, `aural_enrich` adds:
 | Provider | Read only | What it compares |
 |---|---|---|
 | `aural_compare_editions` | yes | Compares two sibling `.aural` editions bar by bar or slice by slice (`score_measures`, `harmony_spans`, `fixed_seconds` or `explicit`) across chord symbols, split-register chroma, v2 spectral bands and optional melody masking (`pocket.aural-compare/v1`) |
-| `aural_harmonic_compatibility` | yes | Compares whole-recording chroma profiles between two `.aural` editions and classifies tonal-center relationships (`pocket.aural-harmonic-compatibility/v1`) |
+| `aural_harmonic_compatibility` | yes | Compares whole-recording chroma profiles between two `.aural` editions and classifies tonal-center relationships (`pocket.aural-harmonic-compatibility/v1`, safely returning `"atonal"` / `"neutral"` on unpitched percussion or noise material) |
+| `recommend_harmonic_pitch_shift` | yes | Ranks integer semitone shifts (`semitone_range`, with naturalness penalty for larger transpositions) aligning a pitched layer against a host chroma profile without authorizing automatic pitch edits |
 
 `aural_compare_editions` is useful whenever you are comparing two arrangements,
 two takes, a reharmonization against an original, or two mastering revisions
@@ -80,7 +82,8 @@ measures physical alignment and spectral masking directly from audio prints:
 
 | Provider | Read only | What it measures |
 |---|---|---|
-| `aural_layer_audit` | yes | Audits a host recording against a proposed overdub or layer for sub-sixteenth phase lock, chroma clash, `300–3500 Hz` midrange crowding, `< 125 Hz` low-end continuity and groove preservation |
+| `aural_layer_audit` | yes | Audits a host recording against a proposed overdub or layer (including independent `host_start_sec`, `layer_start_sec` and `duration_sec` offsets) for sub-sixteenth phase lock, chroma clash, `300–3500 Hz` midrange crowding (with `recommended_host_mid_duck_db`), `< 125 Hz` low-end continuity and groove preservation |
+| `measure_overlap_flams` | yes | Cross-correlates beat-folded percussive envelopes across two overlapping passages (`pocket.overlap-flams/v1`) to measure `flam_lag_ms`, half-bar Beat-1/Beat-3 displacement (`beat1_beat3_swap_risk`) and `300–3500 Hz` midrange transient collisions (`mid_snare_collision_flag`) |
 | `aural_handoff` | yes | Measures a scored transition cue against aligned master and individual source/deck prints (`pocket.handoff-band-envelope/v2`: `sub_kick` 32–170 Hz, `low_mid` 180–500 Hz, `vocal_lead` 1000–4000 Hz, `hi_hat_air` 4800–12000 Hz, steep `<= 150 Hz` kick-flam lag, energy-weighted vocal masking and optional A/B comparison against a second rendition) |
 | `aural_handoff_batch` | yes | Evaluates multiple scored cues in one manifest while hashing each physical audio print only once |
 

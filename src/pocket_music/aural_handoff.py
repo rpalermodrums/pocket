@@ -2526,6 +2526,9 @@ def aural_layer_audit(
     source_bpm: float | None = None,
     start_sec: float = 0.0,
     end_sec: float | None = None,
+    host_start_sec: float | None = None,
+    layer_start_sec: float | None = None,
+    duration_sec: float | None = None,
     max_lag_ms: float = 15.0,
     max_delta_bpm: float = 1.0,
     sub_sixteenth_beat_cap: float = 0.19,
@@ -2539,6 +2542,21 @@ def aural_layer_audit(
     bpm_f = _finite_float(bpm, "bpm", min_val=20.0, max_val=400.0) if bpm is not None else None
     source_bpm_f = _finite_float(source_bpm, "source_bpm", min_val=20.0, max_val=400.0) if source_bpm is not None else None
     start_f = _finite_float(start_sec, "start_sec", min_val=0.0)
+    host_start_f = (
+        _finite_float(host_start_sec, "host_start_sec", min_val=0.0)
+        if host_start_sec is not None
+        else start_f
+    )
+    layer_start_f = (
+        _finite_float(layer_start_sec, "layer_start_sec", min_val=0.0)
+        if layer_start_sec is not None
+        else (0.0 if host_start_sec is not None else start_f)
+    )
+    dur_f = (
+        _finite_float(duration_sec, "duration_sec", min_val=0.5)
+        if duration_sec is not None
+        else None
+    )
     end_f = (
         _finite_float(end_sec, "end_sec", min_val=start_f, exclusive_min=True)
         if end_sec is not None
@@ -2581,15 +2599,23 @@ def aural_layer_audit(
             sr = host_sr
             if sr <= 7000:
                 raise PocketError(f"Audio sample_rate ({sr} Hz) is below 300-3500 Hz audit Nyquist limit")
-            common_frames = min(int(host_af.frames), int(layer_af.frames))
-            f0 = round(start_f * sr)
-            f1 = common_frames if end_f is None else min(common_frames, round(end_f * sr))
+            f0_host = round(host_start_f * sr)
+            f0_layer = round(layer_start_f * sr)
+            host_avail = int(host_af.frames) - f0_host
+            layer_avail = int(layer_af.frames) - f0_layer
+            avail = min(host_avail, layer_avail)
+            if dur_f is not None:
+                req_frames = round(dur_f * sr)
+                length = min(avail, req_frames)
+            elif end_f is not None and host_start_sec is None and layer_start_sec is None:
+                length = min(avail, round(end_f * sr) - f0_host)
+            else:
+                length = avail
             min_frames = max(256, round(0.5 * sr))
-            if f0 < 0 or f1 <= f0 or (f1 - f0) < min_frames:
+            if f0_host < 0 or f0_layer < 0 or length < min_frames:
                 raise PocketError("Host and layer lack sufficient overlapping audio frames (>= 0.5 s required)")
-            length = f1 - f0
-            host_af.seek(f0)
-            layer_af.seek(f0)
+            host_af.seek(f0_host)
+            layer_af.seek(f0_layer)
             host_pcm = host_af.read(length, dtype="float64", always_2d=True)
             layer_pcm = layer_af.read(length, dtype="float64", always_2d=True)
             if (
@@ -2606,8 +2632,12 @@ def aural_layer_audit(
 
     host_m = np.mean(host_pcm, axis=1)
     layer_m = np.mean(layer_pcm, axis=1)
-    actual_start = round(f0 / float(sr), 4)
-    actual_end = round(f1 / float(sr), 4)
+    host_actual_start = round(f0_host / float(sr), 4)
+    host_actual_end = round((f0_host + length) / float(sr), 4)
+    layer_actual_start = round(f0_layer / float(sr), 4)
+    layer_actual_end = round((f0_layer + length) / float(sr), 4)
+    actual_start = host_actual_start
+    actual_end = host_actual_end
 
     # 1. Sub-sixteenth (< 0.19 beat) phase lock & independent tempo match over 5 ms positive-flux ODF.
     hop_frames = max(1, round(sr * 0.005))
@@ -2685,8 +2715,8 @@ def aural_layer_audit(
         phase_locked = bool(grid_aligned and (tempo_matched is not False))
 
     # 2. Stem-vs-layer chroma clash gated by tonal salience on both spans.
-    host_chroma = compute_audio_span_chroma(str(host_p), start_sec=actual_start, end_sec=actual_end)
-    layer_chroma = compute_audio_span_chroma(str(layer_p), start_sec=actual_start, end_sec=actual_end)
+    host_chroma = compute_audio_span_chroma(str(host_p), start_sec=host_actual_start, end_sec=host_actual_end)
+    layer_chroma = compute_audio_span_chroma(str(layer_p), start_sec=layer_actual_start, end_sec=layer_actual_end)
     dissonance = assess_chroma_dissonance(
         host_chroma["pitch_class_profile"],
         layer_chroma["pitch_class_profile"],
@@ -2897,6 +2927,13 @@ def aural_layer_audit(
         )
     )
 
+    recommended_host_mid_duck_db = 0.0
+    if mid_crowding_db is not None and mid_crowding_db > 2.5:
+        recommended_host_mid_duck_db = round(
+            max(-3.5, min(-2.0, -(0.65 * (mid_crowding_db - 2.0) + 1.8))),
+            2,
+        )
+
     return {
         "schema": _LAYER_AUDIT_SCHEMA,
         "method": _LAYER_AUDIT_SCHEMA,
@@ -2906,6 +2943,8 @@ def aural_layer_audit(
         "layer_sha256": layer_sha256,
         "sample_rate": sr,
         "analyzed_span_sec": [actual_start, actual_end],
+        "host_span_sec": [host_actual_start, host_actual_end],
+        "layer_span_sec": [layer_actual_start, layer_actual_end],
         "reference_bpm": round(ref_bpm, 3),
         "host_bpm": host_bpm,
         "layer_bpm": layer_bpm,
@@ -2930,6 +2969,7 @@ def aural_layer_audit(
         "combined_mid_dbfs": combined_mid_dbfs,
         "mid_crowding_db": mid_crowding_db,
         "mid_crowded": mid_crowded,
+        "recommended_host_mid_duck_db": recommended_host_mid_duck_db,
         "host_sub_dbfs": host_sub_dbfs,
         "layer_sub_dbfs": layer_sub_dbfs,
         "combined_sub_dbfs": combined_sub_dbfs,
@@ -2989,4 +3029,592 @@ def aural_layer_audit(
             "Physical layer audit metrics never authorize automatic edits or certify musical quality; "
             "record attributed human listening verdicts separately."
         ),
+    }
+
+
+GRID_STABILITY_SCHEMA = "pocket.grid-stability/v1"
+OVERLAP_FLAM_SCHEMA = "pocket.overlap-flams/v1"
+
+
+def _zero_phase_beat_folded_phase_ms(
+    mono: np.ndarray,
+    sr: int,
+    bpm: float,
+    *,
+    low_band: bool = False,
+    bins_per_beat: int = 240,
+) -> tuple[float, float]:
+    """Compute circular beat-folded onset peak phase in ms in [-beat_ms/2, +beat_ms/2] and peak contrast."""
+    if len(mono) < max(256, round(0.5 * sr)):
+        return 0.0, 0.0
+    sig = mono.astype(np.float64, copy=False)
+    if low_band:
+        nyq = 0.5 * sr
+        hi = min(160.0, nyq * 0.85)
+        lo = min(28.0, hi * 0.4)
+        sos = butter(4, [lo, hi], btype="bandpass", fs=sr, output="sos")
+        if len(sig) > 32:
+            sig = sosfiltfilt(sos, sig)
+    hop = max(1, round(sr * 0.002))  # 2 ms hop
+    n_hops = len(sig) // hop
+    if n_hops < 16:
+        return 0.0, 0.0
+    blk = sig[: n_hops * hop].reshape(n_hops, hop)
+    rms = np.sqrt(np.mean(blk * blk, axis=1) + 1e-18)
+    odf = np.maximum(0.0, np.diff(rms, prepend=rms[0]))
+    if float(np.max(odf)) <= 1e-9:
+        return 0.0, 0.0
+
+    spb = 60.0 / float(bpm)
+    beat_ms = spb * 1000.0
+    times = (np.arange(n_hops, dtype=np.float64) * hop) / float(sr)
+    frac = (times / spb) % 1.0
+    idx = np.clip((frac * bins_per_beat).astype(int), 0, bins_per_beat - 1)
+    hist = np.bincount(idx, weights=odf, minlength=bins_per_beat).astype(np.float64)
+    # Light circular smoothing (~4 ms width) to stabilize sub-bin onset peaks.
+    smooth = gaussian_filter1d(hist, sigma=max(1.0, bins_per_beat * 0.006), mode="wrap")
+    mean_v = float(np.mean(smooth))
+    max_v = float(np.max(smooth))
+    contrast = (max_v / (mean_v + 1e-12)) if mean_v > 0 else 0.0
+    peak_bin = int(np.argmax(smooth))
+    phase_beats = peak_bin / float(bins_per_beat)
+    if phase_beats > 0.5:
+        phase_beats -= 1.0
+    return phase_beats * beat_ms, contrast
+
+
+def _zero_phase_backbeat_phase_ms(
+    mono: np.ndarray,
+    sr: int,
+    bpm: float,
+    *,
+    bins_per_beat: int = 240,
+) -> tuple[float, float]:
+    """Compute circular 800-5500 Hz Beat-2/Beat-4 backbeat transient phase in ms and peak contrast."""
+    if len(mono) < max(256, round(0.5 * sr)):
+        return 0.0, 0.0
+    sig = mono.astype(np.float64, copy=False)
+    nyq = 0.5 * sr
+    hi = min(5500.0, nyq * 0.85)
+    lo = min(800.0, hi * 0.4)
+    if hi <= lo + 10.0:
+        return 0.0, 0.0
+    sos = butter(4, [lo, hi], btype="bandpass", fs=sr, output="sos")
+    if len(sig) > 32:
+        sig = sosfiltfilt(sos, sig)
+    hop = max(1, round(sr * 0.002))
+    n_hops = len(sig) // hop
+    if n_hops < 16:
+        return 0.0, 0.0
+    blk = sig[: n_hops * hop].reshape(n_hops, hop)
+    rms = np.sqrt(np.mean(blk * blk, axis=1) + 1e-18)
+    odf = np.maximum(0.0, np.diff(rms, prepend=rms[0]))
+    if float(np.max(odf)) <= 1e-9:
+        return 0.0, 0.0
+
+    spb = 60.0 / float(bpm)
+    beat_ms = spb * 1000.0
+    total_bins = 2 * bins_per_beat
+    times = (np.arange(n_hops, dtype=np.float64) * hop) / float(sr)
+    frac_2b = (times / spb) % 2.0
+    idx = np.clip((frac_2b * bins_per_beat).astype(int), 0, total_bins - 1)
+    hist = np.bincount(idx, weights=odf, minlength=total_bins).astype(np.float64)
+    smooth = gaussian_filter1d(hist, sigma=max(1.0, bins_per_beat * 0.006), mode="wrap")
+    half_b = bins_per_beat // 2
+    bb_win = smooth[half_b : half_b + bins_per_beat]
+    mean_v = float(np.mean(bb_win))
+    max_v = float(np.max(bb_win))
+    contrast = (max_v / (mean_v + 1e-12)) if mean_v > 0 else 0.0
+    peak_idx = int(np.argmax(bb_win))
+    phase_beats = (peak_idx - half_b) / float(bins_per_beat)
+    return phase_beats * beat_ms, contrast
+
+
+def _wrap_phase_delta_ms(delta_ms: float, beat_ms: float) -> float:
+    half = 0.5 * beat_ms
+    return ((delta_ms + half) % beat_ms) - half
+
+
+def analyze_grid_stability(
+    audio_path: str,
+    bpm: float,
+    origin_sec: float,
+    duration_beats: float,
+    *,
+    step_beats: float = 32.0,
+    window_beats: float = 16.0,
+    drift_warn_ms: float = 25.0,
+    breakdown_jump_ms: float = 60.0,
+    backbeat_divergence_ms: float = 60.0,
+) -> dict:
+    """Measure zero-phase beat-folded onset stability at every phrase from entry to exit.
+
+    Genre-agnostic diagnostic that catches:
+      1. Constant steady phase offsets (e.g. -40 ms early grids),
+      2. Linear BPM drift (out_ms - in_ms) across long tracks,
+      3. Mid-track or outro offbeat/half-beat breakdown shifts (emitting recommended_trim_beats),
+      4. Macro Bar-1 off-kick anchors relative to crisp track start transients.
+
+    Strictly read-only and evidence-only; never mutates audio or warp markers.
+    """
+    src = _existing_audio_path(audio_path, "audio")
+    bpm_f = _finite_float(bpm, "bpm", min_val=20.0, max_val=400.0)
+    origin_f = _finite_float(origin_sec, "origin_sec", min_val=0.0)
+    dur_b = _finite_float(duration_beats, "duration_beats", min_val=4.0)
+    step_b = _finite_float(step_beats, "step_beats", min_val=4.0)
+    win_b = _finite_float(window_beats, "window_beats", min_val=4.0)
+    drift_w = _finite_float(drift_warn_ms, "drift_warn_ms", min_val=1.0)
+    jump_w = _finite_float(breakdown_jump_ms, "breakdown_jump_ms", min_val=5.0)
+    bb_div_w = _finite_float(backbeat_divergence_ms, "backbeat_divergence_ms", min_val=10.0)
+
+    digest = sha256_file(src)
+    spb = 60.0 / bpm_f
+    beat_ms = spb * 1000.0
+
+    with sf.SoundFile(str(src)) as af:
+        sr = int(af.samplerate)
+        total_dur_s = float(af.frames) / float(sr)
+
+        # Macro Bar-1 crisp-start check on first 8 seconds from file start.
+        head_frames = min(int(af.frames), round(min(8.0, total_dur_s) * sr))
+        af.seek(0)
+        head_pcm = af.read(head_frames, dtype="float64", always_2d=True)
+        head_m = np.mean(head_pcm, axis=1) if len(head_pcm) else np.zeros(0, dtype=np.float64)
+
+        first_transient_sec: float | None = None
+        if len(head_m) >= max(64, round(0.05 * sr)):
+            blk_f = max(1, round(sr * 0.005))
+            nb_h = len(head_m) // blk_f
+            env_h = np.sqrt(np.mean(head_m[: nb_h * blk_f].reshape(nb_h, blk_f) ** 2, axis=1) + 1e-18)
+            pk_h = float(np.max(env_h))
+            if pk_h > 1e-4:
+                hits = np.where(env_h >= 0.15 * pk_h)[0]
+                if len(hits) > 0:
+                    first_transient_sec = round(float(hits[0] * blk_f) / float(sr), 4)
+
+        # Build phrase-aligned segment starts from 0 up to duration_beats, always covering final window.
+        starts_b: list[float] = []
+        b = 0.0
+        while b + win_b <= dur_b + 1e-6:
+            starts_b.append(b)
+            b += step_b
+        last_start = max(0.0, dur_b - win_b)
+        if not starts_b or (last_start - starts_b[-1]) >= 2.0:
+            starts_b.append(last_start)
+
+        segments: list[dict] = []
+        for sb in starts_b:
+            eb = min(dur_b, sb + win_b)
+            s_sec = origin_f + sb * spb
+            e_sec = origin_f + eb * spb
+            if s_sec >= total_dur_s - 0.5:
+                break
+            f0 = max(0, round(s_sec * sr))
+            f1 = min(int(af.frames), round(e_sec * sr))
+            if f1 - f0 < round(0.5 * sr):
+                continue
+            af.seek(f0)
+            seg_pcm = af.read(f1 - f0, dtype="float64", always_2d=True)
+            mono = np.mean(seg_pcm, axis=1)
+            seg_rms_db = 20.0 * math.log10(max(math.sqrt(float(np.mean(mono * mono))), 1e-12))
+            low_ph, low_c = _zero_phase_beat_folded_phase_ms(mono, sr, bpm_f, low_band=True)
+            full_ph, full_c = _zero_phase_beat_folded_phase_ms(mono, sr, bpm_f, low_band=False)
+            bb_ph, bb_c = _zero_phase_backbeat_phase_ms(mono, sr, bpm_f)
+            # Prefer low-band when it has clear percussive pulse; fall back to full-band on melodic/hat grooves.
+            use_low = low_c >= 2.2
+            chosen_ph = low_ph if use_low else full_ph
+            chosen_c = low_c if use_low else full_c
+            segments.append({
+                "beat_start": round(sb, 3),
+                "beat_end": round(eb, 3),
+                "source_start_sec": round(s_sec, 4),
+                "source_end_sec": round(min(e_sec, total_dur_s), 4),
+                "rms_dbfs": round(seg_rms_db, 2),
+                "low_phase_ms": round(low_ph, 2),
+                "low_contrast": round(low_c, 3),
+                "full_phase_ms": round(full_ph, 2),
+                "full_contrast": round(full_c, 3),
+                "backbeat_phase_ms": round(bb_ph, 2),
+                "backbeat_contrast": round(bb_c, 3),
+                "phase_ms": round(chosen_ph, 2),
+                "contrast": round(chosen_c, 3),
+                "basis": "low_band" if use_low else "full_band",
+                "active": bool(seg_rms_db > -45.0 and chosen_c >= 1.6),
+            })
+
+    active = [s for s in segments if s["active"]]
+    if active:
+        # Compute circular median via unit-circle mean + wrapped residuals.
+        angles = np.array([2.0 * math.pi * (s["phase_ms"] / beat_ms) for s in active], dtype=np.float64)
+        mean_ang = math.atan2(float(np.mean(np.sin(angles))), float(np.mean(np.cos(angles))))
+        ref_ms = (mean_ang / (2.0 * math.pi)) * beat_ms
+        wrapped_vals = [ref_ms + _wrap_phase_delta_ms(s["phase_ms"] - ref_ms, beat_ms) for s in active]
+        median_offset_ms = float(np.median(wrapped_vals))
+    else:
+        median_offset_ms = 0.0
+
+    # Detect breakdown / offbeat shift segments (e.g. outro half-beat breakdown shifts).
+    breakdown_warnings: list[dict] = []
+    stable_segments: list[tuple[float, float]] = []
+    for s in active:
+        dev = _wrap_phase_delta_ms(s["phase_ms"] - median_offset_ms, beat_ms)
+        s["deviation_from_median_ms"] = round(dev, 2)
+        if abs(dev) >= jump_w:
+            breakdown_warnings.append({
+                "beat_start": s["beat_start"],
+                "beat_end": s["beat_end"],
+                "phase_ms": s["phase_ms"],
+                "deviation_from_median_ms": round(dev, 2),
+                "is_outro_segment": bool(s["beat_end"] >= dur_b - step_b * 0.5),
+            })
+        else:
+            stable_segments.append((0.5 * (s["beat_start"] + s["beat_end"]), median_offset_ms + dev))
+
+    # Unwrapped linear BPM drift regression across non-breakdown active segments.
+    linear_drift_ms = 0.0
+    implied_bpm = bpm_f
+    if len(stable_segments) >= 2:
+        # Unwrap consecutive phase points to measure smooth linear drift cleanly.
+        xs = np.array([p[0] for p in stable_segments], dtype=np.float64)
+        ys_raw = [p[1] for p in stable_segments]
+        ys = [ys_raw[0]]
+        for val in ys_raw[1:]:
+            ys.append(ys[-1] + _wrap_phase_delta_ms(val - ys[-1], beat_ms))
+        ys_arr = np.array(ys, dtype=np.float64)
+        slope_ms_per_beat = float(np.polyfit(xs, ys_arr, 1)[0])
+        linear_drift_ms = slope_ms_per_beat * (float(xs[-1]) - float(xs[0]))
+        # Positive slope means events arrive later relative to nominal grid -> actual tempo is slightly slower.
+        actual_spb = spb + (slope_ms_per_beat / 1000.0)
+        if actual_spb > 0.05:
+            implied_bpm = 60.0 / actual_spb
+
+    drift_warning = abs(linear_drift_ms) >= drift_w
+    recommended_trim_beats: float | None = None
+    outro_jumps = [w for w in breakdown_warnings if w["is_outro_segment"]]
+    if outro_jumps:
+        earliest_outro = min(w["beat_start"] for w in outro_jumps)
+        if earliest_outro >= 16.0:
+            recommended_trim_beats = round(earliest_outro, 3)
+
+    macro_bar1_hint: dict | None = None
+    if first_transient_sec is not None and origin_f >= first_transient_sec:
+        beats_from_first = (origin_f - first_transient_sec) / spb
+        frac_beat = beats_from_first - round(beats_from_first)
+        if abs(frac_beat) >= 0.15 and beats_from_first <= 16.0:
+            macro_bar1_hint = {
+                "first_transient_sec": first_transient_sec,
+                "origin_sec": round(origin_f, 4),
+                "beats_from_first_transient": round(beats_from_first, 3),
+                "fractional_beat_offset": round(frac_beat, 3),
+                "flag": True,
+                "note": "origin_sec sits at a non-integer beat offset from the crisp track start; verify Bar-1 Beat-1 downbeat.",
+            }
+
+    # Cross-check Beat-2/Beat-4 mid-high backbeat transients (800-5500 Hz) against low-band sub peak
+    # to surface sub-bloom lag (e.g. +60..+140 ms sub swell after crisp percussive Beat-1/backbeat hits).
+    both_active = [
+        s for s in segments
+        if s["rms_dbfs"] > -45.0 and s["low_contrast"] >= 2.0 and s["backbeat_contrast"] >= 2.0
+    ]
+    if both_active:
+        def _circ_med_ms(vals: list[float]) -> float:
+            ang = np.array([2.0 * math.pi * (v / beat_ms) for v in vals], dtype=np.float64)
+            m_ang = math.atan2(float(np.mean(np.sin(ang))), float(np.mean(np.cos(ang))))
+            ref = (m_ang / (2.0 * math.pi)) * beat_ms
+            return float(np.median([ref + _wrap_phase_delta_ms(v - ref, beat_ms) for v in vals]))
+
+        bb_med_ms = _circ_med_ms([s["backbeat_phase_ms"] for s in both_active])
+        low_med_ms = _circ_med_ms([s["low_phase_ms"] for s in both_active])
+        div_ms = _wrap_phase_delta_ms(low_med_ms - bb_med_ms, beat_ms)
+        med_bb_c = float(np.median([s["backbeat_contrast"] for s in both_active]))
+        med_low_c = float(np.median([s["low_contrast"] for s in both_active]))
+        div_flag = bool(abs(div_ms) >= bb_div_w)
+        backbeat_sub_divergence = {
+            "flag": div_flag,
+            "backbeat_phase_ms": round(bb_med_ms, 2),
+            "low_phase_ms": round(low_med_ms, 2),
+            "divergence_ms": round(div_ms, 2),
+            "median_backbeat_contrast": round(med_bb_c, 3),
+            "median_low_contrast": round(med_low_c, 3),
+            "segments_compared": len(both_active),
+            "threshold_ms": round(bb_div_w, 2),
+            "note": (
+                "Low-band sub peak diverges >= threshold from Beat-2/4 mid-high backbeat transients; "
+                "verify whether sub-bass blooms behind the percussive grid before locking warps."
+                if div_flag
+                else "Low-band and Beat-2/4 mid-high backbeat transients align within threshold."
+            ),
+        }
+    else:
+        backbeat_sub_divergence = {
+            "flag": False,
+            "backbeat_phase_ms": None,
+            "low_phase_ms": None,
+            "divergence_ms": None,
+            "median_backbeat_contrast": 0.0,
+            "median_low_contrast": 0.0,
+            "segments_compared": 0,
+            "threshold_ms": round(bb_div_w, 2),
+            "note": "Insufficient simultaneous low-band and Beat-2/4 backbeat contrast to compare.",
+        }
+
+    return {
+        "schema": GRID_STABILITY_SCHEMA,
+        "audio_path": str(src),
+        "audio_sha256": digest,
+        "sample_rate": sr,
+        "declared_bpm": bpm_f,
+        "origin_sec": round(origin_f, 4),
+        "duration_beats": dur_b,
+        "median_offset_ms": round(median_offset_ms, 2),
+        "linear_drift_ms": round(linear_drift_ms, 2),
+        "implied_bpm": round(implied_bpm, 4),
+        "drift_warning": drift_warning,
+        "breakdown_shift_warnings": breakdown_warnings,
+        "recommended_trim_beats": recommended_trim_beats,
+        "macro_bar1_hint": macro_bar1_hint,
+        "backbeat_sub_divergence": backbeat_sub_divergence,
+        "segment_count": len(segments),
+        "active_segment_count": len(active),
+        "segments": segments,
+        "automatic_edit_authorized": False,
+        "read_only": True,
+        "verdict_policy": "Grid stability metrics are measured evidence only; never authorize automatic warp or trim edits.",
+    }
+
+
+def _bar_folded_onset_envelope(
+    audio_path: Path,
+    start_sec: float,
+    dur_sec: float,
+    native_bpm: float,
+    *,
+    bins_per_bar: int = 960,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """Build 4-beat bar-folded percussive+full and mid-snare (500-3500 Hz) onset profiles."""
+    with sf.SoundFile(str(audio_path)) as af:
+        sr = int(af.samplerate)
+        f0 = max(0, round(start_sec * sr))
+        f1 = min(int(af.frames), round((start_sec + dur_sec) * sr))
+        if f1 - f0 < max(256, round(0.5 * sr)):
+            z = np.zeros(bins_per_bar, dtype=np.float64)
+            return z, z, -120.0, -120.0
+        af.seek(f0)
+        pcm = af.read(f1 - f0, dtype="float64", always_2d=True)
+    mono = np.mean(pcm, axis=1)
+    rms_db = 20.0 * math.log10(max(math.sqrt(float(np.mean(mono * mono))), 1e-12))
+
+    # Combine low-band (<= 160 Hz) and full-band positive flux so both 4/4 kicks and broken-beat snares lock.
+    nyq = 0.5 * sr
+    sos_low = butter(4, [min(28.0, nyq * 0.2), min(160.0, nyq * 0.85)], btype="bandpass", fs=sr, output="sos")
+    low_m = sosfiltfilt(sos_low, mono) if len(mono) > 32 else mono
+    mid_lo = min(500.0, nyq * 0.35)
+    mid_hi = min(3500.0, nyq * 0.85)
+    if mid_hi > mid_lo * 1.2 and len(mono) > 32:
+        sos_mid = butter(4, [mid_lo, mid_hi], btype="bandpass", fs=sr, output="sos")
+        mid_m = sosfiltfilt(sos_mid, mono)
+    else:
+        mid_m = mono
+    mid_rms_db = 20.0 * math.log10(max(math.sqrt(float(np.mean(mid_m * mid_m))), 1e-12))
+    w10 = max(1, round(sr * 0.010))
+    n10 = len(mid_m) // w10
+    if n10 >= 8:
+        b10 = mid_m[: n10 * w10].reshape(n10, w10)
+        r10 = np.sqrt(np.mean(b10 * b10, axis=1) + 1e-18)
+        mid_p90_db = 20.0 * math.log10(max(float(np.percentile(r10, 99.0)), 1e-12))
+    else:
+        mid_p90_db = mid_rms_db
+
+    hop = max(1, round(sr * 0.002))
+    n_hops = len(mono) // hop
+    if n_hops < 16:
+        z = np.zeros(bins_per_bar, dtype=np.float64)
+        return z, z, rms_db, mid_rms_db
+    blk_f = mono[: n_hops * hop].reshape(n_hops, hop)
+    blk_l = low_m[: n_hops * hop].reshape(n_hops, hop)
+    blk_mid = mid_m[: n_hops * hop].reshape(n_hops, hop)
+    rms_f = np.sqrt(np.mean(blk_f * blk_f, axis=1) + 1e-18)
+    rms_l = np.sqrt(np.mean(blk_l * blk_l, axis=1) + 1e-18)
+    rms_mid = np.sqrt(np.mean(blk_mid * blk_mid, axis=1) + 1e-18)
+    odf_f = np.maximum(0.0, np.diff(rms_f, prepend=rms_f[0]))
+    odf_l = np.maximum(0.0, np.diff(rms_l, prepend=rms_l[0]))
+    odf_mid = np.maximum(0.0, np.diff(rms_mid, prepend=rms_mid[0]))
+    if float(np.max(odf_f)) > 1e-9:
+        odf_f = odf_f / float(np.max(odf_f))
+    if float(np.max(odf_l)) > 1e-9:
+        odf_l = odf_l / float(np.max(odf_l))
+    if float(np.max(odf_mid)) > 1e-9:
+        odf_mid = odf_mid / float(np.max(odf_mid))
+    odf = 0.55 * odf_l + 0.45 * odf_f
+
+    bar_sec = 4.0 * (60.0 / float(native_bpm))
+    times = (np.arange(n_hops, dtype=np.float64) * hop) / float(sr)
+    frac = (times / bar_sec) % 1.0
+    idx = np.clip((frac * bins_per_bar).astype(int), 0, bins_per_bar - 1)
+    hist = np.bincount(idx, weights=odf, minlength=bins_per_bar).astype(np.float64)
+    hist_mid = np.bincount(idx, weights=odf_mid, minlength=bins_per_bar).astype(np.float64)
+    sigma = max(1.0, bins_per_bar * 0.002)
+    return (
+        gaussian_filter1d(hist, sigma=sigma, mode="wrap"),
+        gaussian_filter1d(hist_mid, sigma=sigma, mode="wrap"),
+        rms_db,
+        mid_p90_db,
+    )
+
+
+def measure_overlap_flams(
+    slots: list[dict],
+    *,
+    flam_threshold_ms: float = 18.0,
+    minor_offset_ms: float = 10.0,
+    max_search_ms: float = 120.0,
+    default_bpm: float = 124.0,
+) -> dict:
+    """Measure direct Track-A-outro vs Track-B-intro beat-folded onset cross-correlation across overlaps.
+
+    Genre-agnostic: works on 4/4 techno, broken-beat UK bass, electro, and jungle without assuming
+    straight step-0 kicks. Emits evidence-only lag measurements and never auto-edits slot timing.
+    """
+    if not isinstance(slots, list) or len(slots) < 2:
+        raise PocketError("measure_overlap_flams requires a list of at least 2 slot dicts")
+    flam_thr = _finite_float(flam_threshold_ms, "flam_threshold_ms", min_val=1.0)
+    minor_thr = _finite_float(minor_offset_ms, "minor_offset_ms", min_val=0.5)
+    search_ms = _finite_float(max_search_ms, "max_search_ms", min_val=5.0, max_val=250.0)
+    def_bpm = _finite_float(default_bpm, "default_bpm", min_val=20.0, max_val=400.0)
+
+    bins_per_bar = 960
+    overlaps: list[dict] = []
+    for idx in range(len(slots) - 1):
+        sa = slots[idx]
+        sb = slots[idx + 1]
+        if not isinstance(sa, dict) or not isinstance(sb, dict):
+            raise PocketError("Each slot entry must be a dict")
+        ov_beats = float(sb.get("overlap_from_prev", 0.0) or 0.0)
+        if ov_beats <= 0.0:
+            continue
+
+        pa = _existing_audio_path(str(sa.get("source_path") or ""), f"slot[{idx}].source_path")
+        pb = _existing_audio_path(str(sb.get("source_path") or ""), f"slot[{idx + 1}].source_path")
+        bpm_a = float(sa.get("native_bpm") or def_bpm)
+        bpm_b = float(sb.get("native_bpm") or def_bpm)
+        ov_bpm = float(sb.get("arr_bpm") or sb.get("overlap_bpm") or bpm_b)
+
+        dur_a_b = float(sa.get("duration_beats") or 32.0)
+        src_start_a = float(sa.get("source_start_sec", 0.0) or 0.0)
+        src_start_b = float(sb.get("source_start_sec", 0.0) or 0.0)
+
+        outro_start_b = max(0.0, dur_a_b - ov_beats)
+        outro_sec_a = src_start_a + outro_start_b * (60.0 / bpm_a)
+        dur_sec_a = ov_beats * (60.0 / bpm_a)
+        dur_sec_b = ov_beats * (60.0 / bpm_b)
+
+        env_a, mid_a, rms_a, mid_rms_a = _bar_folded_onset_envelope(
+            pa, outro_sec_a, dur_sec_a, bpm_a, bins_per_bar=bins_per_bar
+        )
+        env_b, mid_b, rms_b, mid_rms_b = _bar_folded_onset_envelope(
+            pb, src_start_b, dur_sec_b, bpm_b, bins_per_bar=bins_per_bar
+        )
+
+        bar_ms = 4.0 * (60000.0 / ov_bpm)
+        ms_per_bin = bar_ms / float(bins_per_bar)
+        max_shift_bins = max(1, min(bins_per_bar // 4, round(search_ms / ms_per_bin)))
+
+        ea = env_a - float(np.mean(env_a))
+        eb = env_b - float(np.mean(env_b))
+        na = float(np.linalg.norm(ea))
+        nb = float(np.linalg.norm(eb))
+        half_bar_swap_corr = 0.0
+        beat1_beat3_swap_risk = False
+        if na <= 1e-12 or nb <= 1e-12:
+            best_lag_ms = 0.0
+            best_corr = 0.0
+            zero_corr = 0.0
+            severity = "insufficient_signal"
+        else:
+            ea_n = ea / na
+            eb_n = eb / nb
+            zero_corr = float(np.dot(ea_n, eb_n))
+            best_corr = zero_corr
+            best_sh = 0
+            # Positive shift means env_b arrives LATER than env_a by +sh bins -> shift B earlier (-lag_ms).
+            for sh in range(-max_shift_bins, max_shift_bins + 1):
+                c = float(np.dot(ea_n, np.roll(eb_n, -sh)))
+                if c > best_corr:
+                    best_corr = c
+                    best_sh = sh
+            best_lag_ms = round(best_sh * ms_per_bin, 2)
+            # Check half-bar (Beat 1 <-> Beat 3, +/- 2 beats = bins_per_bar // 2) correlation vs aligned best_corr.
+            half_bins = bins_per_bar // 2
+            half_bar_swap_corr = max(
+                float(np.dot(ea_n, np.roll(eb_n, -(half_bins + d))))
+                for d in range(-max(1, round(15.0 / ms_per_bin)), max(1, round(15.0 / ms_per_bin)) + 1)
+            )
+            beat1_beat3_swap_risk = bool(
+                half_bar_swap_corr > max(zero_corr, best_corr) + 0.08
+                and half_bar_swap_corr >= 0.25
+            )
+            corr_gain = best_corr - zero_corr
+            if corr_gain < 0.04 and best_corr < 0.25:
+                severity = "weak_correlation"
+            elif abs(best_lag_ms) >= flam_thr:
+                severity = "flam_risk"
+            elif abs(best_lag_ms) >= minor_thr:
+                severity = "minor_offset"
+            else:
+                severity = "locked"
+
+        # Mid-range snare/clap transient competition check (500-3500 Hz).
+        ma_c = mid_a - float(np.mean(mid_a))
+        mb_c = mid_b - float(np.mean(mid_b))
+        n_ma = float(np.linalg.norm(ma_c))
+        n_mb = float(np.linalg.norm(mb_c))
+        mid_zero_corr = float(np.dot(ma_c / n_ma, mb_c / n_mb)) if (n_ma > 1e-12 and n_mb > 1e-12) else 0.0
+        mid_contrast_a = float(np.max(mid_a) / (float(np.mean(mid_a)) + 1e-12)) if float(np.mean(mid_a)) > 0 else 0.0
+        mid_contrast_b = float(np.max(mid_b) / (float(np.mean(mid_b)) + 1e-12)) if float(np.mean(mid_b)) > 0 else 0.0
+        # Both decks carry crisp mid-range snare/clap hits that do NOT lock together -> competing snares!
+        mid_snare_collision = bool(
+            mid_rms_a >= -30.0
+            and mid_rms_b >= -30.0
+            and mid_contrast_a >= 2.2
+            and mid_contrast_b >= 2.2
+            and mid_zero_corr < 0.35
+        )
+
+        overlaps.append({
+            "transition_id": f"T{idx + 1:02d}",
+            "outgoing_index": idx,
+            "incoming_index": idx + 1,
+            "outgoing_label": sa.get("label") or pa.name,
+            "incoming_label": sb.get("label") or pb.name,
+            "overlap_beats": ov_beats,
+            "overlap_bpm": round(ov_bpm, 3),
+            "outgoing_rms_dbfs": round(rms_a, 2),
+            "incoming_rms_dbfs": round(rms_b, 2),
+            "flam_lag_ms": best_lag_ms,
+            "zero_lag_corr": round(zero_corr, 4),
+            "cross_corr_peak": round(best_corr, 4),
+            "corr_gain": round(best_corr - zero_corr, 4),
+            "half_bar_swap_corr": round(half_bar_swap_corr, 4),
+            "beat1_beat3_swap_risk": beat1_beat3_swap_risk,
+            "outgoing_mid_snare_dbfs": round(mid_rms_a, 2),
+            "incoming_mid_snare_dbfs": round(mid_rms_b, 2),
+            "mid_snare_zero_corr": round(mid_zero_corr, 4),
+            "mid_snare_collision_flag": mid_snare_collision,
+            "severity": severity,
+            "suggested_incoming_origin_delta_ms": round(best_lag_ms, 2) if severity in ("flam_risk", "minor_offset") else 0.0,
+        })
+
+    return {
+        "schema": OVERLAP_FLAM_SCHEMA,
+        "overlap_count": len(overlaps),
+        "flam_risk_count": sum(1 for o in overlaps if o["severity"] == "flam_risk"),
+        "minor_offset_count": sum(1 for o in overlaps if o["severity"] == "minor_offset"),
+        "locked_count": sum(1 for o in overlaps if o["severity"] == "locked"),
+        "beat1_beat3_swap_risk_count": sum(1 for o in overlaps if o["beat1_beat3_swap_risk"]),
+        "mid_snare_collision_count": sum(1 for o in overlaps if o["mid_snare_collision_flag"]),
+        "genre_agnostic": True,
+        "overlaps": overlaps,
+        "automatic_edit_authorized": False,
+        "read_only": True,
+        "verdict_policy": "Direct outro-vs-intro cross-correlation measures rhythmic alignment evidence only; never auto-edits slots.",
     }

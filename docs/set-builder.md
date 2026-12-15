@@ -39,17 +39,29 @@ receipt = set_build_als(
 Key capabilities and safety guards built into `set_build_als`:
 
 - **Declarative slot choreography:** Places each track with parent-anchored
-  arrangement automation, verified `WarpMode`, `BassMono` (`bass_mono_hz`),
-  `Eq8` parameters and send-FX returns (`return_fx`) whose delay/echo timing
-  tracks local arrangement tempo. Supports third-deck auxiliary clips
-  (`aux_clips`) with full offline render parity (`unwarped=True` free-time
-  bridges across tempo jumps, `lpf_hz` / `lpf_cuts` / `hpf_cuts`,
-  `reverb_throw` / `delay_throw` send throws and `duck_main_mids_db` main-deck
-  midrange ducking), optional `loudness_mode` / `target_lufs_curve`, and
-  `branch_name` / `parent_set_sha256` lineage.
+  arrangement automation (`inject_float_windows_preserve_edges` and
+  `merge_bool_pulses` so adjacent transitions or multi-clip sends on a shared
+  bus never wipe earlier automation knots), verified `WarpMode`, `BassMono`
+  (`bass_mono_hz`), `Eq8` parameters (including optional `low_mid_carve_db`
+  280 Hz mud cuts) and send-FX returns (`return_fx`) whose delay/echo timing
+  tracks local arrangement tempo. Supports zero-copy hardlink media staging
+  (`staging_mode="hardlink"`, falling back safely across volumes) or spliced
+  window renders, breath/fermata pauses (`gap_before_beats > 0`) before a slot,
+  third-deck auxiliary clips (`aux_clips`) with full offline render parity
+  (`unwarped=True` free-time bridges across tempo jumps, `lpf_hz` / `lpf_cuts` /
+  `hpf_cuts`, `reverb_throw` / `delay_throw` send throws and `duck_main_mids_db`
+  main-deck midrange ducking), optional `loudness_mode="headroom_contour"` /
+  `target_lufs_curve` (staging clip gain from interior played-span active-body
+  RMS within Ableton Live's `[0.15, 2.0]` `SampleVolume` ceiling while
+  protecting full-span `p9995` peaks), sparse-intro-aware overlap exit holds
+  (`sparse_intro_hold=True`, holding the outgoing deck fuller past swap when an
+  incoming overlap opening is `>= 4 dB` quieter than its post-overlap body),
+  and `branch_name` / `parent_set_sha256` lineage.
 - **Four-band DJ-deck register ownership:** Supports explicit transition styles
   — `harmonic_weave`, `rotary_groove_blend`, `stem_handoff`,
   `melodic_cadence_handoff`, `isolator_dub_wash`, `chapter_breath`,
+  `harmonic_echo_clear` (alias `echo_tail_breath`, clearing tonal/bass tails via
+  a timed high-pass and echo throw before an unaccompanied or acoustic entry),
   `subdivision_pivot` (with two-sided straight/triplet gating via
   `auto_subdivision_pivot`), `breakbeat_quick_blend` and `tight_hat_breakbeat`
   — keeping Low (`< 150 Hz`) and Mid (`250–3200 Hz`) register ownership clear
@@ -60,7 +72,8 @@ Key capabilities and safety guards built into `set_build_als`:
 - **Safety checks before publishing:** Enforces sub-beat, integer-bar and
   endpoint clip guards, breakdown-collision checks (`allow_breakdown_collision=False`
   by default), entry and mid-seam energy-floor checks (`strict_energy_floor`),
-  and optional tempo-fold sanity gates (`strict_tempo_fold_check`).
+  optional tempo-fold sanity gates (`strict_tempo_fold_check`), and automatic
+  four-gate Live 12 XML verification ([`validate_als_integrity`](thread.md#offline-live-12-xml-integrity-check-validate_als_integrity)).
 
 ## Tempo terraces, phase lock, parity and pre-warped media
 
@@ -104,16 +117,27 @@ review = set_audition_review(
   transition windows (`pre_roll_beats`, `post_roll_beats`) from
   `build_manifest.json` and emits an `aural_handoff_batch` manifest
   (`pocket.aural-handoff-manifest/v1`). Works with official Ableton Live
-  master/deck exports (`master_render_path`, `deck_render_paths`), or opt-in
-  offline rough transition previews (`render_rough_preview=True`) and full-set
-  audition renders (`render_full_set=True`, supporting open crest-preserving
-  headroom at `-18.0 dBFS` RMS / `-1.50 dBFS` ceiling and an explicit
-  `dsp_profile`).
+  master/deck exports (`master_render_path`, `deck_render_paths`), master-only
+  bounces (`master_only=True` when individual deck stems weren't exported), or
+  opt-in offline rough transition previews (`render_rough_preview=True`) and
+  full-set audition renders (`render_full_set=True`, supporting open
+  crest-preserving headroom at `-18.0 dBFS` RMS / `-1.50 dBFS` ceiling and an
+  explicit `dsp_profile`). Pass `reconcile_als=True` (`als_path=...`) after
+  saving human tweaks inside Ableton Live to reconcile updated clip boundaries
+  and record `reconciled_als_sha256` alongside `original_build_als_sha256`.
 - **`set_audition_review`** (`pocket.set-audition-review/v1`): Runs single-hash
   multi-cue physical transition diagnostics (`aural_handoff_batch`) measuring
   four-band ownership, kick-flam lag (`flam_threshold_ms`), low-end collision,
-  vocal masking and optional branch-to-branch diffs
+  vocal masking, `master_only=True` broadband/four-band energy-hole and
+  silence-gap checks, and optional branch-to-branch diffs
   (`compare_audition_plan_path`).
+- **`verify_render_delivery`** (`pocket.render-delivery/v1`): Performs a
+  read-only start-to-EOF delivery audit on a finished master or stem bounce —
+  verifying expected duration, peak ceiling (`ceiling_dbfs`), dead interior or
+  premature tail silence (`silence_floor_dbfs`, `max_interior_silence_sec`),
+  zero non-finite samples, seam RMS/click step deltas (`seam_times_sec`), 32-bit
+  FLAC `> 2 GiB` container safety, and optional macOS CoreAudio tail-seek
+  decodability (`check_coreaudio_seek=True`).
 
 ## Keeping evidence honest
 
