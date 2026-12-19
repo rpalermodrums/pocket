@@ -40,7 +40,14 @@ VOICING_PROFILES: tuple[str, ...] = (
     "drop2_closed/v1",
     "quartal_modal/v1",
 )
-_PROFILE_SET = frozenset(VOICING_PROFILES)
+EXTENDED_VOICING_PROFILES: tuple[str, ...] = (
+    "close_ear_reference/v1",
+    "sixth_dim_drop2/v1",
+    "upper_structure_triad/v1",
+    "quartal_functional/v1",
+)
+ALL_VOICING_PROFILES: tuple[str, ...] = VOICING_PROFILES + EXTENDED_VOICING_PROFILES
+_PROFILE_SET = frozenset(ALL_VOICING_PROFILES)
 
 
 def _nearest_midi_for_pc(pc: int, lo: int, hi: int, target: int) -> int | None:
@@ -158,6 +165,15 @@ def _select_target_pcs(chord: dict, profile: str, alt_rule: str | None) -> tuple
         comp = list(dict.fromkeys(core + tensions))[:4]
         return bass_pc, comp
 
+    if profile == "close_ear_reference/v1":
+        # Preserve every declared core tone + extension/alteration in ordered stack without 4-note truncation
+        comp = list(dict.fromkeys(core + tensions))
+        return bass_pc, comp
+
+    if profile in ("sixth_dim_drop2/v1", "upper_structure_triad/v1", "quartal_functional/v1"):
+        comp = list(dict.fromkeys(core + tensions))
+        return bass_pc, comp
+
     # quartal_modal/v1: prefer 3rd, 7th, 9th/11th/13th/5th stacked in 4ths
     pool = list(dict.fromkeys(guide + tensions + [pc for pc in core if pc not in guide]))
     if len(pool) < 3:
@@ -220,6 +236,291 @@ def _apply_drop2(voicing: list[int], lo: int) -> list[int]:
     return voicing
 
 
+def _place_close_ear_reference(
+    chord: dict,
+    ordered_pcs: list[int],
+    lo: int,
+    hi: int,
+    prev_pitches: list[int] | None,
+    melody_pitches: list[int],
+    avoid_m9: bool,
+) -> list[int] | None:
+    """Realize all declared core + extension/alteration pitch classes in root-anchored ascending close order."""
+    if not ordered_pcs:
+        return []
+    dedup = list(dict.fromkeys(pc % 12 for pc in ordered_pcs))
+    center = (lo + hi) // 2 if not prev_pitches else round(sum(prev_pitches) / len(prev_pitches))
+    best: list[int] | None = None
+    best_score: tuple[int, int, int] | None = None
+    for base in range(lo, hi + 1):
+        if base % 12 != dedup[0]:
+            continue
+        voicing = [base]
+        ok = True
+        for pc in dedup[1:]:
+            nxt = voicing[-1] + 1
+            while nxt <= hi and nxt % 12 != pc:
+                nxt += 1
+            if nxt > hi:
+                ok = False
+                break
+            voicing.append(nxt)
+        if not ok:
+            continue
+        m9_hits = sum(1 for mp in melody_pitches for vp in voicing if mp - vp == 13)
+        if avoid_m9 and m9_hits > 0:
+            continue
+        l1 = sum(min(abs(v - p) for p in prev_pitches) for v in voicing) if prev_pitches else abs(round(sum(voicing) / len(voicing)) - center)
+        score = (m9_hits, l1, voicing[-1] - voicing[0])
+        if best_score is None or score < best_score:
+            best_score = score
+            best = voicing
+    if best is not None:
+        return best
+    return _place_pitch_classes(dedup, lo, hi, prev_pitches, melody_pitches, avoid_m9)
+
+
+def _sixth_dim_scale_pcs(chord: dict) -> tuple[int, ...]:
+    """Map a StructuredChord onto its 8-note Barry Harris 6th-Diminished scale pitch classes."""
+    r = pitch_class(chord["root"])
+    q = chord["quality"]
+    alts = set(chord.get("alterations", []))
+    if q == "m7b5":
+        # Dm7b5 = Fm6 (Minor 6th-Diminished a minor 3rd above)
+        r3 = (r + 3) % 12
+        return tuple((r3 + iv) % 12 for iv in (0, 2, 3, 5, 7, 8, 9, 11))
+    if q in ("min", "m6", "m_maj7"):
+        return tuple((r + iv) % 12 for iv in (0, 2, 3, 5, 7, 8, 9, 11))
+    if q == "m7":
+        return tuple((r + iv) % 12 for iv in (0, 2, 3, 5, 7, 8, 10, 11))
+    if q in ("7", "7alt", "7sus4", "aug7"):
+        if "b5" in alts or "#11" in alts:
+            return tuple((r + iv) % 12 for iv in (0, 2, 4, 5, 6, 8, 10, 11))
+        return tuple((r + iv) % 12 for iv in (0, 2, 4, 5, 7, 8, 10, 11))
+    # Default: Major 6th-Diminished (1-2-3-4-5-b6-6-7)
+    return tuple((r + iv) % 12 for iv in (0, 2, 4, 5, 7, 8, 9, 11))
+
+
+def _place_sixth_dim_drop2(
+    chord: dict,
+    lo: int,
+    hi: int,
+    prev_pitches: list[int] | None,
+    melody_pitches: list[int],
+    avoid_m9: bool,
+) -> list[int] | None:
+    """Realize 4-voice 6th-Diminished Drop-2 block voicings across the 8-note chord-scale."""
+    if chord["quality"] in ("dim", "dim7"):
+        r = pitch_class(chord["root"])
+        dim_pcs = [(r + iv) % 12 for iv in (0, 3, 6, 9)]
+        closed = _place_pitch_classes(dim_pcs, lo, hi, prev_pitches, melody_pitches, avoid_m9)
+        return _apply_drop2(closed, lo) if closed is not None else None
+
+    scale8 = _sixth_dim_scale_pcs(chord)
+    # Use all 8 steps if harmonizing an active melody tone on the scale; otherwise the 4 tonic steps (0, 2, 4, 6)
+    mel_top_pc = (max(melody_pitches) % 12) if melody_pitches else None
+    steps = range(8) if (mel_top_pc is not None and mel_top_pc in scale8) else (0, 2, 4, 6)
+    center = (lo + hi) // 2 if not prev_pitches else round(sum(prev_pitches) / len(prev_pitches))
+    best: list[int] | None = None
+    best_score: tuple[int, int, int, int] | None = None
+
+    for step in steps:
+        closed_pcs = [scale8[(step + k) % 8] for k in (0, 2, 4, 6)]
+        # closed_pcs[-1] is soprano in closed position AND remains soprano after dropping 2nd-from-top!
+        soprano_match = 0 if (mel_top_pc is not None and closed_pcs[-1] == mel_top_pc) else 1
+        for base in range(lo, hi + 1):
+            if base % 12 != closed_pcs[0]:
+                continue
+            closed_v = [base]
+            ok = True
+            for pc in closed_pcs[1:]:
+                nxt = closed_v[-1] + 1
+                while nxt <= hi and nxt % 12 != pc:
+                    nxt += 1
+                if nxt > hi:
+                    ok = False
+                    break
+                closed_v.append(nxt)
+            if not ok or len(closed_v) != 4:
+                continue
+            dropped_2 = closed_v[2] - 12
+            if dropped_2 < lo:
+                continue
+            voicing = sorted([dropped_2, closed_v[0], closed_v[1], closed_v[3]])
+            m9_hits = sum(1 for mp in melody_pitches for vp in voicing if mp - vp == 13)
+            if avoid_m9 and m9_hits > 0:
+                continue
+            l1 = sum(min(abs(v - p) for p in prev_pitches) for v in voicing) if prev_pitches else abs(round(sum(voicing) / len(voicing)) - center)
+            score = (soprano_match, m9_hits, l1, voicing[-1] - voicing[0])
+            if best_score is None or score < best_score:
+                best_score = score
+                best = voicing
+    return best
+
+
+def _infer_upper_structure_triad(chord: dict, alt_rule: str | None) -> tuple[int, str]:
+    """Return (triad_root_pc, 'maj' | 'min') for explicit or tension-inferred Upper-Structure Triad."""
+    explicit = chord.get("upper_structure")
+    if isinstance(explicit, dict):
+        return pitch_class(explicit["root"]), explicit["quality"]
+    r = pitch_class(chord["root"])
+    q = chord["quality"]
+    alts = set(chord.get("alterations", []))
+    exts = set(chord.get("extensions", []))
+    if q == "7alt" and not alts:
+        alts = {"#9", "b13"} if alt_rule == "#9_b13" else {"b9", "b13"}
+
+    if q in ("7", "7alt", "aug7"):
+        if "b9" in alts and ("#11" in alts or "b5" in alts):
+            return (r + 6) % 12, "maj"  # UST bV
+        if "#9" in alts and ("b13" in alts or "#5" in alts):
+            return (r + 8) % 12, "maj"  # UST bVI
+        if "b9" in alts and ("b13" in alts or "#5" in alts):
+            return (r + 1) % 12, "min"  # UST bII min
+        if "b9" in alts:
+            return (r + 9) % 12, "maj"  # UST VI (13b9)
+        if "#11" in alts:
+            return (r + 2) % 12, "maj"  # UST II (Lydian dominant)
+        if "#9" in alts:
+            return (r + 3) % 12, "maj"  # UST bIII
+        if "b13" in alts:
+            return (r + 8) % 12, "maj"  # UST bVI
+        if "13" in exts:
+            return (r + 2) % 12, "min"  # Dm over G7 -> 5, b7, 9 / Em -> 13
+        return (r + 7) % 12, "min"      # Vm over V7 -> 5, b7, 9
+    if q in ("maj7", "6", "maj", "aug_maj7"):
+        if "#11" in alts:
+            return (r + 2) % 12, "maj"  # Lydian II/I
+        return (r + 7) % 12, "maj"      # V/I -> maj9
+    if q in ("m7", "m6", "min", "m_maj7"):
+        return (r + 3) % 12, "maj"      # bIII/i -> m7/m9
+    if q == "m7b5":
+        return (r + 3) % 12, "min"      # bIII min over iø7 -> Fm over D
+    return (r + 5) % 12, "maj"          # IV/V on 7sus4 -> F/G7sus4
+
+
+def _place_upper_structure_triad(
+    chord: dict,
+    alt_rule: str | None,
+    lo: int,
+    hi: int,
+    prev_pitches: list[int] | None,
+    melody_pitches: list[int],
+    avoid_m9: bool,
+) -> list[int] | None:
+    """Voice a lower guide-tone dyad (3 & 7) under a close-position upper major/minor triad."""
+    info = chord_pitch_classes(chord)
+    guide = list(info["guide_tone_pcs"])
+    if not guide:
+        guide = list(info["core_pcs"])[:2]
+    tri_root, tri_q = _infer_upper_structure_triad(chord, alt_rule)
+    tri_third = (tri_root + (4 if tri_q == "maj" else 3)) % 12
+    tri_fifth = (tri_root + 7) % 12
+    tri_rotations = (
+        (tri_root, tri_third, tri_fifth),      # root position preferred
+        (tri_third, tri_fifth, tri_root),      # 1st inversion fallback
+        (tri_fifth, tri_root, tri_third),      # 2nd inversion fallback
+    )
+    center = (lo + hi) // 2 if not prev_pitches else round(sum(prev_pitches) / len(prev_pitches))
+    best: list[int] | None = None
+    best_score: tuple[int, int, int, int] | None = None
+
+    guide_orders = [guide] if len(guide) < 2 else [guide[:2], [guide[1], guide[0]]]
+    for g_ord in guide_orders:
+        for g0 in range(lo, hi + 1):
+            if g0 % 12 != g_ord[0]:
+                continue
+            shell = [g0]
+            if len(g_ord) >= 2:
+                g1 = g0 + 1
+                while g1 <= hi and g1 % 12 != g_ord[1]:
+                    g1 += 1
+                if g1 > hi:
+                    continue
+                shell.append(g1)
+            for rot_idx, tri_pcs in enumerate(tri_rotations):
+                t0 = shell[-1] + 1
+                while t0 <= hi and t0 % 12 != tri_pcs[0]:
+                    t0 += 1
+                if t0 > hi:
+                    continue
+                t1 = t0 + 1
+                while t1 <= hi and t1 % 12 != tri_pcs[1]:
+                    t1 += 1
+                t2 = t1 + 1
+                while t2 <= hi and t2 % 12 != tri_pcs[2]:
+                    t2 += 1
+                if t1 > hi or t2 > hi:
+                    continue
+                voicing = [*shell, t0, t1, t2]
+                m9_hits = sum(1 for mp in melody_pitches for vp in voicing if mp - vp == 13)
+                if avoid_m9 and m9_hits > 0:
+                    continue
+                l1 = sum(min(abs(v - p) for p in prev_pitches) for v in voicing) if prev_pitches else abs(round(sum(voicing) / len(voicing)) - center)
+                score = (rot_idx, m9_hits, l1, voicing[-1] - voicing[0])
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best = voicing
+    return best
+
+
+def _place_functional_quartal(
+    chord: dict,
+    lo: int,
+    hi: int,
+    prev_pitches: list[int] | None,
+    melody_pitches: list[int],
+    avoid_m9: bool,
+) -> list[int] | None:
+    """Realize quality-specific functional jazz quartal stacks:
+    - Major (maj7/6/maj): 3-6-9-5 (three P4 steps above 3rd; or 7-3-#11-9 on #11)
+    - Dominant (7/7alt/aug7): b7-3-13-9 (tritone + two P4s, avoiding b3 clash on V7)
+    - Minor / sus (m7/m6/m7b5/7sus4): Bill Evans 'So What' 4-b7-b3-5 (two P4s + top M3).
+    """
+    r = pitch_class(chord["root"])
+    q = chord["quality"]
+    alts = set(chord.get("alterations", []))
+    if q in ("maj", "maj7", "6", "aug_maj7"):
+        start_pc = (r + 11) % 12 if "#11" in alts else (r + 4) % 12
+        steps = (5, 6, 5) if "#11" in alts else (5, 5, 5)
+    elif q in ("7", "7alt", "aug7"):
+        start_pc = (r + 10) % 12
+        steps = (6, 5, 5)  # b7 -> 3 -> 13 -> 9
+    else:
+        start_pc = (r + 5) % 12
+        steps = (5, 5, 4)  # 4 -> b7 -> b3 -> 5 ("So What")
+
+    center = (lo + hi) // 2 if not prev_pitches else round(sum(prev_pitches) / len(prev_pitches))
+    best: list[int] | None = None
+    best_score: tuple[int, int, int] | None = None
+    for bottom in range(lo, hi + 1):
+        if bottom % 12 != start_pc:
+            continue
+        voicing = [bottom]
+        ok = True
+        for st in steps:
+            nxt = voicing[-1] + st
+            if nxt > hi:
+                ok = False
+                break
+            voicing.append(nxt)
+        if not ok:
+            continue
+        m9_hits = sum(1 for mp in melody_pitches for vp in voicing if mp - vp == 13)
+        if avoid_m9 and m9_hits > 0:
+            continue
+        l1 = sum(min(abs(v - p) for p in prev_pitches) for v in voicing) if prev_pitches else abs(round(sum(voicing) / len(voicing)) - center)
+        score = (m9_hits, l1, voicing[-1] - voicing[0])
+        if best_score is None or score < best_score:
+            best_score = score
+            best = voicing
+    if best is not None:
+        return best
+    info = chord_pitch_classes(chord)
+    pool = list(dict.fromkeys(info["guide_tone_pcs"] + info["tension_pcs"] + info["core_pcs"]))[:4]
+    return _place_quartal(pool, lo, hi, prev_pitches, melody_pitches, avoid_m9)
+
+
 def _active_melody_pitches(melody_notes: list[dict], arr_origin: Fraction, s0: Fraction, s1: Fraction) -> list[int]:
     pitches = []
     for n in melody_notes:
@@ -265,11 +566,11 @@ def harmony_voicing_propose(store_root: str, request_id: str, definition: dict) 
         profiles = definition.get("voicing_profiles")
         if (
             not isinstance(profiles, list)
-            or not (1 <= len(profiles) <= 4)
+            or not (1 <= len(profiles) <= 8)
             or len(set(profiles)) != len(profiles)
             or any(p not in _PROFILE_SET for p in profiles)
         ):
-            raise PocketError(f"voicing_profiles requires 1..4 unique profiles from {VOICING_PROFILES}", code="invalid_arguments")
+            raise PocketError(f"voicing_profiles requires 1..8 unique profiles from {ALL_VOICING_PROFILES}", code="invalid_arguments")
 
         alt_rule = definition.get("alt_voicing_rule")
         if alt_rule not in (None, "b9_b13", "#9_b13", "competing_candidates"):
@@ -401,6 +702,14 @@ def harmony_voicing_propose(store_root: str, request_id: str, definition: dict) 
 
                 if prof == "quartal_modal/v1":
                     comp_voicing = _place_quartal(comp_pcs, comp_lo, eff_comp_hi, prev_comp, mel_pitches, avoid_m9)
+                elif prof == "quartal_functional/v1":
+                    comp_voicing = _place_functional_quartal(chord, comp_lo, eff_comp_hi, prev_comp, mel_pitches, avoid_m9)
+                elif prof == "close_ear_reference/v1":
+                    comp_voicing = _place_close_ear_reference(chord, comp_pcs, comp_lo, eff_comp_hi, prev_comp, mel_pitches, avoid_m9)
+                elif prof == "sixth_dim_drop2/v1":
+                    comp_voicing = _place_sixth_dim_drop2(chord, comp_lo, eff_comp_hi, prev_comp, mel_pitches, avoid_m9)
+                elif prof == "upper_structure_triad/v1":
+                    comp_voicing = _place_upper_structure_triad(chord, eff_alt, comp_lo, eff_comp_hi, prev_comp, mel_pitches, avoid_m9)
                 else:
                     comp_voicing = _place_pitch_classes(comp_pcs, comp_lo, eff_comp_hi, prev_comp, mel_pitches, avoid_m9)
                     if comp_voicing is not None and prof == "drop2_closed/v1":
