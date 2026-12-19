@@ -30,9 +30,9 @@ from pocket_music.aural_store import aural_query
 from pocket_music.aural_tools import aural_validate
 from pocket_music.chalk import chalk_transcribe
 from pocket_music.chalk_analysis import analyze_musical_profile, estimate_tempo_and_feel
-from pocket_music.clasp import ClaspConfig, ClaspWorkspace, make_clasp_server
+from pocket_music.clasp import DEFAULT_MAX_BODY_BYTES, ClaspConfig, ClaspWorkspace, make_clasp_server
 from pocket_music.errors import PocketError
-from pocket_music.harmony_progression import harmony_progression_create
+from pocket_music.harmony_progression import harmony_progression_create, harmony_progression_edit, harmony_progression_query
 from pocket_music.harmony_voicing import (
     ALL_VOICING_PROFILES,
     EXTENDED_VOICING_PROFILES,
@@ -292,6 +292,33 @@ def test_workstream4_extended_jazz_voicing_profiles_and_reference_render(tmp_pat
     )
     assert rnd["artifacts"]["audio"]["sha256"]
 
+    # Verify transpose_all transposes explicit upper_structure.root (G7 w/ E maj -> A7 w/ F# maj)
+    tr_prog_h = harmony_progression_edit(
+        store,
+        "req-prog-tr-ust",
+        prog_h,
+        [{"op": "transpose_all", "diatonic_steps": 1, "chromatic_semitones": 2}],
+        _attr(),
+    )["artifacts"]["progression"]
+    tr_spans = harmony_progression_query(store, tr_prog_h, section="spans")["items"]
+    tr_s2 = next(sp for sp in tr_spans if sp["span_id"] == "s2")
+    assert tr_s2["chord"]["root"] == {"step": "A", "alter": 0}
+    assert tr_s2["chord"]["upper_structure"] == {"root": {"step": "F", "alter": 1}, "quality": "maj"}
+
+    tr_ust = harmony_voicing_propose(
+        store,
+        "req-vp-ust-tr",
+        {
+            "label": "Transposed UST",
+            "progression": tr_prog_h,
+            "voicing_profiles": ["upper_structure_triad/v1"],
+            "register_bounds": {"bass_midi": [36, 53], "comp_midi": [48, 84]},
+        },
+    )["candidates"][0]
+    tr_ust_ev = material_query(tr_ust["material"], store, query="events")["records"]
+    tr_s2_comp = sorted(n["pitch"]["midi_note"] for n in tr_ust_ev if n["onset"]["n"] == 4 and n["role_ref"] == "comp")
+    assert [m % 12 for m in tr_s2_comp[-3:]] == [6, 10, 1]  # F#, A#, C# over A7 guide shell!
+
 
 def test_workstream5_scratch_wav_ingest_clasp_mcp_cli_and_test_tap(tmp_path):
     ws_dir = tmp_path / "workspace"
@@ -505,6 +532,43 @@ def test_workstream5_scratch_wav_ingest_clasp_mcp_cli_and_test_tap(tmp_path):
         ins_json = json.loads(ins_raw.decode("utf-8"))
         assert st_ins == 200 and ins_json["ok"] is True
         assert ins_json["result"]["harmony_analysis"]["progression_preview"][0] == "Bbmaj7"
+
+        # Verify near-15-MiB scratch WAV (e.g. 35s @ 48 kHz stereo FLOAT = ~13.44 MB raw -> ~17.92 MB base64)
+        # passes default ClaspConfig.max_body_bytes (22 MiB) without premature read_json truncation
+        assert DEFAULT_MAX_BODY_BYTES >= 22 * 1024 * 1024
+        large_frames = 35 * SR  # 1,680,000 stereo float32 frames = 13,440,000 bytes + WAV header
+        large_pcm = np.zeros((large_frames, 2), dtype=np.float32)
+        large_pcm[:2048, :] = 0.05
+        large_buf = io.BytesIO()
+        sf.write(large_buf, large_pcm, SR, format="WAV", subtype="FLOAT")
+        large_b64 = base64.b64encode(large_buf.getvalue()).decode("ascii")
+        assert len(large_b64) > 17 * 1024 * 1024
+        body_large = json.dumps({
+            "workspace": "main",
+            "arguments": {
+                "store_root": "clasp-ear-store",
+                "request_id": "clasp-ingest-large-float",
+                "wav_base64": large_b64,
+                "source_origin": "user_recording",
+                "attribution": _attr("singer", "human"),
+                "label": "35s stereo float take",
+            },
+        }).encode("utf-8")
+        st_lg, _, lg_raw = _http_req(
+            srv_default,
+            "POST",
+            "/clasp/v1/providers/workspace_ingest_scratch_wav",
+            body=body_large,
+            headers={
+                "Host": srv_default.authority,
+                "Origin": srv_default.origin,
+                "X-Pocket-CSRF": cfg_default.csrf_token,
+                "Content-Type": "application/json",
+            },
+        )
+        lg_json = json.loads(lg_raw.decode("utf-8"))
+        assert st_lg == 200 and lg_json["ok"] is True
+        assert lg_json["result"]["asset"]["frames"] == large_frames
     finally:
         srv_default.shutdown()
         srv_default.server_close()

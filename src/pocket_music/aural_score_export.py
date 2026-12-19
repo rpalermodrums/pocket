@@ -131,6 +131,11 @@ def _transpose_chord_for_part(chord: dict, part: dict) -> dict:
     out["root"] = transpose_pitch_class_spelling(chord["root"], -td, -tc)
     if chord.get("bass") is not None:
         out["bass"] = transpose_pitch_class_spelling(chord["bass"], -td, -tc)
+    if chord.get("upper_structure") is not None:
+        out["upper_structure"] = {
+            "root": transpose_pitch_class_spelling(chord["upper_structure"]["root"], -td, -tc),
+            "quality": chord["upper_structure"]["quality"],
+        }
     return validate_structured_chord(out)
 
 

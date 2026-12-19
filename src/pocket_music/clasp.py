@@ -48,7 +48,8 @@ from .loopback import RequestRefused, read_json
 SCHEMA = "pocket.clasp/v1"
 RESULT_SCHEMA = "pocket.clasp-result/v1"
 APP_MANIFEST_SCHEMA = "pocket.clasp-app/v1"
-DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
+# Budget for base64-encoded 15 MiB scratch WAV (~20 MiB base64) plus JSON request envelope.
+DEFAULT_MAX_BODY_BYTES = 22 * 1024 * 1024
 MAX_AUDIT_ENTRIES = 200
 MAX_LISTING_ENTRIES = 500
 MAX_LISTING_DEPTH = 4
