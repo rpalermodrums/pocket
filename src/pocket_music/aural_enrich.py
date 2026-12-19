@@ -121,14 +121,17 @@ def aural_enrich(
     harmony_profile: str = "triad_v1",
     beat_grid: dict | None = None,
     key_context: dict | None = None,
+    include_polyphonic_notes: bool = False,
 ) -> dict:
     """Publish a child edition with musical hypotheses from a chosen passage, aligned prints or annotations."""
     if type(analyze_master) is not bool:
         raise PocketError("analyze_master must be a boolean")
+    if type(include_polyphonic_notes) is not bool:
+        raise PocketError("include_polyphonic_notes must be a boolean", code="invalid_arguments")
     if harmony_profile not in ("triad_v1", "jazz_v1"):
         raise PocketError("harmony_profile must be 'triad_v1' or 'jazz_v1'", code="invalid_arguments")
-    if not (analyze_master or stems_path or annotations_path):
-        raise PocketError("Select a master, stem or annotation input")
+    if not (analyze_master or stems_path or annotations_path or include_polyphonic_notes):
+        raise PocketError("Select a master, stem, polyphonic note or annotation input")
     for name, arg in (("path", path), ("audio_path", audio_path), ("output_path", output_path)):
         _text(arg, name, 4096)
     try:
@@ -193,6 +196,28 @@ def aural_enrich(
                                 0,
                             )
                         )
+                if include_polyphonic_notes:
+                    from .aural_polyphonic_dsp import analyze_polyphonic_notes
+
+                    p_idx = len(passes)
+                    poly_res = analyze_polyphonic_notes(
+                        str(audio),
+                        rate,
+                        start_frame,
+                        end,
+                        writer,
+                        scope="master",
+                        origin=0,
+                        evidence_ref={"document_id": doc_id, "pointer": f"/passes/{p_idx}"},
+                    )
+                    passes.append(
+                        {
+                            "producer": poly_res["producer"],
+                            "master_frames": [start_frame, end],
+                            "print": {"sha256": source["sha256"]},
+                            "analysis": poly_res,
+                        }
+                    )
                 for stem, stamp, card in stems:
                     inputs[stem] = stamp
                     origin = card["origin_frame"]

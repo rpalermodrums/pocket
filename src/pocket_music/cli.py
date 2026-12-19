@@ -245,6 +245,8 @@ def parser() -> argparse.ArgumentParser:
     clasp.add_argument("--agent-token-file", help="Write the agent-scoped bearer token to this path (mode 0600)")
     clasp.add_argument("--print-token", action="store_true",
                        help="Include bearer_token and agent_token in the startup JSON line")
+    clasp.add_argument("--enable-test-tap", action="store_true",
+                       help="Serve opt-in /clasp/v1/test-tap-worklet.js AudioWorklet diagnostic tap for automated browser tests")
     return root
 
 
@@ -299,6 +301,7 @@ def _dispatch(args: argparse.Namespace):
             token_file=args.token_file,
             agent_token_file=args.agent_token_file,
             print_token=args.print_token,
+            enable_test_tap=args.enable_test_tap,
         )
         return None
     if args.command == "identify":

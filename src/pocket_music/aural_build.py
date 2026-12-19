@@ -227,9 +227,15 @@ def _stat_key(stat):
 def _should_preload_pcm(
     profile: str,
     include_drum_bands: bool,
+    include_polyphonic_notes: bool,
     track_map_paths: list[str] | None,
 ) -> bool:
-    return profile == "dj_prep" or include_drum_bands or (profile == "musical" and not track_map_paths)
+    return (
+        profile == "dj_prep"
+        or include_drum_bands
+        or include_polyphonic_notes
+        or (profile == "musical" and not track_map_paths)
+    )
 
 
 def _load_validated_pcm(audio: Path, source: dict) -> tuple[np.ndarray, int]:
@@ -259,6 +265,7 @@ def aural_build(
     note_store_root: str | None = None,
     note_hypotheses: ArtifactHandle | None = None,
     include_drum_bands: bool = False,
+    include_polyphonic_notes: bool = False,
     bpm_hint: float | None = None,
     style_family: str | None = None,
     beats_per_bar: int = 4,
@@ -269,6 +276,8 @@ def aural_build(
         raise PocketError("Expected AURAL profile signal, musical, or dj_prep")
     if type(include_drum_bands) is not bool:
         raise PocketError("include_drum_bands must be a boolean")
+    if type(include_polyphonic_notes) is not bool:
+        raise PocketError("include_polyphonic_notes must be a boolean")
     if signal_version not in (None, "v1", "v2"):
         raise PocketError("signal_version must be 'v1', 'v2', or None")
     if track_map_paths is not None and (
@@ -302,10 +311,11 @@ def aural_build(
         loudness_summary = None
         boundary_summary = None
         harmony_summary = None
+        polyphonic_notes_summary = None
         with aural_store.new_record(output_path, source) as writer:
             preloaded_pcm = (
                 _load_validated_pcm(audio, source)
-                if _should_preload_pcm(profile, include_drum_bands, track_map_paths)
+                if _should_preload_pcm(profile, include_drum_bands, include_polyphonic_notes, track_map_paths)
                 else None
             )
             low_windows = aural_signal.write_signal(
@@ -386,6 +396,18 @@ def aural_build(
                     scope="master",
                     preloaded_pcm=preloaded_pcm,
                 )
+            if include_polyphonic_notes:
+                from .aural_polyphonic_dsp import analyze_polyphonic_notes
+
+                polyphonic_notes_summary = analyze_polyphonic_notes(
+                    str(audio),
+                    source["sample_rate"],
+                    0,
+                    source["frames"],
+                    writer,
+                    scope="master",
+                    preloaded_pcm=preloaded_pcm,
+                )
             if annotations_path is not None:
                 aural_store.import_annotations(annotations_path, source, writer)
             if note_hypotheses is not None:
@@ -411,5 +433,6 @@ def aural_build(
         **({"low_end_dropouts": dropout_summary} if dropout_summary is not None else {}),
         **({"loudness_profile": loudness_summary} if loudness_summary is not None else {}),
         **({"structure_boundaries": boundary_summary} if boundary_summary is not None else {}),
+        **({"polyphonic_notes": polyphonic_notes_summary} if polyphonic_notes_summary is not None else {}),
         **({"notes": note_summary} if note_hypotheses is not None else {}),
     }

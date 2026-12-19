@@ -48,7 +48,7 @@ from .loopback import RequestRefused, read_json
 SCHEMA = "pocket.clasp/v1"
 RESULT_SCHEMA = "pocket.clasp-result/v1"
 APP_MANIFEST_SCHEMA = "pocket.clasp-app/v1"
-DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024
+DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_AUDIT_ENTRIES = 200
 MAX_LISTING_ENTRIES = 500
 MAX_LISTING_DEPTH = 4
@@ -176,6 +176,7 @@ class ClaspConfig:
     actor_kind_policy: Literal["any", "human_only", "agent_only"] = "any"
     app_mounts: tuple[ClaspAppMount, ...] = ()
     include_builtin_apps: bool = True
+    enable_test_tap: bool = False
     csrf_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     bearer_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     agent_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
@@ -392,6 +393,7 @@ class ClaspGateway:
             ],
             "default_workspace": self.default_workspace.alias,
             "provider_count": len(self.providers),
+            "test_tap_enabled": self.config.enable_test_tap,
             "apps": [
                 {
                     "app_id": m.app_id,
@@ -1255,6 +1257,18 @@ def make_clasp_server(config: ClaspConfig, *, host: str = "127.0.0.1", port: int
                 if path == "/clasp/v1/client.mjs":
                     _serve_static_file(self, _WEB_ROOT, "client.mjs", csrf_token=gateway.config.csrf_token)
                     return
+                if path == "/clasp/v1/test-tap-worklet.js":
+                    if not gateway.config.enable_test_tap:
+                        _send_v3_error(
+                            self,
+                            404,
+                            "invalid_request",
+                            "Diagnostic AudioWorklet tap is disabled on this Clasp gateway",
+                            hint="Start Clasp with --enable-test-tap (enable_test_tap=True) during automated browser tests.",
+                        )
+                        return
+                    _serve_static_file(self, _WEB_ROOT, "test_tap_worklet.js", csrf_token=gateway.config.csrf_token)
+                    return
                 if path == "/" or path in ("/index.html", "/clasp.css", "/clasp.js", "/pocket-ui.css", "/pip.svg", "/AtkinsonHyperlegibleNext.ttf"):
                     rel = "index.html" if path == "/" else path.lstrip("/")
                     if rel == "pip.svg" and not (_WEB_ROOT / rel).is_file():
@@ -1343,6 +1357,7 @@ def start_clasp(
     token_file: str | None = None,
     agent_token_file: str | None = None,
     print_token: bool = False,
+    enable_test_tap: bool = False,
 ) -> None:
     """Start the blocking loopback Clasp gateway until interrupted (Ctrl-C)."""
     parsed_workspaces = tuple(parse_workspace_spec(spec, idx) for idx, spec in enumerate(workspaces))
@@ -1366,6 +1381,7 @@ def start_clasp(
         allowed_providers=tuple(allowed_providers) if allowed_providers else None,
         actor_kind_policy=actor_kind_policy,
         app_mounts=tuple(mounts),
+        enable_test_tap=enable_test_tap,
     )
     server = make_clasp_server(config, port=port)
     if token_file:

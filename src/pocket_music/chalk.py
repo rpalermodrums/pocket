@@ -514,7 +514,8 @@ def chalk_transcribe(
         if wide_stop > stop + round(5.0 * sr):
             wide_pcm, _ = sf.read(str(src_audio), start=start_frame, stop=wide_stop, dtype="float64", always_2d=True)
             wide_info = estimate_tempo_and_feel(wide_pcm, sr, origin_frame=local_origin)
-            inferred_bpm = float(wide_info["tempo_bpm"])
+            raw_wide_bpm = wide_info.get("tempo_bpm")
+            inferred_bpm = float(raw_wide_bpm) if raw_wide_bpm is not None else 0.0
             if inferred_bpm > 0.0:
                 tempo_info = estimate_tempo_and_feel(
                     mix_pcm, sr, origin_frame=local_origin, declared_bpm=inferred_bpm
@@ -531,8 +532,12 @@ def chalk_transcribe(
                 tempo_info = wide_info
         else:
             tempo_info = estimate_tempo_and_feel(mix_pcm, sr, origin_frame=local_origin)
-            inferred_bpm = float(tempo_info["tempo_bpm"])
-        if inferred_bpm <= 0.0:
+            raw_inf_bpm = tempo_info.get("tempo_bpm")
+            inferred_bpm = float(raw_inf_bpm) if raw_inf_bpm is not None else 0.0
+        if tempo_info is not None and tempo_info.get("pulse_detected") is False:
+            inferred_bpm = float(tempo_info.get("fallback_clock_bpm") or 120.0)
+            clock_basis = "proportional_unpulsed_fallback"
+        elif inferred_bpm <= 0.0:
             inferred_bpm, clock_basis = _infer_tempo_bpm(parent_aural_path, str(src_audio))
         else:
             clock_basis = "hypothesis"
@@ -545,7 +550,13 @@ def chalk_transcribe(
         beat_phase_frames = local_grid_origin - local_origin
     else:
         beat_phase_frames = 0
-        if auto_align_downbeat and tempo_map is None and measures is None and tempo_info is not None:
+        if (
+            auto_align_downbeat
+            and tempo_map is None
+            and measures is None
+            and tempo_info is not None
+            and clock_basis != "proportional_unpulsed_fallback"
+        ):
             beat_sec = 60.0 / float(parsed_tm[0][1])
             ph_sec = float(tempo_info.get("beat_phase_sec", 0.0)) % beat_sec
             # Align beat phase when tempo is inferred OR when leading silence was trimmed (so authored frame-0 fixtures stay exact)
@@ -599,7 +610,13 @@ def chalk_transcribe(
     # Tonal Bar-1 & pickup detection: skip drum-only count-ins so Measure 1 starts on the true tonal entry
     onset_shift_qn = Fraction(0)
     tonal_bar1_info: dict[str, Any] | None = None
-    if (tonal_focus or horns_focus) and auto_align_downbeat and tempo_map is None and measures is None:
+    if (
+        (tonal_focus or horns_focus)
+        and auto_align_downbeat
+        and tempo_map is None
+        and measures is None
+        and clock_basis != "proportional_unpulsed_fallback"
+    ):
         t_grid_idx = max(0, round((grid_origin_frame - tonal_win_start_master) * tonal_sr / sr))
         tonal_bar1_info = detect_tonal_bar1_frame(
             tonal_pcm,
@@ -1135,8 +1152,9 @@ def chalk_transcribe(
         base_meta = part_meta_by_id[base_sid]
         raw_tonal = notes_by_stem[base_sid]
 
-        # Count vertical chord clusters (>= 3 simultaneous pitches within 80ms) to detect solo piano texture
+        # Count vertical chord clusters (>= 3 simultaneous pitches within 80ms) to detect solo piano / chordal texture
         chord_clusters_3plus = 0
+        total_clusters = 0
         if raw_tonal:
             ord_t = sorted(raw_tonal, key=lambda n: n.start_frame)
             tol_c = round(0.080 * sr)
@@ -1145,6 +1163,7 @@ def chalk_transcribe(
                 j_c = i_c + 1
                 while j_c < len(ord_t) and (ord_t[j_c].start_frame - ord_t[i_c].start_frame) <= tol_c:
                     j_c += 1
+                total_clusters += 1
                 if len({n.midi_note for n in ord_t[i_c:j_c]}) >= 3:
                     chord_clusters_3plus += 1
                 i_c = j_c
@@ -1155,7 +1174,10 @@ def chalk_transcribe(
             and not from_separation
             and stems is None
             and perc_kind_chk != "drum_kit_or_full_percussion"
-            and chord_clusters_3plus >= 3
+            and (
+                chord_clusters_3plus >= 3
+                or (total_clusters >= 1 and chord_clusters_3plus >= max(1, math.ceil(0.6 * total_clusters)))
+            )
         )
 
         if use_piano:
@@ -1269,13 +1291,11 @@ def chalk_transcribe(
 
     # Stage 5: Beat-adaptive feel-aware MDL quantization & engraving into draft pocket.aural-score/v1
     resolved_grid_feel = grid_feel
-    if (
-        resolved_grid_feel == "auto"
-        and tempo_info is not None
-        and passage_dur_sec >= 8.0
-        and (clock_basis == "hypothesis" or float(tempo_info.get("confidence", 0.0)) >= 0.25)
-    ):
-        resolved_grid_feel = str(tempo_info.get("feel", "auto"))
+    if resolved_grid_feel == "auto" and tempo_info is not None:
+        if tempo_info.get("pulse_detected") is False or tempo_info.get("feel") == "unpulsed":
+            resolved_grid_feel = "straight_8th"
+        elif passage_dur_sec >= 8.0 and (clock_basis == "hypothesis" or float(tempo_info.get("confidence", 0.0)) >= 0.25):
+            resolved_grid_feel = str(tempo_info.get("feel", "auto"))
 
     eff_swing_notation = swing_notation
     if (tonal_focus or horns_focus) and eff_swing_notation == "unequal_tuplet" and resolved_grid_feel in ("swing", "compound_triplet"):

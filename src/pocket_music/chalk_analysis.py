@@ -15,12 +15,14 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 from scipy.ndimage import median_filter
-from scipy.signal import stft
+from scipy.signal import find_peaks, stft
 
 from .assets import identify_audio
 from .aural_harmony import _compute_chroma_vector, estimate_tonal_hypotheses
 from .aural_jazz_harmony import (
     _BASS_HI_HZ,
+    _CROSSOVER_HI_HZ,
+    _CROSSOVER_LO_HZ,
     _FLATNESS_MAX,
     _MIN_SCORE,
     _RMS_FLOOR_DB,
@@ -30,6 +32,7 @@ from .aural_jazz_harmony import (
     _compute_cqt_spectrogram,
     _estimate_tuning_cents,
     _fold_cqt_to_chroma,
+    _peel_cqt_harmonics,
     _score_jazz_chords,
 )
 from .errors import PocketError
@@ -306,29 +309,110 @@ def estimate_tempo_and_feel(
     mono = _to_mono(pcm)
     seg = mono[origin_frame : min(len(mono), origin_frame + round(max_analysis_sec * sr))]
     if len(seg) < int(0.5 * sr):
-        bpm = float(declared_bpm) if declared_bpm is not None else 120.0
+        bpm = float(declared_bpm) if declared_bpm is not None else None
         return {
+            "pulse_detected": declared_bpm is not None,
+            "abstain_reason": None if declared_bpm is not None else "insufficient_duration",
+            "onset_count": 0,
             "tempo_bpm": bpm,
+            "fallback_clock_bpm": bpm if bpm is not None else 120.0,
             "raw_bpm": bpm,
-            "tempo_candidates": [{"bpm": bpm, "score": 0.0}],
-            "tempo_folds": {"half": round(bpm / 2.0, 2), "primary": bpm, "double": round(bpm * 2.0, 2)},
+            "tempo_candidates": [{"bpm": bpm, "score": 0.0}] if bpm is not None else [],
+            "tempo_folds": {"half": round(bpm / 2.0, 2), "primary": bpm, "double": round(bpm * 2.0, 2)} if bpm is not None else None,
             "tempo_stability": "insufficient_duration",
             "beat_phase_sec": 0.0,
-            "feel": "straight_8th",
+            "feel": "straight_8th" if declared_bpm is not None else "unpulsed",
             "is_swing": False,
-            "swing_ratio": 0.5,
+            "swing_ratio": 0.5 if declared_bpm is not None else None,
             "swing_to_straight_ratio": 0.0,
             "subdivision_profile": {},
             "confidence": 0.0,
         }
 
-    odf, t_odf, dt, _, _ = _broadband_odf(seg, sr)
+    odf, t_odf, dt, odf_freqs, odf_stft_mag = _broadband_odf(seg, sr)
+    # Count genuine musical attacks (either >= 2.4 dB broadband 30ms RMS jump OR >= 0.28 L1 pitch-class change),
+    # which rejects < 2 dB intra-chord harmonic beating on sustained pads/ear-training chords while preserving legato lines.
+    hop_a = max(1, round(0.010 * sr))
+    win_a = max(hop_a * 2, round(0.035 * sr))
+    onset_count = 1  # Leading musical entry at local origin counts as attack #1
+    if len(seg) >= win_a + 3 * hop_a:
+        n_a = 1 + (len(seg) - win_a) // hop_a
+        idx_a = np.arange(n_a) * hop_a
+        cs_a = np.concatenate(([0.0], np.cumsum(seg * seg)))
+        rms_a = np.sqrt(np.maximum(0.0, (cs_a[idx_a + win_a] - cs_a[idx_a]) / float(win_a)))
+        pk_a = max(float(np.max(rms_a)), 1e-12)
+        rms_db_a = 20.0 * np.log10(np.maximum(rms_a, pk_a * 1e-3))
+        d_db = np.maximum(0.0, rms_db_a[3:] - rms_db_a[:-3])
+        amp_pks, _ = find_peaks(
+            np.concatenate(([0.0], d_db, [0.0])),
+            height=2.4,
+            distance=max(1, round(0.11 / 0.010)),
+            prominence=1.5,
+        )
+        attack_times = [float((int(p) - 1 + 3) * hop_a) / float(sr) for p in amp_pks]
+
+        # Also count legato pitch-class transitions on STFT frames (active > -40 dB below peak)
+        c_band = (odf_freqs >= 65.0) & (odf_freqs <= min(2400.0, 0.45 * sr))
+        if np.any(c_band) and odf_stft_mag.shape[1] >= 8:
+            sub_m = odf_stft_mag[c_band]
+            pcs_b = np.rint(69.0 + 12.0 * np.log2(odf_freqs[c_band] / 440.0)).astype(int) % 12
+            chr_m = np.zeros((12, sub_m.shape[1]), dtype=np.float64)
+            for pc_i in range(12):
+                sel_i = pcs_b == pc_i
+                if np.any(sel_i):
+                    chr_m[pc_i] = np.mean(sub_m[sel_i], axis=0)
+            if chr_m.shape[1] >= 9:
+                chr_m = median_filter(chr_m, size=(1, min(25, chr_m.shape[1])))
+            col_s = np.sum(chr_m, axis=0)
+            max_cs = max(float(np.max(col_s)), 1e-12)
+            act_c = col_s >= 0.03 * max_cs
+            chr_n = np.zeros_like(chr_m)
+            chr_n[:, act_c] = chr_m[:, act_c] / np.maximum(col_s[act_c], 1e-12)
+            step_c = max(2, round(0.080 / max(dt, 1e-4)))
+            if chr_n.shape[1] > step_c + 2:
+                both_act = act_c[step_c:] & act_c[:-step_c]
+                l1_chg = np.sum(np.abs(chr_n[:, step_c:] - chr_n[:, :-step_c]), axis=0) * both_act
+                c_pks, _ = find_peaks(
+                    np.concatenate(([0.0], l1_chg, [0.0])),
+                    height=0.38,
+                    distance=max(1, round(0.16 / max(dt, 1e-4))),
+                    prominence=0.22,
+                )
+                for cp in c_pks:
+                    tc = float((int(cp) - 1 + step_c) * dt)
+                    if all(abs(tc - ta) > 0.09 for ta in attack_times):
+                        attack_times.append(tc)
+        onset_count = 1 + len(attack_times)
+
     if declared_bpm is not None:
         bpm = float(declared_bpm)
         raw_bpm = bpm
         cands = [{"bpm": round(bpm, 2), "score": 1.0, "basis": "authored"}]
     else:
         bpm, raw_bpm, cands = _comb_bpm_from_odf(odf, dt)
+        best_raw_comb = float(cands[0]["raw_comb"]) if cands else 0.0
+        # Gate static sustained chords, 2-chord ear-training prompts, isolated intervals, and unpulsed pads
+        # (< 4 musical attacks) so intra-chord harmonic beating never hallucinates 192 BPM or swing feel.
+        if onset_count < 4 or best_raw_comb < 0.18:
+            return {
+                "pulse_detected": False,
+                "abstain_reason": "insufficient_rhythmic_onsets",
+                "onset_count": onset_count,
+                "tempo_bpm": None,
+                "fallback_clock_bpm": 120.0,
+                "raw_bpm": None,
+                "tempo_candidates": cands,
+                "tempo_folds": None,
+                "tempo_stability": "unpulsed_or_sustained",
+                "chunk_bpms": [],
+                "beat_phase_sec": 0.0,
+                "feel": "unpulsed",
+                "is_swing": False,
+                "swing_ratio": None,
+                "swing_to_straight_ratio": 0.0,
+                "subdivision_profile": {},
+                "confidence": 0.0,
+            }
 
     # Check windowed tempo stability across 20s chunks if duration >= 40s
     stability = "steady"
@@ -399,6 +483,9 @@ def estimate_tempo_and_feel(
         conf = float(min(1.0, max(0.0, (e_8th - e_swg) / max(e_8th + e_swg, 1e-6))))
 
     return {
+        "pulse_detected": True,
+        "abstain_reason": None,
+        "onset_count": onset_count,
         "tempo_bpm": round(bpm, 2),
         "raw_bpm": round(raw_bpm, 3),
         "tempo_candidates": cands,
@@ -718,11 +805,33 @@ def extract_chord_changes(
             continue
 
         bass_sal, _ = _bass_harmonic_salience(bass_spec, freqs, tuning_cents)
-        bass_energy = float(np.sqrt(np.mean(bass_spec[freqs < _BASS_HI_HZ] ** 2))) if np.any(freqs < _BASS_HI_HZ) else 0.0
+        bass_mask = freqs < _BASS_HI_HZ
+        if np.any(bass_mask):
+            f_b = freqs[bass_mask]
+            b_mags = bass_spec[bass_mask].astype(np.float64, copy=True)
+            in_xb = (f_b >= _CROSSOVER_LO_HZ) & (f_b < _CROSSOVER_HI_HZ)
+            if np.any(in_xb):
+                frac_b = (f_b[in_xb] - _CROSSOVER_LO_HZ) / (_CROSSOVER_HI_HZ - _CROSSOVER_LO_HZ)
+                b_mags[in_xb] *= 0.5 * (1.0 + np.cos(np.pi * np.clip(frac_b, 0.0, 1.0)))
+            bass_energy = float(np.sqrt(np.sum(b_mags * b_mags)))
+            max_bass_mag = float(np.max(b_mags))
+        else:
+            bass_energy = 0.0
+            max_bass_mag = 0.0
+        max_upper_mag = float(np.max(u_mags)) if len(u_mags) else 0.0
         bass_db = 20.0 * math.log10(max(bass_energy, 1e-12))
-        bass_salient = bool(bass_db >= _RMS_FLOOR_DB and float(np.sum(bass_sal)) > 0.5)
+        bass_salient = bool(
+            bass_db >= _RMS_FLOOR_DB
+            and float(np.sum(bass_sal)) > 0.5
+            and max_bass_mag >= 0.08 * max_upper_mag
+        )
 
-        u_raw = _fold_cqt_to_chroma(upper_spec, freqs, _UPPER_LO_HZ, _UPPER_HI_HZ, tuning_cents)
+        full_for_peel = raw_spec.copy()
+        full_for_peel[upper_mask] = upper_spec[upper_mask]
+        peeled_spec = _peel_cqt_harmonics(full_for_peel)
+        u_raw = _fold_cqt_to_chroma(
+            peeled_spec, freqs, _UPPER_LO_HZ, _UPPER_HI_HZ, tuning_cents, crossover_taper="upper"
+        )
         u_ref = max(float(np.max(u_raw)), 1e-9)
         u_log = np.log1p(12.0 * u_raw / u_ref)
         u_log = np.maximum(0.0, u_log - float(np.min(u_log)))
@@ -835,9 +944,14 @@ def estimate_instrumentation_and_style(
     mag = np.abs(z_mono)
     h_mag = median_filter(mag, size=(1, min(17, mag.shape[1])))
     p_mag = median_filter(mag, size=(min(17, mag.shape[0]), 1))
-    h_pow = h_mag ** 2
-    p_pow = p_mag ** 2
-    tot_pow = float(np.sum(h_pow + p_pow)) + 1e-18
+    # Margin-enhanced Wiener HPSS mask so stacked sustained chord partials (<400 Hz) don't masquerade as kick/tom energy.
+    raw_pow = mag ** 2
+    h_dom = (1.35 * h_mag) ** 2
+    p_dom = p_mag ** 2
+    m_perc = p_dom / np.maximum(h_dom + p_dom, 1e-24)
+    p_pow = raw_pow * m_perc
+    h_pow = raw_pow * (1.0 - m_perc)
+    tot_pow = float(np.sum(raw_pow)) + 1e-18
     perc_ratio = float(np.sum(p_pow)) / tot_pow
 
     # Frequency band energy shares (harmonic vs percussive)
@@ -883,8 +997,10 @@ def estimate_instrumentation_and_style(
             center_share = max(0.0, 1.0 - left_share - right_share)
             wide_share = left_share + right_share
 
-    # Instrumentation hypotheses
-    bass_present = bass_harm_share >= 0.075
+    # Instrumentation hypotheses (a single bass voice against 4-voice upper piano/Rhodes chords often carries ~4-7% total harmonic power)
+    bass_peak_lo = float(np.max(h_spec[b_lo])) if np.any(b_lo) else 0.0
+    mid_peak = float(np.max(h_spec[b_mid])) if np.any(b_mid) else 0.0
+    bass_present = bool(bass_harm_share >= 0.075 or (bass_harm_share >= 0.032 and bass_peak_lo >= 0.12 * max(mid_peak, 1e-18)))
     if perc_ratio >= 0.19 and lo_perc_share >= 0.04 and (mid_perc_share >= 0.05 or hi_perc_share >= 0.004):
         perc_role = "drum_kit_or_full_percussion"
     elif perc_ratio >= 0.13 and (mid_perc_share >= 0.05 or hi_perc_share >= 0.004):
@@ -939,27 +1055,36 @@ def estimate_instrumentation_and_style(
         })
 
     # Coarse style hypotheses (explicitly rule-based acoustic hypotheses)
-    bpm = float(tempo_info.get("tempo_bpm", 120.0))
+    raw_tempo_bpm = tempo_info.get("tempo_bpm")
+    pulse_detected = bool(tempo_info.get("pulse_detected", raw_tempo_bpm is not None))
+    bpm = float(raw_tempo_bpm) if raw_tempo_bpm is not None else float(tempo_info.get("fallback_clock_bpm") or 120.0)
     feel = str(tempo_info.get("feel", "straight_8th"))
-    is_swing = bool(tempo_info.get("is_swing", False))
+    is_swing = bool(tempo_info.get("is_swing", False)) and pulse_detected
     meter_lbl = str(meter_info.get("label", "4/4"))
     ext_ratio = float((harmony_summary or {}).get("extended_chord_ratio", 0.0))
     dom7_ratio = float((harmony_summary or {}).get("dominant_7_ratio", 0.0))
 
     styles: list[dict[str, Any]] = []
-    if is_swing and dom7_ratio >= 0.28 and meter_lbl == "4/4":
-        styles.append({"style": "jazz_blues_swing", "score": round(0.75 + 0.20 * min(1.0, dom7_ratio), 3), "rationale": f"swing ({tempo_info['swing_ratio']}), 4/4, dominant-7th heavy ({dom7_ratio:.0%})"})
-    if is_swing and ext_ratio >= 0.35:
-        styles.append({"style": "jazz_swing", "score": round(0.70 + 0.20 * min(1.0, ext_ratio), 3), "rationale": f"swing feel ({tempo_info['swing_ratio']}) with extended jazz harmony ({ext_ratio:.0%})"})
-    if meter_lbl in ("3/4", "6/8"):
-        lbl = "jazz_waltz_or_ballad" if ext_ratio >= 0.35 else "waltz_or_compound_lullaby"
-        styles.append({"style": lbl, "score": 0.78, "rationale": f"{meter_lbl} meter at {bpm:.0f} BPM"})
-    if not is_swing and bpm >= 135.0 and perc_role != "minimal_or_no_percussion" and ext_ratio >= 0.30:
-        styles.append({"style": "latin_or_uptempo_straight_jazz", "score": 0.74, "rationale": f"straight feel at {bpm:.0f} BPM with percussion and extended harmony ({ext_ratio:.0%})"})
-    if feel == "straight_16th" and meter_lbl == "4/4":
-        styles.append({"style": "straight_groove_or_fusion", "score": 0.72, "rationale": f"straight 16th-note subdivision in 4/4 at {bpm:.0f} BPM"})
-    if bpm >= 165.0:
-        styles.append({"style": "uptempo_or_doubletime", "score": 0.68, "rationale": f"fast pulse ({bpm:.0f} BPM; half-time={bpm/2:.0f} BPM)"})
+    if not pulse_detected:
+        styles.append({
+            "style": "sustained_or_rubato_harmony",
+            "score": 0.80,
+            "rationale": f"unpulsed / sustained audio (onsets={tempo_info.get('onset_count', 0)}); tempo & swing abstained",
+        })
+    else:
+        if is_swing and dom7_ratio >= 0.28 and meter_lbl == "4/4":
+            styles.append({"style": "jazz_blues_swing", "score": round(0.75 + 0.20 * min(1.0, dom7_ratio), 3), "rationale": f"swing ({tempo_info['swing_ratio']}), 4/4, dominant-7th heavy ({dom7_ratio:.0%})"})
+        if is_swing and ext_ratio >= 0.35:
+            styles.append({"style": "jazz_swing", "score": round(0.70 + 0.20 * min(1.0, ext_ratio), 3), "rationale": f"swing feel ({tempo_info['swing_ratio']}) with extended jazz harmony ({ext_ratio:.0%})"})
+        if meter_lbl in ("3/4", "6/8"):
+            lbl = "jazz_waltz_or_ballad" if ext_ratio >= 0.35 else "waltz_or_compound_lullaby"
+            styles.append({"style": lbl, "score": 0.78, "rationale": f"{meter_lbl} meter at {bpm:.0f} BPM"})
+        if not is_swing and bpm >= 135.0 and perc_role != "minimal_or_no_percussion" and ext_ratio >= 0.30:
+            styles.append({"style": "latin_or_uptempo_straight_jazz", "score": round(0.74, 3), "rationale": f"straight feel at {bpm:.0f} BPM with percussion and extended harmony ({ext_ratio:.0%})"})
+        if feel == "straight_16th" and meter_lbl == "4/4":
+            styles.append({"style": "straight_groove_or_fusion", "score": 0.72, "rationale": f"straight 16th-note subdivision in 4/4 at {bpm:.0f} BPM"})
+        if bpm >= 165.0:
+            styles.append({"style": "uptempo_or_doubletime", "score": 0.68, "rationale": f"fast pulse ({bpm:.0f} BPM; half-time={bpm/2:.0f} BPM)"})
     if perc_role == "minimal_or_no_percussion" and not bass_present:
         styles.append({"style": "chamber_or_small_ensemble", "score": 0.66, "rationale": "light/absent percussion and bass"})
     if not styles:
@@ -1017,6 +1142,7 @@ def analyze_musical_profile(
     local_origin = origin_info["origin_frame"]
 
     tempo_info = estimate_tempo_and_feel(pcm, sr, origin_frame=local_origin, declared_bpm=tempo_bpm, max_analysis_sec=max_analysis_sec)
+    eff_clock_bpm = float(tempo_info["tempo_bpm"]) if tempo_info.get("tempo_bpm") is not None else float(tempo_info.get("fallback_clock_bpm") or 120.0)
     meter_info = (
         {
             "recommended_meter": [int(meter[0]), int(meter[1])],
@@ -1029,10 +1155,10 @@ def analyze_musical_profile(
         else estimate_meter_hypotheses(
             pcm,
             sr,
-            tempo_bpm=tempo_info["tempo_bpm"],
+            tempo_bpm=eff_clock_bpm,
             beat_phase_sec=tempo_info["beat_phase_sec"],
             origin_frame=local_origin,
-            feel=tempo_info["feel"],
+            feel=tempo_info["feel"] if tempo_info.get("pulse_detected") else "straight_8th",
             max_analysis_sec=max_analysis_sec,
         )
     )
@@ -1049,9 +1175,9 @@ def analyze_musical_profile(
     if extract_harmony:
         beats, beat_type = meter_info["recommended_meter"]
         bar_qn = Fraction(4 * beats, beat_type)
-        tm = [(Fraction(0), Fraction(str(round(tempo_info["tempo_bpm"], 4))))]
+        tm = [(Fraction(0), Fraction(str(round(eff_clock_bpm, 4))))]
         active_dur_sec = max(0.5, (len(pcm) - local_origin) / float(sr))
-        total_qn = Fraction.from_float(active_dur_sec * tempo_info["tempo_bpm"] / 60.0).limit_denominator(1000)
+        total_qn = Fraction.from_float(active_dur_sec * eff_clock_bpm / 60.0).limit_denominator(1000)
         n_bars = max(1, math.ceil(float(total_qn / bar_qn)))
         measures = [
             {

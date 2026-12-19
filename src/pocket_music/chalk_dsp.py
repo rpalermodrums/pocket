@@ -610,7 +610,8 @@ def transcribe_polyphonic(
     global_peak = float(np.max(vqt_mag)) if vqt_mag.size else 0.0
     if global_peak <= 1e-6:
         return [], {"detector": "pocket.chalk.iter_harm_sub/v1", "tuning_cents": est_cents}
-    frame_floor = max(0.004, 0.04 * global_peak)
+    # Relative -28 dB floor (with -100 dBFS digital-silence guard) so -20..-35 dBFS studio/reference renders preserve full polyphony.
+    frame_floor = max(1e-5, 0.04 * global_peak)
 
     for t in range(n_frames):
         res = vqt_mag[t].copy()

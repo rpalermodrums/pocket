@@ -432,7 +432,18 @@ def validate_structured_chord(obj: object, *, label: str = "chord", code: str = 
     if kind != "chord":
         raise PocketError(f"{label}.kind must be 'chord' or 'no_chord'", code=code)
 
-    allowed = {"kind", "root", "quality", "extensions", "alterations", "omissions", "bass", "symbol", "allow_split_degrees"}
+    allowed = {
+        "kind",
+        "root",
+        "quality",
+        "extensions",
+        "alterations",
+        "omissions",
+        "bass",
+        "upper_structure",
+        "symbol",
+        "allow_split_degrees",
+    }
     unknown = set(obj.keys()) - allowed
     if unknown:
         raise PocketError(f"{label} has unsupported fields: {sorted(unknown)}", code=code)
@@ -542,6 +553,17 @@ def validate_structured_chord(obj: object, *, label: str = "chord", code: str = 
                 hint="Set bass to null when the bass note equals the chord root.",
             )
 
+    raw_ust = obj.get("upper_structure")
+    upper_structure: dict | None = None
+    if raw_ust is not None:
+        if not isinstance(raw_ust, dict) or set(raw_ust.keys()) != {"root", "quality"}:
+            raise PocketError(f"{label}.upper_structure requires exactly root and quality", code=code)
+        ust_root = validate_pitch_class_spelling(raw_ust["root"], label=f"{label}.upper_structure.root", code=code)
+        ust_q = raw_ust["quality"]
+        if ust_q not in ("maj", "min"):
+            raise PocketError(f"{label}.upper_structure.quality must be 'maj' or 'min'", code=code)
+        upper_structure = {"root": ust_root, "quality": ust_q}
+
     cleaned: dict = {
         "kind": "chord",
         "root": root,
@@ -551,6 +573,8 @@ def validate_structured_chord(obj: object, *, label: str = "chord", code: str = 
         "omissions": omissions,
         "bass": bass,
     }
+    if upper_structure is not None:
+        cleaned["upper_structure"] = upper_structure
     if allow_split:
         cleaned["allow_split_degrees"] = True
 
