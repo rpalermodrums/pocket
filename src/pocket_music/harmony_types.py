@@ -93,6 +93,12 @@ class NoChord(TypedDict):
     symbol: NotRequired[Literal["N.C."]]
 
 
+class UpperStructureTriad(TypedDict):
+    __pydantic_config__ = {"extra": "forbid", "strict": True}  # noqa: RUF012
+    root: PitchClassSpelling
+    quality: Literal["maj", "min"]
+
+
 class NamedChord(TypedDict):
     __pydantic_config__ = {"extra": "forbid", "strict": True}  # noqa: RUF012
     kind: Literal["chord"]
@@ -102,6 +108,7 @@ class NamedChord(TypedDict):
     alterations: NotRequired[list[ChordAlteration]]
     omissions: NotRequired[list[ChordOmission]]
     bass: NotRequired[PitchClassSpelling | None]
+    upper_structure: NotRequired[UpperStructureTriad]
     symbol: NotRequired[str]
     allow_split_degrees: NotRequired[bool]
 

@@ -415,6 +415,13 @@ def _transpose_chord(chord: dict, diatonic_steps: int, chromatic_semitones: int)
     out["root"] = transpose_pitch_class_spelling(chord["root"], diatonic_steps, chromatic_semitones)
     if chord.get("bass") is not None:
         out["bass"] = transpose_pitch_class_spelling(chord["bass"], diatonic_steps, chromatic_semitones)
+    if chord.get("upper_structure") is not None:
+        out["upper_structure"] = {
+            "root": transpose_pitch_class_spelling(
+                chord["upper_structure"]["root"], diatonic_steps, chromatic_semitones
+            ),
+            "quality": chord["upper_structure"]["quality"],
+        }
     return validate_structured_chord(out)
 
 

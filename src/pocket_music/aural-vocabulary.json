@@ -87,6 +87,10 @@
       "resolution": "Extends v1 handoff with four_band ownership (sub_kick [32,170), low_mid [180,500), vocal_lead [1000,4000), hi_hat_air [4800,12000) Hz), sustained-overlap cross-deck kick-flam lag measurement, 0.5s collision/masking cells, and single-hash multi-cue batching."
     },
     "pocket.basic_pitch": "Projected pitch.note rows are hypotheses from an optional retained note analysis. Timing envelopes can include rational estimates. The model's equal-tempered cents value describes a bin. Corrections carry separate attribution and supersession links.",
+    "pocket.aural.cqt-polyphonic-notes/v1": {
+      "layer": "pitch.note",
+      "resolution": "Weight-free deterministic polyphonic note hypotheses via sparse Brown-Puckette B=36 VQT and Klapuri-style iterative harmonic comb subtraction with global tuning estimation and spectral-flux onset segmentation. Sets automatic_edit_authorized to false."
+    },
     "pocket.chalk/v1": {
       "layer": "pitch.note",
       "resolution": "Multi-part audio transcription and notation hypotheses produced by Chalk (deterministic YIN/VQT monophonic, Klapuri iterative harmonic subtraction polyphonic, multiband drum classifier, or explicit optional ML adapters) with global tuning estimation, cross-stem bleed arbitration, beat-adaptive MDL quantization and engraved draft scores (pocket.chalk-transcription/v1). Never auto-promotes to authored score or musical approval."

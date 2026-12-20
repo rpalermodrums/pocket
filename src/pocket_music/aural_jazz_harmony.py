@@ -33,9 +33,12 @@ _RMS_FLOOR_DB = -55.0
 _FLATNESS_MAX = 0.65
 _MIN_SCORE = 0.52
 
-# Bass fundamentals: [36.7, 130.8) Hz (D1..C3); Upper harmony: [164.8, 2637) Hz (E3..E7)
-_BASS_HI_HZ = 130.8127826502993
-_UPPER_LO_HZ = 164.81377845643496
+# Smooth register crossover across C3..F3 [130.81, 174.61) Hz eliminates the former [130.8, 164.8) Hz dead zone:
+# Bass fundamentals: [36.7, 174.6) Hz (D1..F3); Upper harmony: [130.8, 2637) Hz (C3..E7).
+_CROSSOVER_LO_HZ = 130.8127826502993  # C3 (MIDI 48)
+_CROSSOVER_HI_HZ = 174.61411571650194  # F3 (MIDI 53)
+_BASS_HI_HZ = _CROSSOVER_HI_HZ
+_UPPER_LO_HZ = _CROSSOVER_LO_HZ
 _UPPER_HI_HZ = 2637.02045530296
 _HARMONIC_WEIGHTS = (1.0, 0.7, 0.4, 0.2)
 
@@ -55,18 +58,25 @@ _BASE_TEMPLATES: dict[str, tuple[tuple[int, float], ...]] = {
 }
 
 
-def _build_unit_templates() -> list[tuple[int, str, np.ndarray, frozenset[int]]]:
-    bank: list[tuple[int, str, np.ndarray, frozenset[int]]] = []
+def _build_unit_templates() -> list[tuple[int, str, np.ndarray, np.ndarray | None, frozenset[int]]]:
+    bank: list[tuple[int, str, np.ndarray, np.ndarray | None, frozenset[int]]] = []
     for root in range(12):
         for quality, pairs in _BASE_TEMPLATES.items():
             vec = np.zeros(12, dtype=np.float64)
+            rl_vec = np.zeros(12, dtype=np.float64)
             pcs = set()
             for iv, w in pairs:
                 pc = (root + iv) % 12
                 vec[pc] = w
+                if iv != 0:
+                    rl_vec[pc] = w
                 pcs.add(pc)
             vec /= float(np.linalg.norm(vec))
-            bank.append((root, quality, vec, frozenset(pcs)))
+            # 4-note seventh/sixth qualities commonly omit the root from upper voicings when bass supplies root.
+            rl_unit: np.ndarray | None = None
+            if len(pairs) >= 4 and float(np.linalg.norm(rl_vec)) > 1e-12:
+                rl_unit = rl_vec / float(np.linalg.norm(rl_vec))
+            bank.append((root, quality, vec, rl_unit, frozenset(pcs)))
     return bank
 
 
@@ -183,14 +193,69 @@ def _estimate_tuning_cents(cqt_mag: np.ndarray, freqs: np.ndarray) -> float:
     return round(float(np.clip(est, -50.0, 50.0)), 2)
 
 
-def _fold_cqt_to_chroma(spec_bins: np.ndarray, freqs: np.ndarray, lo_hz: float, hi_hz: float, tuning_cents: float) -> np.ndarray:
+def _peel_cqt_harmonics(spec_bins: np.ndarray, *, bpo: int = _BINS_PER_OCT) -> np.ndarray:
+    """Peel h=2..5 harmonic overtones low-to-high on a 1D CQT slice so 3f/5f partials do not inject phantom fifths/thirds."""
+    clean = np.asarray(spec_bins, dtype=np.float64).copy()
+    n_bins = len(clean)
+    if n_bins < bpo + 4:
+        return clean
+    max_mag = float(np.max(clean))
+    if max_mag <= 1e-12:
+        return clean
+    h_specs = (
+        (bpo, 0.50),
+        (int(round(bpo * math.log2(3.0))), 0.30),
+        (2 * bpo, 0.16),
+        (int(round(bpo * math.log2(5.0))), 0.08),
+    )
+    lobe_offs = np.arange(-2, 3, dtype=np.int32)
+    lobe_shape = np.exp(-0.5 * (lobe_offs.astype(np.float64) / 0.88) ** 2)
+    floor = 0.05 * max_mag
+    for k in range(1, n_bins - bpo):
+        e0 = float(clean[k])
+        if e0 < floor or e0 < float(clean[k - 1]) or e0 < float(clean[k + 1]):
+            continue
+        for off, ratio in h_specs:
+            kh = k + off
+            if kh >= n_bins:
+                break
+            local_pk = float(np.max(clean[max(0, kh - 1) : min(n_bins, kh + 2)]))
+            sub_amp = min(local_pk, ratio * e0)
+            if sub_amp <= 0.0:
+                continue
+            for d_i, w_l in zip(lobe_offs, lobe_shape):
+                idx = int(kh + d_i)
+                if 0 <= idx < n_bins:
+                    clean[idx] = max(0.0, clean[idx] - sub_amp * float(w_l))
+    return clean
+
+
+def _fold_cqt_to_chroma(
+    spec_bins: np.ndarray,
+    freqs: np.ndarray,
+    lo_hz: float,
+    hi_hz: float,
+    tuning_cents: float,
+    *,
+    crossover_taper: str | None = None,
+) -> np.ndarray:
     """Fold CQT bins in [lo_hz, hi_hz) into 12-bin pitch-class chroma (C..B) using tuning-adjusted MIDI."""
     mask = (freqs >= lo_hz) & (freqs < hi_hz)
     chroma = np.zeros(12, dtype=np.float64)
     if not np.any(mask):
         return chroma
     f_sel = freqs[mask]
-    mags = spec_bins[mask]
+    mags = spec_bins[mask].astype(np.float64, copy=True)
+    if crossover_taper == "upper":
+        in_x = (f_sel >= _CROSSOVER_LO_HZ) & (f_sel < _CROSSOVER_HI_HZ)
+        if np.any(in_x):
+            frac = (f_sel[in_x] - _CROSSOVER_LO_HZ) / (_CROSSOVER_HI_HZ - _CROSSOVER_LO_HZ)
+            mags[in_x] *= 0.5 * (1.0 - np.cos(np.pi * np.clip(frac, 0.0, 1.0)))
+    elif crossover_taper == "bass":
+        in_x = (f_sel >= _CROSSOVER_LO_HZ) & (f_sel < _CROSSOVER_HI_HZ)
+        if np.any(in_x):
+            frac = (f_sel[in_x] - _CROSSOVER_LO_HZ) / (_CROSSOVER_HI_HZ - _CROSSOVER_LO_HZ)
+            mags[in_x] *= 0.5 * (1.0 + np.cos(np.pi * np.clip(frac, 0.0, 1.0)))
     midi_f = 69.0 + 12.0 * np.log2(f_sel / 440.0) - (tuning_cents / 100.0)
     nearest = np.rint(midi_f).astype(int)
     dist = np.abs(midi_f - nearest)
@@ -206,7 +271,7 @@ def _fold_cqt_to_chroma(spec_bins: np.ndarray, freqs: np.ndarray, lo_hz: float, 
 
 
 def _bass_harmonic_salience(mean_spec: np.ndarray, freqs: np.ndarray, tuning_cents: float) -> tuple[np.ndarray, bool]:
-    """Compute h=1..4 harmonic-salience weighted bass pitch-class distribution for D1..C3 fundamentals.
+    """Compute h=1..4 harmonic-salience weighted bass pitch-class distribution for D1..F3 fundamentals.
 
     Returns (salience_l1_12, weak_fundamental_risk).
     """
@@ -217,7 +282,9 @@ def _bass_harmonic_salience(mean_spec: np.ndarray, freqs: np.ndarray, tuning_cen
     n_bins = len(mean_spec)
     if len(bass_idx) == 0:
         return sal_pc, False
+    core_bass_idx = np.where((freqs >= _F_MIN * 0.98) & (freqs < _CROSSOVER_LO_HZ))[0]
     max_bass_h1 = float(np.max(mean_spec[bass_idx]))
+    has_deep_bass = bool(len(core_bass_idx) and float(np.max(mean_spec[core_bass_idx])) >= 0.45 * max_bass_h1)
     # Compute bin-level harmonic salience first, then fold local peaks only so mainlobe skirts don't smear adjacent semitones.
     sal_bins = np.zeros(len(bass_idx), dtype=np.float64)
     for pos, k in enumerate(bass_idx):
@@ -243,7 +310,17 @@ def _bass_harmonic_salience(mean_spec: np.ndarray, freqs: np.ndarray, tuning_cen
         right = float(sal_bins[pos + 1]) if pos + 1 < len(sal_bins) else 0.0
         if sc < left or sc < right:
             continue
-        midi_f = 69.0 + 12.0 * np.log2(freqs[k] / 440.0) - (tuning_cents / 100.0)
+        fk = float(freqs[k])
+        if fk >= _CROSSOVER_LO_HZ:
+            frac = min(1.0, max(0.0, (fk - _CROSSOVER_LO_HZ) / (_CROSSOVER_HI_HZ - _CROSSOVER_LO_HZ)))
+            taper = 0.5 * (1.0 + math.cos(math.pi * frac))
+            # When a real D1..B2 bass fundamental is already present, suppress C3..F3 overtone/tenor takeover.
+            if has_deep_bass:
+                taper *= 0.35
+            sc *= taper
+            if sc <= 0.0:
+                continue
+        midi_f = 69.0 + 12.0 * np.log2(fk / 440.0) - (tuning_cents / 100.0)
         nearest = int(round(midi_f))
         pc = nearest % 12
         if sc > sal_pc[pc]:
@@ -261,7 +338,7 @@ def _score_jazz_chords(
     bass_salient: bool,
     key_context: dict | None,
 ) -> list[dict]:
-    """Score 144 jazz chord templates (12 roots x 12 qualities) with cardinality-fair L2 cosine + bass salience."""
+    """Score 144 jazz chord templates (12 roots x 12 qualities) with cardinality-fair L2 cosine + bass/rootless salience."""
     u_norm = float(np.linalg.norm(upper_chroma))
     if u_norm <= 1e-12:
         return []
@@ -270,16 +347,21 @@ def _score_jazz_chords(
     bass_top_mass = float(bass_salience[bass_top_pc]) if bass_salient else 0.0
 
     scored: list[dict] = []
-    # 11 fixed templates
-    for root, quality, t_unit, core_pcs in _TEMPLATE_BANK:
-        cos_upper = float(np.dot(u, t_unit))
+    # 11 fixed templates (supporting both rooted and root-in-bass/rootless upper structures)
+    for root, quality, t_unit, t_rl_unit, core_pcs in _TEMPLATE_BANK:
+        cos_rooted = float(np.dot(u, t_unit))
         bass_root_mass = float(bass_salience[root]) if bass_salient else 0.0
+        cos_upper = cos_rooted
+        if bass_salient and bass_root_mass >= 0.38 and t_rl_unit is not None:
+            cos_rl = float(np.dot(u, t_rl_unit))
+            cos_upper = max(cos_rooted, 0.98 * cos_rl)
         total = (0.78 * cos_upper + 0.22 * bass_root_mass) if bass_salient else cos_upper
         slash_pc = None
         if bass_salient and bass_top_mass >= 0.40 and bass_top_pc != root:
             slash_pc = bass_top_pc
-            # Slight bonus when bass cleanly explains a pedal/inversion
-            total = max(total, 0.78 * cos_upper + 0.16 * bass_top_mass)
+            # Reward genuine pedal/slash chords without letting upper subsets hijack a clear bass-rooted 7th chord
+            slash_bonus = 0.14 if bass_top_pc in core_pcs else 0.16
+            total = max(total, 0.78 * cos_rooted + slash_bonus * bass_top_mass)
         # Detect prominent upper tensions outside core_pcs
         tensions_pc = [
             int((root + iv) % 12)
@@ -303,15 +385,22 @@ def _score_jazz_chords(
         alt_ivs = (1, 3, 6, 8)
         alt_ranked = sorted(alt_ivs, key=lambda iv: -u[(root + iv) % 12])[:2]
         t_vec = np.zeros(12, dtype=np.float64)
+        rl_vec = np.zeros(12, dtype=np.float64)
         for iv, w in ((0, 0.90), (4, 1.0), (10, 1.0)):
             t_vec[(root + iv) % 12] = w
+            if iv != 0:
+                rl_vec[(root + iv) % 12] = w
         for iv in alt_ranked:
             t_vec[(root + iv) % 12] = 0.70
+            rl_vec[(root + iv) % 12] = 0.70
         t_unit = t_vec / float(np.linalg.norm(t_vec))
+        rl_unit = rl_vec / float(np.linalg.norm(rl_vec))
+        bass_root_mass = float(bass_salience[root]) if bass_salient else 0.0
         raw_cos = float(np.dot(u, t_unit))
+        if bass_salient and bass_root_mass >= 0.38:
+            raw_cos = max(raw_cos, 0.98 * float(np.dot(u, rl_unit)))
         nat_penalty = 0.12 * float(u[(root + 7) % 12] + u[(root + 2) % 12])
         cos_upper = max(0.0, raw_cos - nat_penalty)
-        bass_root_mass = float(bass_salience[root]) if bass_salient else 0.0
         total = (0.78 * cos_upper + 0.22 * bass_root_mass) if bass_salient else cos_upper
         slash_pc = bass_top_pc if (bass_salient and bass_top_mass >= 0.40 and bass_top_pc != root) else None
         scored.append(
@@ -489,17 +578,48 @@ def analyze_jazz_harmony(
             flatness = 1.0
 
         # Raw bass chroma (measurement) + harmonic salience bass distribution (for chord hypothesis)
-        bass_chroma_raw = _fold_cqt_to_chroma(raw_slice_spec, freqs, _F_MIN * 0.98, _BASS_HI_HZ, tuning_cents)
+        bass_chroma_raw = _fold_cqt_to_chroma(
+            raw_slice_spec, freqs, _F_MIN * 0.98, _BASS_HI_HZ, tuning_cents, crossover_taper="bass"
+        )
         b_norm = float(np.linalg.norm(bass_chroma_raw))
         bass_chroma_unit = (bass_chroma_raw / b_norm) if b_norm > 1e-12 else bass_chroma_raw
 
         bass_sal, weak_fund = _bass_harmonic_salience(raw_slice_spec, freqs, tuning_cents)
-        bass_energy = float(np.sqrt(np.mean(raw_slice_spec[freqs < _BASS_HI_HZ] ** 2))) if np.any(freqs < _BASS_HI_HZ) else 0.0
+        bass_mask = freqs < _BASS_HI_HZ
+        if np.any(bass_mask):
+            f_b = freqs[bass_mask]
+            b_mags = raw_slice_spec[bass_mask].astype(np.float64, copy=True)
+            in_xb = (f_b >= _CROSSOVER_LO_HZ) & (f_b < _CROSSOVER_HI_HZ)
+            if np.any(in_xb):
+                frac_b = (f_b[in_xb] - _CROSSOVER_LO_HZ) / (_CROSSOVER_HI_HZ - _CROSSOVER_LO_HZ)
+                b_mags[in_xb] *= 0.5 * (1.0 + np.cos(np.pi * np.clip(frac_b, 0.0, 1.0)))
+            bass_energy = float(np.sqrt(np.sum(b_mags * b_mags)))
+            max_bass_mag = float(np.max(b_mags))
+        else:
+            bass_energy = 0.0
+            max_bass_mag = 0.0
+        max_upper_mag = float(np.max(u_mags)) if len(u_mags) else 0.0
         bass_db = round(20.0 * math.log10(max(bass_energy, 1e-12)), 2)
-        bass_salient = bool(bass_db >= _RMS_FLOOR_DB and float(np.sum(bass_sal)) > 0.5)
+        bass_salient = bool(
+            bass_db >= _RMS_FLOOR_DB
+            and float(np.sum(bass_sal)) > 0.5
+            and max_bass_mag >= 0.08 * max_upper_mag
+        )
 
-        # Upper chroma: log-compressed, floor-subtracted, L2-normalized
-        u_raw = _fold_cqt_to_chroma(upper_slice_spec, freqs, _UPPER_LO_HZ, _UPPER_HI_HZ, tuning_cents)
+        # Preserve raw unpeeled upper chroma alongside harmonic-peeled upper chroma (for chord hypotheses)
+        u_unpeeled = _fold_cqt_to_chroma(
+            upper_slice_spec, freqs, _UPPER_LO_HZ, _UPPER_HI_HZ, tuning_cents, crossover_taper="upper"
+        )
+        u_unp_norm = float(np.linalg.norm(u_unpeeled))
+        raw_upper_chroma_unit = (u_unpeeled / u_unp_norm) if u_unp_norm > 1e-12 else u_unpeeled
+
+        # Peel h=2..5 overtones across full-band spectrum (removing bass 3f/5f & mid-voice 3f ghosts) before folding
+        full_for_peel = raw_slice_spec.copy()
+        full_for_peel[upper_mask] = upper_slice_spec[upper_mask]
+        peeled_spec = _peel_cqt_harmonics(full_for_peel)
+        u_raw = _fold_cqt_to_chroma(
+            peeled_spec, freqs, _UPPER_LO_HZ, _UPPER_HI_HZ, tuning_cents, crossover_taper="upper"
+        )
         u_ref = max(float(np.max(u_raw)), 1e-9)
         u_log = np.log1p(12.0 * u_raw / u_ref)
         u_log = np.maximum(0.0, u_log - float(np.min(u_log)))
@@ -517,6 +637,7 @@ def analyze_jazz_harmony(
             "pitch_class_order": list(PITCH_NAMES),
             "bass_chroma": [round(float(x), 6) for x in bass_chroma_unit],
             "upper_chroma": [round(float(x), 6) for x in upper_chroma_unit],
+            "raw_upper_chroma": [round(float(x), 6) for x in raw_upper_chroma_unit],
             "bass_salient": bass_salient,
             "bass_rms_dbfs": bass_db,
             "upper_rms_dbfs": rms_db,
