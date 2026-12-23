@@ -290,7 +290,7 @@ def _probe(path: Path, executable: str) -> dict:
 
 
 def _scan(path: Path) -> dict:
-    frames = nonfinite = nonzero = overs = 0
+    frames = nonfinite = nonzero = overs = sustained_clip_runs = 0
     peak = squared = 0.0
     with sf.SoundFile(path) as source:
         channels, rate = source.channels, source.samplerate
@@ -303,7 +303,19 @@ def _scan(path: Path) -> dict:
             overs += int(np.count_nonzero(np.abs(values) >= 1))
             peak = max(peak, float(np.max(np.abs(values), initial=0)))
             squared += float(np.dot(values, values))
+            if len(block) >= 3:
+                clipped = np.abs(block) >= 1.0
+                for ch in range(channels):
+                    c = clipped[:, ch]
+                    if np.any(c):
+                        # Count runs of >= 3 consecutive full-scale samples (sustained hard clipping)
+                        padded = np.concatenate(([False], c, [False]))
+                        diffs = np.diff(padded.astype(np.int8))
+                        starts = np.where(diffs == 1)[0]
+                        ends = np.where(diffs == -1)[0]
+                        sustained_clip_runs += int(np.sum((ends - starts) >= 3))
     rms = math.sqrt(squared / max(1, frames * channels))
+    inter_sample_only = bool(overs > 0 and sustained_clip_runs == 0)
     reasons = []
     if frames == 0 or nonfinite:
         reasons.append("empty_or_nonfinite")
@@ -313,8 +325,12 @@ def _scan(path: Path) -> dict:
         reasons.append("near_silence_rms_at_or_below_minus_60_dbfs")
     if overs:
         reasons.append("samples_at_or_above_full_scale")
+    if sustained_clip_runs:
+        reasons.append("sustained_hard_clipping")
     return {"frames": frames, "sample_rate": rate, "channels": channels,
             "nonfinite_samples": nonfinite, "nonzero_samples": nonzero, "full_scale_samples": overs,
+            "sustained_clip_runs": sustained_clip_runs,
+            "inter_sample_overshoot_only": inter_sample_only,
             "sample_peak_dbfs": 20 * math.log10(peak) if peak else None,
             "rms_dbfs": 20 * math.log10(rms) if rms else None,
             "status": "usable" if not reasons else "needs_review", "reasons": reasons,

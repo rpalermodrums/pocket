@@ -6017,3 +6017,248 @@ def certify_recording_phrase_grid(
         "evidence_status": "hypothesis",
         "automatic_edit_authorized": False,
     }
+
+
+def estimate_phase_histogram_bpm(
+    audio_path: str,
+    start_sec: float = 0.0,
+    window_sec: float = 180.0,
+    bpm_min: float = 80.0,
+    bpm_max: float = 190.0,
+    band_low_hz: float = 60.0,
+    band_high_hz: float = 240.0,
+) -> dict:
+    """Estimate exact BPM to 0.005 BPM via a 48-bin kick-flux phase histogram.
+
+    Using explicit ``bpm_min``/``bpm_max`` bounds avoids half/double-time folds
+    on extreme tempos (e.g., 172-175 BPM DnB or 136-146 BPM hardgroove).
+    """
+    if bpm_min <= 20.0 or bpm_max >= 400.0 or bpm_max <= bpm_min:
+        raise PocketError("Invalid bpm_min/bpm_max bounds", code="invalid_bpm_range")
+
+    inf = sf.info(audio_path)
+    sr = int(inf.samplerate)
+    f0 = max(0, round(float(start_sec) * sr))
+    f1 = min(inf.frames, round((float(start_sec) + float(window_sec)) * sr))
+    if f1 - f0 < sr * 8:
+        raise PocketError("Audio span too short (< 8s) for phase-histogram BPM estimation", code="span_too_short")
+
+    pcm, _ = sf.read(audio_path, start=f0, stop=f1, dtype="float64", always_2d=True)
+    mono = np.mean(pcm, axis=1)
+    hi = min(float(band_high_hz), sr * 0.45)
+    lo = max(20.0, min(float(band_low_hz), hi * 0.8))
+    p = sosfiltfilt(butter(3, [lo, hi], btype="bandpass", fs=sr, output="sos"), mono)
+
+    hop = max(1, round(0.002 * sr))
+    nf = len(p) // hop
+    e = np.sqrt(np.mean(p[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+    fl = np.maximum(0.0, np.diff(e, prepend=e[0]))
+    t = np.arange(nf, dtype=np.float64) * (hop / float(sr))
+
+    def _sharpness(bpm: float) -> float:
+        spb = 60.0 / bpm
+        bins = np.floor(((t % spb) / spb) * 48.0).astype(int) % 48
+        h = np.bincount(bins, weights=fl, minlength=48)
+        return float(h.max() / (h.mean() + 1e-9))
+
+    best_b, best_s = float(bpm_min), -1.0
+    for b in np.arange(float(bpm_min), float(bpm_max) + 0.001, 0.05):
+        s = _sharpness(float(b))
+        if s > best_s:
+            best_s, best_b = s, float(b)
+
+    lo_fine = max(float(bpm_min), best_b - 0.1)
+    hi_fine = min(float(bpm_max), best_b + 0.1)
+    for b in np.arange(lo_fine, hi_fine + 0.0001, 0.005):
+        s = _sharpness(float(b))
+        if s > best_s:
+            best_s, best_b = s, float(b)
+
+    return {
+        "schema": "pocket.phase-hist-bpm/v1",
+        "audio_path": str(audio_path),
+        "bpm": round(best_b, 3),
+        "sharpness": round(best_s, 3),
+        "bpm_min": float(bpm_min),
+        "bpm_max": float(bpm_max),
+        "window_sec": round((f1 - f0) / float(sr), 3),
+        "evidence_status": "hypothesis",
+        "automatic_edit_authorized": False,
+    }
+
+
+def lock_kick_and_clap_grid(
+    audio_path: str,
+    native_bpm: float,
+    start_sec: float = 0.0,
+    duration_beats: float = 128.0,
+) -> dict:
+    """Solve beat-1 start time and 2-endpoint linear warp markers via 80-260 Hz kick-punch + beat-2/4 clap parity."""
+    nbpm = float(native_bpm)
+    if nbpm <= 20.0 or nbpm >= 400.0:
+        raise PocketError("native_bpm must be in (20, 400)", code="invalid_bpm")
+    spb = 60.0 / nbpm
+    bar_s = 4.0 * spb
+
+    inf = sf.info(audio_path)
+    sr = int(inf.samplerate)
+    dur_s = float(inf.duration)
+    pcm, _ = sf.read(audio_path, dtype="float64", always_2d=True)
+    mono_all = np.mean(pcm, axis=1)
+
+    r0 = max(0.0, float(start_sec) - 4.0)
+    r1 = min(dur_s, float(start_sec) + min(180.0, float(duration_beats) * spb))
+    mono = mono_all[round(r0 * sr) : round(r1 * sr)]
+    if len(mono) < sr * 4:
+        raise PocketError("Audio span too short for kick/clap grid lock", code="span_too_short")
+
+    punch = sosfiltfilt(butter(3, [80.0, min(260.0, sr * 0.45)], btype="bandpass", fs=sr, output="sos"), mono)
+    hop = max(1, round(0.001 * sr))
+    frame_ms = hop * 1000.0 / float(sr)
+    nf = len(punch) // hop
+    e_p = np.sqrt(np.mean(punch[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+    flux = np.maximum(0.0, np.diff(e_p, prepend=e_p[0]))
+    flux /= float(np.std(flux)) + 1e-9
+
+    per_ms = spb * 1000.0
+    n_bins = max(10, int(round(per_ms)))
+    t_ms = (r0 * 1000.0) + np.arange(nf, dtype=np.float64) * frame_ms
+    bins = (np.round((t_ms % per_ms) * n_bins / per_ms).astype(int)) % n_bins
+    hist = np.bincount(bins, weights=flux, minlength=n_bins)
+    sm = np.convolve(np.pad(hist, 2, mode="wrap"), [0.15, 0.2, 0.3, 0.2, 0.15], mode="valid")
+    peak_ms = int(np.argmax(sm)) * (per_ms / n_bins)
+    beat_phi = ((peak_ms - 8.0) % per_ms) / 1000.0
+
+    clap = sosfiltfilt(butter(3, [900.0, min(4500.0, sr * 0.45)], btype="bandpass", fs=sr, output="sos"), mono)
+    clap_e = np.sqrt(np.mean(clap[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+    k_win = min(80, max(1, nf // 4))
+    clap_win = np.convolve(clap_e, np.ones(k_win) / float(k_win), mode="same")
+    clap_win /= float(np.mean(clap_win)) + 1e-9
+
+    best_bar_off, best_sc = 0, -1e9
+    for off in range(4):
+        c_bar0 = beat_phi + off * spb
+        k0 = max(0, math.ceil((r0 + 0.2 - c_bar0) / bar_s))
+        k1 = math.floor((r1 - 0.5 - c_bar0) / bar_s)
+        if k1 - k0 < 2:
+            continue
+        b_times = c_bar0 + np.arange(k0, k1, dtype=np.float64) * bar_s
+
+        def _sample(b_add: float, arr: np.ndarray, _bt: np.ndarray = b_times, shift_ms: float = 0.0) -> float:
+            idxs = np.clip(
+                np.round(((_bt + b_add * spb + shift_ms / 1000.0 - r0) * float(sr) / float(hop))).astype(int),
+                0,
+                nf - 1,
+            )
+            return float(np.mean(arr[idxs]))
+
+        clap_24 = _sample(1.0, clap_win, shift_ms=35.0) + _sample(3.0, clap_win, shift_ms=35.0)
+        clap_13 = _sample(0.0, clap_win, shift_ms=35.0) + _sample(2.0, clap_win, shift_ms=35.0)
+        sc = 4.0 * (clap_24 - clap_13) + 0.35 * _sample(0.0, flux)
+        if sc > best_sc:
+            best_sc, best_bar_off = sc, off
+
+    bar1_phi = (beat_phi + best_bar_off * spb) % bar_s
+    n_bar = max(0, round((float(start_sec) - bar1_phi) / bar_s))
+    snapped_st = bar1_phi + n_bar * bar_s
+    while snapped_st > bar_s and (dur_s - snapped_st) < (float(duration_beats) * spb + 0.5):
+        snapped_st -= bar_s
+
+    beat_phi = snapped_st % spb
+    t_zero = beat_phi if beat_phi >= 0.002 else 0.0
+    start_beat_idx = max(0, round((snapped_st - t_zero) / spb))
+    snapped_st = t_zero + start_beat_idx * spb
+    end_sec = round(max(t_zero + spb, dur_s - 0.005), 8)
+    end_beat = round((end_sec - t_zero) / spb, 6)
+
+    return {
+        "schema": "pocket.kick-clap-grid-lock/v1",
+        "native_bpm": nbpm,
+        "source_start_sec": round(snapped_st, 6),
+        "loop_start_beat": float(start_beat_idx),
+        "warp_markers": [[round(t_zero, 8), 0.0], [end_sec, end_beat]],
+        "bar_offset_beats": best_bar_off,
+        "evidence_status": "hypothesis",
+        "automatic_edit_authorized": False,
+    }
+
+
+def compute_drift_tracked_warps(
+    audio_path: str,
+    nominal_bpm: float,
+    start_sec: float = 0.0,
+    duration_beats: float | None = None,
+    segment_bars: int = 16,
+    max_segment_correction_ms: float = 45.0,
+) -> dict:
+    """Compute segmented multi-point warp markers to track gradual vinyl/analog BPM drift.
+
+    Anchors every ``segment_bars`` bars to local 80-260 Hz kick-punch flux while
+    clamping per-segment adjustments to ``max_segment_correction_ms`` so
+    breakdowns cannot pull markers off-grid.
+    """
+    nbpm = float(nominal_bpm)
+    if nbpm <= 20.0 or nbpm >= 400.0:
+        raise PocketError("nominal_bpm must be in (20, 400)", code="invalid_bpm")
+    if segment_bars < 4:
+        raise PocketError("segment_bars must be >= 4", code="invalid_segment_bars")
+
+    inf = sf.info(audio_path)
+    sr = int(inf.samplerate)
+    dur_s = float(inf.duration)
+    spb = 60.0 / nbpm
+    step_beats = float(segment_bars * 4)
+
+    pcm, _ = sf.read(audio_path, dtype="float64", always_2d=True)
+    mono = np.mean(pcm, axis=1)
+    punch = sosfiltfilt(butter(3, [80.0, min(260.0, sr * 0.45)], btype="bandpass", fs=sr, output="sos"), mono)
+    hop = max(1, round(0.002 * sr))
+    dt = hop / float(sr)
+    nf = len(punch) // hop
+    e = np.sqrt(np.mean(punch[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+    flux = np.maximum(0.0, np.diff(e, prepend=e[0]))
+
+    total_beats = float(duration_beats) if duration_beats is not None else max(step_beats, (dur_s - start_sec - 0.5) / spb)
+    markers: list[list[float]] = [[round(float(start_sec), 6), 0.0]]
+    segment_offsets_ms: list[float] = []
+
+    cur_sec = float(start_sec)
+    cur_beat = 0.0
+    max_corr_s = float(max_segment_correction_ms) / 1000.0
+
+    while cur_beat + step_beats <= total_beats + 1e-6:
+        pred_next_sec = cur_sec + step_beats * spb
+        if pred_next_sec >= dur_s - 0.5:
+            break
+        # Measure local kick-punch phase offset in the window [cur_sec, pred_next_sec]
+        i0 = max(0, round(cur_sec / dt))
+        i1 = min(nf, round(pred_next_sec / dt))
+        offset_s = 0.0
+        if i1 - i0 >= 200:
+            t_seg = np.arange(i0, i1, dtype=np.float64) * dt
+            phase = ((t_seg - cur_sec) % spb) / spb
+            b64 = np.floor(((phase + 1.0 / 128.0) % 1.0) * 64.0).astype(int) % 64
+            hist = np.bincount(b64, weights=flux[i0:i1], minlength=64)
+            if float(hist.max()) > float(hist.mean()) * 1.8:
+                pk = int(np.argmax(hist))
+                if pk > 32:
+                    pk -= 64
+                raw_off = (pk / 64.0) * spb
+                offset_s = max(-max_corr_s, min(max_corr_s, raw_off))
+
+        next_sec = max(cur_sec + step_beats * spb * 0.85, pred_next_sec + offset_s)
+        cur_beat += step_beats
+        cur_sec = next_sec
+        markers.append([round(cur_sec, 6), round(cur_beat, 6)])
+        segment_offsets_ms.append(round(offset_s * 1000.0, 2))
+
+    return {
+        "schema": "pocket.drift-tracked-warps/v1",
+        "nominal_bpm": nbpm,
+        "segment_bars": int(segment_bars),
+        "warp_markers": markers,
+        "segment_offsets_ms": segment_offsets_ms,
+        "total_cumulative_drift_ms": round(sum(segment_offsets_ms), 2),
+        "evidence_status": "hypothesis",
+        "automatic_edit_authorized": False,
+    }

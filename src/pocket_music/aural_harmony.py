@@ -697,14 +697,16 @@ def assess_chroma_dissonance(
     *,
     shift_cents_a: float = 0.0,
     shift_cents_b: float = 0.0,
+    min_tonal_confidence_threshold: float = 0.06,
 ) -> dict:
     """Measure label-free acoustic dissonance between two overlapping pitch-class distributions.
 
     Combines shared 7-note diatonic scale coverage (can both tracks live inside one diatonic
     collection?), excess simultaneous minor-2nd (+/- 1 semitone) clash energy, prominent
     pitch-class semitone collisions (catching melodic semitone clashes even when each track's
-    internal diatonic roughness is high), and microtonal varispeed detuning clash when either
-    deck is shifted by a fractional semitone.
+    internal diatonic roughness is high), microtonal varispeed detuning clash when either
+    deck is shifted by a fractional semitone, and normalized entropy tonal-confidence gating
+    so atonal/percussive spans do not trigger false-positive harmonic clashes.
     """
     va = np.maximum(0.0, np.asarray(pcp_a, dtype=np.float64))
     vb = np.maximum(0.0, np.asarray(pcp_b, dtype=np.float64))
@@ -720,12 +722,25 @@ def assess_chroma_dissonance(
             "split_third_conflict": False,
             "split_third_details": [],
             "color_tone_semitone_clash": 0.0,
+            "tonal_confidence_a": 0.0,
+            "tonal_confidence_b": 0.0,
+            "gated_by_low_tonality": True,
             "acoustic_clash": False,
         }
     pa = _shift_chroma_continuous(va / sa, shift_cents_a)
     pb = _shift_chroma_continuous(vb / sb, shift_cents_b)
     pa = pa / max(float(np.sum(pa)), 1e-12)
     pb = pb / max(float(np.sum(pb)), 1e-12)
+
+    def _tonal_conf(p: np.ndarray) -> float:
+        nz = p[p > 1e-12]
+        ent = -float(np.sum(nz * np.log(nz)))
+        return max(0.0, min(1.0, 1.0 - ent / math.log(12.0)))
+
+    tc_a = _tonal_conf(pa)
+    tc_b = _tonal_conf(pb)
+    low_tonality = min(tc_a, tc_b) < float(min_tonal_confidence_threshold)
+
     combined = 0.5 * (pa + pb)
     best_diatonic = max(float(np.dot(combined, np.roll(_MAJ_SCALE_MASK, r))) for r in range(12))
 
@@ -752,7 +767,7 @@ def assess_chroma_dissonance(
     # 1. Original excess minor-2nd beating outside a diatonic collection, OR
     # 2. Prominent minor-2nd pitch-class collisions with positive excess roughness (catches
     #    rich melodic semitone clashes like E maj vs Eb min without false-firing on broadband percussion), OR
-    # 3. Microtonal varispeed detuning (>= 18 cents modulo 100c) between overlapping tonal decks.
+    # 3. Microtonal varispeed detuning (>= 18 cents modulo 100c) between overlapping tonal decks, OR
     # 4. Split-third / b2-M2 / b6-M6 contradiction over a shared tonic, or simultaneous semitone
     #    clash between exclusive color tones once the shared root+fifth drone is removed. Both are
     #    skipped for near-flat (noise-like) distributions.
@@ -767,7 +782,7 @@ def assess_chroma_dissonance(
         color_clash >= _COLOR_CLASH_STRONG
         or (color_clash >= _COLOR_CLASH_MIN and best_diatonic < _COLOR_DIATONIC_MAX)
     )
-    acoustic_clash = bool(
+    raw_clash = bool(
         (best_diatonic < 0.78 and excess_r > 0.035)
         or (excess_r > 0.12 and best_diatonic < 0.90)
         or (peak_semitone_clash >= 0.085 and excess_r >= 0.012 and best_diatonic < 0.86)
@@ -775,6 +790,8 @@ def assess_chroma_dissonance(
         or split_third_conflict
         or color_clash_fires
     )
+    gated_by_low_tonality = bool(low_tonality and not microtonal_detune_clash)
+    acoustic_clash = False if gated_by_low_tonality else raw_clash
     return {
         "shared_diatonic_fit": round(best_diatonic, 4),
         "cross_semitone_roughness": round(cross_r, 4),
@@ -785,6 +802,9 @@ def assess_chroma_dissonance(
         "split_third_conflict": split_third_conflict,
         "split_third_details": split["details"],
         "color_tone_semitone_clash": round(color_clash, 4),
+        "tonal_confidence_a": round(tc_a, 4),
+        "tonal_confidence_b": round(tc_b, 4),
+        "gated_by_low_tonality": gated_by_low_tonality,
         "acoustic_clash": acoustic_clash,
     }
 
