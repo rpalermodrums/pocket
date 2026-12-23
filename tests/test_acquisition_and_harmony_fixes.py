@@ -28,13 +28,15 @@ def test_scan_distinguishes_inter_sample_overshoot_from_sustained_clipping(tmp_p
     assert r_isp["inter_sample_overshoot_only"] is True
     assert "sustained_hard_clipping" not in r_isp["reasons"]
 
-    # Case 2: sustained hard digital clipping (>= 3 consecutive full-scale samples)
-    hard = base.copy()
+    # Case 2: sustained hard digital clipping (>= 3 consecutive full-scale samples, including across 65536 block boundary)
+    n_long = 70000
+    hard = 0.25 * np.sin(2.0 * np.pi * 440.0 * np.arange(n_long) / sr)
     hard[2000:2008] = 1.0
+    hard[65535:65538] = 1.0  # straddles 65536-frame chunk boundary (1 + 2 = 3 consecutive samples)
     p_hard = tmp_path / "hard_clip.wav"
     sf.write(str(p_hard), np.stack([hard, hard], axis=1).astype(np.float32), sr, subtype="FLOAT")
     r_hard = _scan(p_hard)
-    assert r_hard["sustained_clip_runs"] >= 2  # both stereo channels
+    assert r_hard["sustained_clip_runs"] == 4  # 2 runs x 2 stereo channels
     assert r_hard["inter_sample_overshoot_only"] is False
     assert "sustained_hard_clipping" in r_hard["reasons"]
 

@@ -294,6 +294,7 @@ def _scan(path: Path) -> dict:
     peak = squared = 0.0
     with sf.SoundFile(path) as source:
         channels, rate = source.channels, source.samplerate
+        tail_clip_len = [0] * channels
         for block in source.blocks(blocksize=65536, dtype="float64", always_2d=True):
             frames += len(block)
             finite = np.isfinite(block)
@@ -303,17 +304,27 @@ def _scan(path: Path) -> dict:
             overs += int(np.count_nonzero(np.abs(values) >= 1))
             peak = max(peak, float(np.max(np.abs(values), initial=0)))
             squared += float(np.dot(values, values))
-            if len(block) >= 3:
-                clipped = np.abs(block) >= 1.0
-                for ch in range(channels):
-                    c = clipped[:, ch]
-                    if np.any(c):
-                        # Count runs of >= 3 consecutive full-scale samples (sustained hard clipping)
-                        padded = np.concatenate(([False], c, [False]))
-                        diffs = np.diff(padded.astype(np.int8))
-                        starts = np.where(diffs == 1)[0]
-                        ends = np.where(diffs == -1)[0]
-                        sustained_clip_runs += int(np.sum((ends - starts) >= 3))
+            with np.errstate(invalid="ignore"):
+                clipped = finite & (np.abs(block) >= 1.0)
+            for ch in range(channels):
+                c = clipped[:, ch]
+                prev_k = tail_clip_len[ch]
+                if not np.any(c):
+                    tail_clip_len[ch] = 0
+                    continue
+                if prev_k >= 3:
+                    if np.all(c):
+                        continue
+                    c = c[int(np.argmin(c)) :]
+                elif prev_k > 0:
+                    c = np.concatenate((np.ones(prev_k, dtype=bool), c))
+                # Count runs of >= 3 consecutive full-scale samples (sustained hard clipping)
+                padded = np.concatenate(([False], c, [False]))
+                diffs = np.diff(padded.astype(np.int8))
+                starts = np.where(diffs == 1)[0]
+                ends = np.where(diffs == -1)[0]
+                sustained_clip_runs += int(np.sum((ends - starts) >= 3))
+                tail_clip_len[ch] = int(ends[-1] - starts[-1]) if c[-1] else 0
     rms = math.sqrt(squared / max(1, frames * channels))
     inter_sample_only = bool(overs > 0 and sustained_clip_runs == 0)
     reasons = []
@@ -614,7 +625,7 @@ def audit_crate_candidates(
                 sr = int(info.samplerate)
                 ch = int(info.channels)
                 dur_s = float(info.frames) / float(sr) if sr > 0 else None
-            except Exception:
+            except (OSError, sf.SoundFileError, ValueError):
                 ffprobe = discover_external_tools()["tools"]["ffprobe"]["path"]
                 if ffprobe:
                     proc = subprocess.run(

@@ -615,7 +615,7 @@ def test_all_registered_provider_path_parameters_are_scoped():
     missed = []
     for name, spec in registry.items():
         for param, param_obj in spec.signature.parameters.items():
-            if param == "profile" or param.endswith("_profile"):
+            if param == "profile" or param.endswith("_profile") or (param.endswith("_profiles") and "path" not in param):
                 continue
             if param_obj.annotation in (bool, "bool"):
                 continue
@@ -949,3 +949,133 @@ def test_clasp_blocks_executable_overrides_and_manifest_workspace_escapes(clasp_
     assert status == 400
     _assert_valid_v3_error(body)
     assert body["code"] == "invalid_arguments"
+
+
+def test_set_render_audit_json_out_path_readonly_and_overwrite_gating(tmp_path: Path):
+    from test_set_render_audit import _make_fixture
+
+    ws_rw = tmp_path / "rw"
+    ws_ro = tmp_path / "ro"
+    ws_out = tmp_path / "outside"
+    ws_rw.mkdir()
+    ws_ro.mkdir()
+    ws_out.mkdir()
+
+    b_rw, a_rw = _make_fixture(ws_rw)
+    _make_fixture(ws_ro)
+
+    config = ClaspConfig(
+        workspaces=(
+            ClaspWorkspace("default", ws_rw.resolve(), read_only=False),
+            ClaspWorkspace("library", ws_ro.resolve(), read_only=True),
+        ),
+        include_builtin_apps=False,
+    )
+    server, thread = _serve(config)
+    try:
+        # 1. Read-only workspace succeeds when json_out_path is omitted/None
+        status, body, _ = _call(
+            server,
+            "/clasp/v1/providers/set_render_audit",
+            data={
+                "workspace": "library",
+                "arguments": {"build_dir": "build", "audition_dir": "audition", "json_out_path": None},
+            },
+        )
+        assert status == 200, body
+        assert body["result"]["schema"] == "pocket.set-render-audit/v1"
+
+        # 2. Read-only workspace refuses non-None json_out_path with 403
+        status, err, _ = _call(
+            server,
+            "/clasp/v1/providers/set_render_audit",
+            data={
+                "workspace": "library",
+                "arguments": {"build_dir": "build", "audition_dir": "audition", "json_out_path": "audit.json"},
+            },
+        )
+        assert status == 403, err
+        _assert_valid_v3_error(err)
+        assert err["code"] == "unsupported_profile"
+        assert not (ws_ro / "audit.json").exists()
+
+        # 3. Traversal outside workspace via json_out_path is refused with 403
+        status, err, _ = _call(
+            server,
+            "/clasp/v1/providers/set_render_audit",
+            data={
+                "arguments": {
+                    "build_dir": "build",
+                    "audition_dir": "audition",
+                    "json_out_path": "../outside/escaped.json",
+                }
+            },
+        )
+        assert status == 403, err
+        _assert_valid_v3_error(err)
+        assert err["code"] == "invalid_arguments"
+        assert not (ws_out / "escaped.json").exists()
+
+        # 4. Writable workspace writes fresh json_out_path once, then refuses overwrite
+        status, ok_body, _ = _call(
+            server,
+            "/clasp/v1/providers/set_render_audit",
+            data={
+                "arguments": {
+                    "build_dir": str(b_rw.relative_to(ws_rw)),
+                    "audition_dir": str(a_rw.relative_to(ws_rw)),
+                    "json_out_path": "audit_out.json",
+                }
+            },
+        )
+        assert status == 200, ok_body
+        written_bytes = (ws_rw / "audit_out.json").read_bytes()
+        assert len(written_bytes) > 50
+
+        status, dup_err, _ = _call(
+            server,
+            "/clasp/v1/providers/set_render_audit",
+            data={
+                "arguments": {
+                    "build_dir": "build",
+                    "audition_dir": "audition",
+                    "json_out_path": "audit_out.json",
+                }
+            },
+        )
+        assert status == 400, dup_err
+        _assert_valid_v3_error(dup_err)
+        assert (ws_rw / "audit_out.json").read_bytes() == written_bytes
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    # 5. Global read_only=True gateway also allows json_out_path=None and blocks non-None json_out_path
+    ro_gw_config = ClaspConfig(
+        workspaces=(ClaspWorkspace("default", ws_rw.resolve(), read_only=False),),
+        read_only=True,
+        include_builtin_apps=False,
+    )
+    server_ro, thread_ro = _serve(ro_gw_config)
+    try:
+        status, body, _ = _call(
+            server_ro,
+            "/clasp/v1/providers/set_render_audit",
+            data={"arguments": {"build_dir": "build", "audition_dir": "audition"}},
+        )
+        assert status == 200, body
+
+        status, err, _ = _call(
+            server_ro,
+            "/clasp/v1/providers/set_render_audit",
+            data={"arguments": {"build_dir": "build", "audition_dir": "audition", "json_out_path": "blocked.json"}},
+        )
+        assert status == 403, err
+        _assert_valid_v3_error(err)
+        assert err["code"] == "unsupported_profile"
+        assert not (ws_rw / "blocked.json").exists()
+    finally:
+        server_ro.shutdown()
+        server_ro.server_close()
+        thread_ro.join(timeout=2)

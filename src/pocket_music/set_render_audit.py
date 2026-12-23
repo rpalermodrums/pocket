@@ -105,14 +105,56 @@ def _bandpass(x: np.ndarray, sr: int, lo: float, hi: float) -> np.ndarray:
     return sosfiltfilt(sos, x)
 
 
-def _resolve_sample_path(build_dir: Path, collected_file: str) -> Path:
-    p = build_dir / collected_file
-    if p.exists():
-        return p
-    p2 = build_dir / "Samples" / "Imported" / Path(collected_file).name
-    if p2.exists():
-        return p2
+def _resolve_sample_path(build_dir: Path, slot_or_file: dict[str, Any] | str) -> Path:
+    if isinstance(slot_or_file, dict):
+        raw = slot_or_file.get("collected_file") or slot_or_file.get("source_path") or ""
+    else:
+        raw = slot_or_file
+    raw_str = str(raw).strip()
+    if not raw_str:
+        raise PocketError("Manifest clip entry is missing collected_file/source_path", code="invalid_arguments")
+    raw_p = Path(raw_str).expanduser()
+    if raw_p.is_absolute() and raw_p.is_file():
+        return raw_p.resolve()
+    p = build_dir / raw_str
+    if p.is_file():
+        return p.resolve()
+    p2 = build_dir / "Samples" / "Imported" / Path(raw_str).name
+    if p2.is_file():
+        return p2.resolve()
     return p
+
+
+def _slot_index(entry: dict[str, Any], pos: int) -> int:
+    if entry.get("index") is not None:
+        return int(entry["index"])
+    if entry.get("slot") is not None:
+        return int(entry["slot"])
+    return pos + 1
+
+
+def _safe_sf_info(path: Path):
+    if not path.is_file():
+        raise PocketError(f"Audio file not found: {path}", code="io_error")
+    try:
+        return sf.info(str(path))
+    except (OSError, sf.SoundFileError) as exc:
+        raise PocketError(f"Cannot read audio file {path}: {exc}", code="io_error") from exc
+
+
+def _safe_sf_read(path: Path, *, start: int | None = None, stop: int | None = None) -> np.ndarray:
+    try:
+        kwargs: dict[str, Any] = {"dtype": "float64", "always_2d": True}
+        if start is not None:
+            kwargs["start"] = start
+        if stop is not None:
+            kwargs["stop"] = stop
+        pcm, _ = sf.read(str(path), **kwargs)
+    except (OSError, sf.SoundFileError) as exc:
+        raise PocketError(f"Cannot decode audio file {path}: {exc}", code="io_error") from exc
+    if not np.all(np.isfinite(pcm)):
+        raise PocketError(f"Audio contains non-finite samples: {path}", code="evidence_mismatch")
+    return pcm
 
 
 def analyze_clip_grid(
@@ -125,7 +167,7 @@ def analyze_clip_grid(
 ) -> dict[str, Any]:
     """Measure 16th-note kick/hat phase bins, fine kick drift, clap parity, and drops."""
     audio_path = Path(audio_path)
-    inf = sf.info(str(audio_path))
+    inf = _safe_sf_info(audio_path)
     sr = int(inf.samplerate)
     spb = 60.0 / max(native_bpm, 1.0)
     dur_s = min(inf.duration - start_s, dur_b * spb)
@@ -134,7 +176,7 @@ def analyze_clip_grid(
 
     f0 = max(0, round(start_s * sr))
     f1 = min(inf.frames, round((start_s + dur_s) * sr))
-    pcm, _ = sf.read(str(audio_path), start=f0, stop=f1, dtype="float64", always_2d=True)
+    pcm = _safe_sf_read(audio_path, start=f0, stop=f1)
     m = np.mean(pcm, axis=1)
 
     hop = max(1, round(0.004 * sr))
@@ -348,21 +390,41 @@ def set_render_audit(
     layer stretch, half-beat lock, and level bumps.
 
     ``rhythm_profile`` controls how syncopated styles are graded:
-    ``four_on_floor`` (default), ``dnb_twostep``, ``broken_beat``, or
-    ``ambient_coda``. Optional ``slot_rhythm_profiles`` maps 1-based slot index
-    strings (e.g. ``{"16": "ambient_coda"}``) to per-slot overrides.
+    ``four_on_floor`` (default), ``dnb_twostep``, ``broken_beat``,
+    ``halftime_beat3``, ``auto``, or ``ambient_coda``. Optional
+    ``slot_rhythm_profiles`` maps 1-based slot index strings (e.g.
+    ``{"16": "ambient_coda"}``) to per-slot overrides.
     """
     if rhythm_profile not in VALID_RHYTHM_PROFILES:
         raise PocketError(
             f"rhythm_profile must be one of {VALID_RHYTHM_PROFILES}, got {rhythm_profile!r}",
-            code="invalid_rhythm_profile",
+            code="invalid_arguments",
         )
+    if slot_rhythm_profiles is not None and not isinstance(slot_rhythm_profiles, dict):
+        raise PocketError("slot_rhythm_profiles must be a dict mapping slot indices to profile names", code="invalid_arguments")
     slot_overrides = slot_rhythm_profiles or {}
     for k, v in slot_overrides.items():
         if v not in VALID_RHYTHM_PROFILES:
             raise PocketError(
                 f"slot_rhythm_profiles[{k!r}] must be one of {VALID_RHYTHM_PROFILES}, got {v!r}",
-                code="invalid_rhythm_profile",
+                code="invalid_arguments",
+            )
+
+    out_p: Path | None = None
+    if json_out_path is not None:
+        if not isinstance(json_out_path, str) or not json_out_path.strip():
+            raise PocketError("json_out_path must be a non-empty path string when supplied", code="invalid_arguments")
+        raw_out = Path(json_out_path).expanduser()
+        if raw_out.exists() or raw_out.is_symlink():
+            raise PocketError(
+                f"set_render_audit json_out_path already exists; refusing to overwrite: {raw_out}",
+                code="invalid_request",
+            )
+        out_p = raw_out.resolve()
+        if out_p.exists():
+            raise PocketError(
+                f"set_render_audit json_out_path already exists; refusing to overwrite: {out_p}",
+                code="invalid_request",
             )
 
     b_dir = Path(build_dir).expanduser().resolve()
@@ -370,24 +432,37 @@ def set_render_audit(
     bm_path = b_dir / "build_manifest.json"
     ap_path = a_dir / "audition_plan.json"
     if not bm_path.is_file():
-        raise PocketError(f"build_manifest.json not found in {b_dir}", code="missing_manifest")
+        raise PocketError(f"build_manifest.json not found in {b_dir}", code="io_error")
     if not ap_path.is_file():
-        raise PocketError(f"audition_plan.json not found in {a_dir}", code="missing_audition_plan")
+        raise PocketError(f"audition_plan.json not found in {a_dir}", code="io_error")
 
     bm = json.loads(bm_path.read_text(encoding="utf-8"))
     ap = json.loads(ap_path.read_text(encoding="utf-8"))
 
-    resolved_wav = Path(wav_path).expanduser().resolve() if wav_path else Path(ap.get("full_set_render_path", ""))
-    if not resolved_wav.is_file():
-        resolved_wav = a_dir / "full_set_render.wav"
-    if not resolved_wav.is_file():
-        raise PocketError(f"Rendered WAV not found: {resolved_wav}", code="missing_render")
+    if wav_path is not None:
+        if not isinstance(wav_path, str) or not wav_path.strip():
+            raise PocketError("wav_path must be a non-empty path string when supplied", code="invalid_arguments")
+        resolved_wav = Path(wav_path).expanduser().resolve()
+        if not resolved_wav.is_file():
+            raise PocketError(f"Rendered WAV not found: {resolved_wav}", code="io_error")
+    else:
+        resolved_wav = None
+        for candidate_raw in (ap.get("full_set_render_path"), ap.get("master_render_path")):
+            if isinstance(candidate_raw, str) and candidate_raw.strip():
+                cand = Path(candidate_raw).expanduser().resolve()
+                if cand.is_file():
+                    resolved_wav = cand
+                    break
+        if resolved_wav is None:
+            resolved_wav = (a_dir / "full_set_render.wav").resolve()
+        if not resolved_wav.is_file():
+            raise PocketError(f"Rendered WAV not found: {resolved_wav}", code="io_error")
 
     beat_to_sec, bpm_at_beat = _make_tempo_helpers(bm)
 
-    w_inf = sf.info(str(resolved_wav))
+    w_inf = _safe_sf_info(resolved_wav)
     sr = int(w_inf.samplerate)
-    full_pcm, _ = sf.read(str(resolved_wav), dtype="float64", always_2d=True)
+    full_pcm = _safe_sf_read(resolved_wav)
     full_mono = np.mean(full_pcm, axis=1)
     full_sub = _bandpass(full_mono, sr, 38.0, 120.0)
     full_hi = _bandpass(full_mono, sr, 5000.0, 11000.0)
@@ -398,8 +473,10 @@ def set_render_audit(
     hat_off_pk = _peak_db(full_hi[round(0.20 * sr) : round(0.32 * sr)])
     opener_ok = bool(b1_sub_pk > hat_off_pk)
 
-    slots = bm["slots"]
-    slot_by_idx = {int(s["index"]): s for s in slots}
+    slots = bm.get("slots") or []
+    if not isinstance(slots, list) or not slots:
+        raise PocketError("build_manifest.json must contain a non-empty 'slots' list", code="invalid_arguments")
+    slot_by_idx = {_slot_index(s, pos): s for pos, s in enumerate(slots)}
     hard_flags: list[str] = []
     advisory_flags: list[str] = []
     track_results: list[dict[str, Any]] = []
@@ -407,21 +484,28 @@ def set_render_audit(
     if not opener_ok and rhythm_profile == "four_on_floor":
         advisory_flags.append(f"OPENER_BLOOM_OR_HALFBEAT(sub={b1_sub_pk:.1f},hat={hat_off_pk:.1f})")
 
+    default_bpm = float(bm.get("tempo_bpm", 122.0))
+
     # 1. All Main Tracks
     for pos, s in enumerate(slots):
-        idx = int(s["index"])
-        label = str(s["label"])
+        idx = _slot_index(s, pos)
+        label = str(s.get("label") or f"Slot {idx}")
         prof = slot_overrides.get(str(idx), rhythm_profile)
-        src_file = _resolve_sample_path(b_dir, str(s["collected_file"]))
+        src_file = _resolve_sample_path(b_dir, s)
+        unwarped_slot = bool(
+            s.get("free_time_unwarped")
+            or s.get("unwarped")
+            or s.get("loop_coordinate_unit") == "seconds"
+        )
         wms = s.get("warp_markers") or []
         lsb = float(s.get("loop_start_beat", 0.0))
         req_st = float(s.get("source_start_sec", 0.0))
-        rend_st = _warp_beat_to_sec(lsb, wms) if wms else req_st
-        drift_ms = (rend_st - req_st) * 1000.0
+        rend_st = _warp_beat_to_sec(lsb, wms) if (wms and not unwarped_slot) else req_st
+        drift_ms = (rend_st - req_st) * 1000.0 if not unwarped_slot else 0.0
         arr_s = float(s["arr_start_beat"])
         arr_e = float(s["arr_end_beat"])
         dur_b = arr_e - arr_s
-        nbpm = float(s["native_bpm"])
+        nbpm = float(s.get("native_bpm") or default_bpm)
         ov_prev = float(s.get("overlap_from_prev", 0.0))
         ov_next = float(slots[pos + 1].get("overlap_from_prev", 0.0)) if pos + 1 < len(slots) else 0.0
 
@@ -507,24 +591,66 @@ def set_render_audit(
 
     # 2. All Transitions
     tr_results: list[dict[str, Any]] = []
-    for tr in ap.get("transitions") or []:
-        tid = str(tr["transition_id"])
-        out_i = int(tr["outgoing_slot_index"])
-        in_i = int(tr["incoming_slot_index"])
-        s_out = slot_by_idx.get(out_i, slots[out_i - 1])
-        s_in = slot_by_idx.get(in_i, slots[in_i - 1])
-        raw_ov = tr["overlap_beats"]
-        ov_b = float(raw_ov[1] - raw_ov[0]) if isinstance(raw_ov, list) else float(raw_ov)
-        sw_arr_b = float(tr["swap_beat"])
+    for tr_pos, tr in enumerate(ap.get("transitions") or []):
+        tid = str(tr.get("transition_id") or tr.get("id") or f"T{tr_pos + 1:02d}")
+        if tr.get("outgoing_slot_index") is not None:
+            out_i = int(tr["outgoing_slot_index"])
+            s_out = slot_by_idx.get(out_i) or (slots[out_i - 1] if 1 <= out_i <= len(slots) else None)
+        elif tr.get("outgoing_index") is not None:
+            raw_out = int(tr["outgoing_index"])
+            if not (0 <= raw_out < len(slots)):
+                raise PocketError(f"Transition {tid} outgoing_index {raw_out} out of range", code="invalid_arguments")
+            s_out = slots[raw_out]
+            out_i = _slot_index(s_out, raw_out)
+        else:
+            if tr_pos >= len(slots):
+                raise PocketError(f"Transition {tid} missing outgoing slot reference", code="invalid_arguments")
+            s_out = slots[tr_pos]
+            out_i = _slot_index(s_out, tr_pos)
+
+        if tr.get("incoming_slot_index") is not None:
+            in_i = int(tr["incoming_slot_index"])
+            s_in = slot_by_idx.get(in_i) or (slots[in_i - 1] if 1 <= in_i <= len(slots) else None)
+        elif tr.get("incoming_index") is not None:
+            raw_in = int(tr["incoming_index"])
+            if not (0 <= raw_in < len(slots)):
+                raise PocketError(f"Transition {tid} incoming_index {raw_in} out of range", code="invalid_arguments")
+            s_in = slots[raw_in]
+            in_i = _slot_index(s_in, raw_in)
+        else:
+            if tr_pos + 1 >= len(slots):
+                raise PocketError(f"Transition {tid} missing incoming slot reference", code="invalid_arguments")
+            s_in = slots[tr_pos + 1]
+            in_i = _slot_index(s_in, tr_pos + 1)
+
+        if s_out is None or s_in is None:
+            raise PocketError(
+                f"Transition {tid} references unknown slot ({out_i} -> {in_i})",
+                code="invalid_arguments",
+            )
+
         arr_start_b = float(s_in["arr_start_beat"])
-        mode = str(tr["transition_mode"])
+        raw_ov = tr.get("overlap_beats")
+        if isinstance(raw_ov, (list, tuple)) and len(raw_ov) == 2:
+            arr_start_b = float(raw_ov[0])
+            ov_b = max(0.0, float(raw_ov[1]) - float(raw_ov[0]))
+        elif raw_ov is not None:
+            ov_b = max(0.0, float(raw_ov))
+        else:
+            ov_b = max(0.0, float(s_out["arr_end_beat"]) - arr_start_b)
+        sw_arr_b = float(
+            tr["swap_beat"]
+            if tr.get("swap_beat") is not None
+            else s_in.get("swap_arr_beat", arr_start_b + 0.5 * ov_b)
+        )
+        mode = str(tr.get("transition_mode") or tr.get("mode") or s_in.get("transition_mode") or "sculpt")
 
         if ov_b <= 0.0:
             tr_results.append({"id": tid, "outgoing_slot_index": out_i, "incoming_slot_index": in_i, "mode": mode, "ov_b": 0.0, "flags": []})
             continue
 
-        bpm_a = float(s_out["native_bpm"])
-        bpm_b = float(s_in["native_bpm"])
+        bpm_a = float(s_out.get("native_bpm") or default_bpm)
+        bpm_b = float(s_in.get("native_bpm") or default_bpm)
         ramp_in_ov = abs(bpm_at_beat(arr_start_b + ov_b) - bpm_at_beat(arr_start_b))
 
         t_ov0 = beat_to_sec(arr_start_b)
@@ -549,21 +675,33 @@ def set_render_audit(
         sub_bump_db = max(win_subs) - max(sub_pre, sub_post)
 
         spb_a, spb_b = 60.0 / bpm_a, 60.0 / bpm_b
+        unwarped_a = bool(
+            s_out.get("free_time_unwarped")
+            or s_out.get("unwarped")
+            or s_out.get("loop_coordinate_unit") == "seconds"
+        )
+        unwarped_b = bool(
+            s_in.get("free_time_unwarped")
+            or s_in.get("unwarped")
+            or s_in.get("loop_coordinate_unit") == "seconds"
+        )
         wms_a, wms_b = s_out.get("warp_markers") or [], s_in.get("warp_markers") or []
         lsb_a, lsb_b = float(s_out.get("loop_start_beat", 0.0)), float(s_in.get("loop_start_beat", 0.0))
+        src_st_a = float(s_out.get("source_start_sec", 0.0))
+        src_st_b = float(s_in.get("source_start_sec", 0.0))
         dur_a = float(s_out["arr_end_beat"]) - float(s_out["arr_start_beat"])
-        t_a0 = _warp_beat_to_sec(lsb_a + dur_a - ov_b, wms_a) if wms_a else (float(s_out["source_start_sec"]) + (dur_a - ov_b) * spb_a)
-        t_a1 = _warp_beat_to_sec(lsb_a + dur_a, wms_a) if wms_a else (float(s_out["source_start_sec"]) + dur_a * spb_a)
-        t_b0 = _warp_beat_to_sec(lsb_b, wms_b) if wms_b else float(s_in["source_start_sec"])
-        t_b1 = _warp_beat_to_sec(lsb_b + ov_b, wms_b) if wms_b else (float(s_in["source_start_sec"]) + ov_b * spb_b)
+        t_a0 = _warp_beat_to_sec(lsb_a + dur_a - ov_b, wms_a) if (wms_a and not unwarped_a) else (src_st_a + (dur_a - ov_b) * spb_a)
+        t_a1 = _warp_beat_to_sec(lsb_a + dur_a, wms_a) if (wms_a and not unwarped_a) else (src_st_a + dur_a * spb_a)
+        t_b0 = _warp_beat_to_sec(lsb_b, wms_b) if (wms_b and not unwarped_b) else src_st_b
+        t_b1 = _warp_beat_to_sec(lsb_b + ov_b, wms_b) if (wms_b and not unwarped_b) else (src_st_b + ov_b * spb_b)
 
         def punch_env_grid(fpath: Path, ts0: float, ts1: float, n_grid: int) -> np.ndarray:
-            inf = sf.info(str(fpath))
+            inf = _safe_sf_info(fpath)
             fsr = int(inf.samplerate)
             f0, f1 = max(0, round(ts0 * fsr)), min(inf.frames, round(ts1 * fsr))
             if f1 - f0 < fsr:
                 return np.zeros(n_grid)
-            pcm, _ = sf.read(str(fpath), start=f0, stop=f1, dtype="float64", always_2d=True)
+            pcm = _safe_sf_read(fpath, start=f0, stop=f1)
             p = _bandpass(np.mean(pcm, axis=1), fsr, 80.0, 260.0)
             hop = max(1, round(0.004 * fsr))
             nf = len(p) // hop
@@ -576,8 +714,8 @@ def set_render_audit(
 
         ppb = 100
         n_grid = max(100, round(ov_b * ppb))
-        env_a = punch_env_grid(_resolve_sample_path(b_dir, str(s_out["collected_file"])), t_a0, t_a1, n_grid)
-        env_b = punch_env_grid(_resolve_sample_path(b_dir, str(s_in["collected_file"])), t_b0, t_b1, n_grid)
+        env_a = punch_env_grid(_resolve_sample_path(b_dir, s_out), t_a0, t_a1, n_grid)
+        env_b = punch_env_grid(_resolve_sample_path(b_dir, s_in), t_b0, t_b1, n_grid)
         max_lag = ppb // 2
         corrs = [
             (
@@ -662,15 +800,15 @@ def set_render_audit(
     # 3. All Aux / Weave Layers
     aux_clips = bm.get("aux_clips") or []
     aux_results: list[dict[str, Any]] = []
-    for a in aux_clips:
-        idx = int(a["index"])
-        label = str(a["label"])
+    for a_pos, a in enumerate(aux_clips):
+        idx = _slot_index(a, a_pos)
+        label = str(a.get("label") or f"Aux {idx}")
         lane = str(a.get("lane", "aux"))
         arr_s = float(a["arr_start_beat"])
         arr_e = float(a["arr_end_beat"])
         dur_b = arr_e - arr_s
-        nbpm = float(a["native_bpm"])
-        unwarped = bool(a.get("unwarped", False))
+        nbpm = float(a.get("native_bpm") or default_bpm)
+        unwarped = bool(a.get("unwarped", False) or a.get("loop_coordinate_unit") == "seconds")
         wms = a.get("warp_markers") or []
         lsb = float(a.get("loop_start_beat", 0.0))
         req_st = float(a.get("source_start_sec", 0.0))
@@ -689,7 +827,7 @@ def set_render_audit(
 
         g = None
         if not unwarped:
-            src_file = _resolve_sample_path(b_dir, str(a["collected_file"]))
+            src_file = _resolve_sample_path(b_dir, a)
             g = analyze_clip_grid(src_file, rend_st, min(dur_b, 64.0), nbpm, wms, lsb)
 
         flags = []
@@ -752,10 +890,16 @@ def set_render_audit(
     }
     result["proposed_trims"] = propose_phase_trims(result)
 
-    if json_out_path:
-        out_p = Path(json_out_path).expanduser().resolve()
+    if out_p is not None:
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(result, indent=2), encoding="utf-8")
         result["json_out_path"] = str(out_p)
+        try:
+            with out_p.open("x", encoding="utf-8") as fh:
+                fh.write(json.dumps(result, indent=2))
+        except FileExistsError as exc:
+            raise PocketError(
+                f"set_render_audit json_out_path already exists; refusing to overwrite: {out_p}",
+                code="invalid_request",
+            ) from exc
 
     return result

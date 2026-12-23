@@ -85,5 +85,74 @@ def test_compute_drift_tracked_warps_tracks_analog_tempo_drift(tmp_path: Path) -
 
 
 def test_capabilities_registered() -> None:
-    names = {c["public_tool"] for c in capabilities_list(domain="audio", limit=50)["capabilities"]}
-    assert {"estimate_phase_histogram_bpm", "lock_kick_and_clap_grid", "compute_drift_tracked_warps"} <= names
+    caps = {c["public_tool"]: c for c in capabilities_list(domain="audio", limit=50)["capabilities"]}
+    for name in ("estimate_phase_histogram_bpm", "lock_kick_and_clap_grid", "compute_drift_tracked_warps"):
+        assert name in caps
+        assert caps[name]["required_profile"] == "portable-aural-sqlite/v1"
+        assert caps[name]["prerequisites"]
+
+
+def test_input_validation_and_transport_parity(tmp_path: Path) -> None:
+    import asyncio
+    import json
+    import subprocess
+    import sys
+
+    import pytest
+
+    from pocket_music.error_contracts import CODES, error_envelope
+    from pocket_music.errors import PocketError
+    from pocket_music.mcp_server import build_server
+
+    wav = tmp_path / "valid.wav"
+    _synth_perc_track(wav, bpm=132.0, n_beats=64)
+
+    bad_calls = [
+        (lambda: estimate_phase_histogram_bpm(str(wav), bpm_min=150.0, bpm_max=140.0), "invalid_arguments"),
+        (lambda: estimate_phase_histogram_bpm(str(wav), bpm_min=True, bpm_max=140.0), "invalid_arguments"),  # type: ignore[arg-type]
+        (lambda: estimate_phase_histogram_bpm(str(wav), start_sec=999.0), "invalid_arguments"),
+        (lambda: estimate_phase_histogram_bpm(str(tmp_path / "missing.wav")), "io_error"),
+        (lambda: lock_kick_and_clap_grid(str(wav), native_bpm=0.0), "invalid_arguments"),
+        (lambda: lock_kick_and_clap_grid(str(wav), native_bpm=True), "invalid_arguments"),  # type: ignore[arg-type]
+        (lambda: lock_kick_and_clap_grid(str(wav), native_bpm=132.0, start_sec=999.0), "invalid_arguments"),
+        (lambda: compute_drift_tracked_warps(str(wav), nominal_bpm=-10.0), "invalid_arguments"),
+        (lambda: compute_drift_tracked_warps(str(wav), nominal_bpm=132.0, segment_bars=2), "invalid_arguments"),
+        (lambda: compute_drift_tracked_warps(str(wav), nominal_bpm=132.0, segment_bars=True), "invalid_arguments"),  # type: ignore[arg-type]
+        (lambda: compute_drift_tracked_warps(str(wav), nominal_bpm=132.0, start_sec=999.0), "invalid_arguments"),
+    ]
+    for fn, expected_code in bad_calls:
+        with pytest.raises(PocketError) as exc_info:
+            fn()
+        assert exc_info.value.code == expected_code
+        assert exc_info.value.code in CODES
+        env = error_envelope(exc_info.value, version="v3")
+        assert env["schema"] == "pocket.error/v3"
+
+    # Verify CLI and MCP parity on estimate_phase_histogram_bpm
+    import os
+
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps({"audio_path": str(wav), "bpm_min": 120.0, "bpm_max": 145.0}), encoding="utf-8")
+    cli_env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    cli_proc = subprocess.run(
+        [sys.executable, "-m", "pocket_music.cli", "estimate-phase-histogram-bpm", "--spec", str(spec_path)],
+        capture_output=True,
+        text=True,
+        env=cli_env,
+        timeout=30,
+        check=False,
+    )
+    assert cli_proc.returncode == 0, cli_proc.stderr
+    py_res = estimate_phase_histogram_bpm(str(wav), bpm_min=120.0, bpm_max=145.0)
+    assert json.loads(cli_proc.stdout) == py_res
+
+    srv = build_server(error_format="v3")
+
+    async def _call_mcp():
+        out = await srv.call_tool(
+            "estimate_phase_histogram_bpm",
+            {"audio_path": str(wav), "bpm_min": 120.0, "bpm_max": 145.0},
+        )
+        return json.loads(out[0].text)
+
+    assert asyncio.run(_call_mcp()) == py_res

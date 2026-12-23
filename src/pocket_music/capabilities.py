@@ -571,7 +571,7 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
             prerequisites = ['Existing audition_plan.json (pocket.set-audition-plan/v1) with bound renders, master_only render, or rough preview and fresh output_dir; physical diagnostics never certify musical quality']
         if name == 'set_render_audit':
             profile = 'five-axis-set-render-audit/v1'
-            prerequisites = ['Existing build_dir (build_manifest.json), audition_dir (audition_plan.json), and rendered full_set_render.wav; read-only physical audit and reviewable trim proposals']
+            prerequisites = ['Existing build_dir (build_manifest.json), audition_dir (audition_plan.json), and rendered full_set_render.wav; read-only physical audit and reviewable trim proposals (optional fresh json_out_path never overwrites)']
         if name == 'validate_als_integrity':
             profile = 'live-12-als-integrity/v1'
             prerequisites = ['Existing saved Ableton Live .als file; read-only verification of Gates 1-4 (XML containers, unique list IDs, Pointee headroom, media & overlaps)']
@@ -637,9 +637,10 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
             profile = 'portable-aural-sqlite/v1'
             prerequisites = ['Existing AURAL edition (compute_beat_locked_warps) or local audio with nominal_bpm; read-only warp/phase measurement']
         elif name in ('aural_groove_feel', 'analyze_groove_feel_and_brightness', 'check_tempo_fold_sanity',
-                      'detect_tempo_fold_autocorr', 'score_bar1_beat1_parity', 'verify_kick_step0_lock'):
+                      'detect_tempo_fold_autocorr', 'score_bar1_beat1_parity', 'verify_kick_step0_lock',
+                      'estimate_phase_histogram_bpm', 'lock_kick_and_clap_grid', 'compute_drift_tracked_warps'):
             profile = 'portable-aural-sqlite/v1'
-            prerequisites = ['Local audio or AURAL edition; pure read-only groove-feel, tempo-fold, or Bar-1 Beat-1 parity measurement']
+            prerequisites = ['Local audio or AURAL edition; pure read-only groove-feel, tempo-fold, Bar-1 Beat-1 parity, or drift-warp measurement']
         elif name in ('scan_grid_phase_continuity', 'resolve_cue_downbeat_zoom_out', 'certify_recording_phrase_grid'):
             profile = 'portable-aural-sqlite/v1'
             prerequisites = ['Local audio file; read-only segmented phase continuity, cue downbeat zoom-out, or multi-meter phrase-grid hypothesis certification without mutating audio']

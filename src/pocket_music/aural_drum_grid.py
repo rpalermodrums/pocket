@@ -8,7 +8,7 @@ import math
 import numbers
 from pathlib import Path
 from statistics import median
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 import soundfile as sf
@@ -6019,6 +6019,42 @@ def certify_recording_phrase_grid(
     }
 
 
+def _require_finite_num(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise PocketError(f"{name} must be a finite number", code="invalid_arguments")
+    return float(value)
+
+
+def _open_audio_info(audio_path: str | Path) -> tuple[Path, Any]:
+    if not isinstance(audio_path, (str, Path)) or not str(audio_path).strip():
+        raise PocketError("audio_path must be a non-empty path string", code="invalid_arguments")
+    p = Path(audio_path).expanduser().resolve()
+    if not p.is_file():
+        raise PocketError(f"Audio file does not exist: {p}", code="io_error")
+    try:
+        inf = sf.info(str(p))
+    except (OSError, sf.SoundFileError) as exc:
+        raise PocketError(f"Cannot read audio file {p}: {exc}", code="io_error") from exc
+    if inf.samplerate <= 0 or inf.frames <= 0:
+        raise PocketError(f"Audio file is empty or has invalid header: {p}", code="io_error")
+    return p, inf
+
+
+def _read_finite_pcm(path: Path, *, start: int | None = None, stop: int | None = None) -> np.ndarray:
+    try:
+        kwargs: dict[str, Any] = {"dtype": "float64", "always_2d": True}
+        if start is not None:
+            kwargs["start"] = start
+        if stop is not None:
+            kwargs["stop"] = stop
+        pcm, _ = sf.read(str(path), **kwargs)
+    except (OSError, sf.SoundFileError) as exc:
+        raise PocketError(f"Cannot decode audio file {path}: {exc}", code="io_error") from exc
+    if not np.all(np.isfinite(pcm)):
+        raise PocketError(f"Audio contains non-finite samples: {path}", code="evidence_mismatch")
+    return pcm
+
+
 def estimate_phase_histogram_bpm(
     audio_path: str,
     start_sec: float = 0.0,
@@ -6033,20 +6069,32 @@ def estimate_phase_histogram_bpm(
     Using explicit ``bpm_min``/``bpm_max`` bounds avoids half/double-time folds
     on extreme tempos (e.g., 172-175 BPM DnB or 136-146 BPM hardgroove).
     """
-    if bpm_min <= 20.0 or bpm_max >= 400.0 or bpm_max <= bpm_min:
-        raise PocketError("Invalid bpm_min/bpm_max bounds", code="invalid_bpm_range")
+    b_min = _require_finite_num(bpm_min, "bpm_min")
+    b_max = _require_finite_num(bpm_max, "bpm_max")
+    if b_min <= 20.0 or b_max >= 400.0 or b_max <= b_min:
+        raise PocketError("Invalid bpm_min/bpm_max bounds: require 20 < bpm_min < bpm_max < 400", code="invalid_arguments")
+    s_sec = _require_finite_num(start_sec, "start_sec")
+    w_sec = _require_finite_num(window_sec, "window_sec")
+    if s_sec < 0.0 or w_sec <= 0.0:
+        raise PocketError("start_sec must be >= 0 and window_sec must be > 0", code="invalid_arguments")
+    lo_hz = _require_finite_num(band_low_hz, "band_low_hz")
+    hi_hz = _require_finite_num(band_high_hz, "band_high_hz")
+    if lo_hz <= 0.0 or hi_hz <= lo_hz:
+        raise PocketError("band_low_hz and band_high_hz must satisfy 0 < band_low_hz < band_high_hz", code="invalid_arguments")
 
-    inf = sf.info(audio_path)
+    resolved_path, inf = _open_audio_info(audio_path)
     sr = int(inf.samplerate)
-    f0 = max(0, round(float(start_sec) * sr))
-    f1 = min(inf.frames, round((float(start_sec) + float(window_sec)) * sr))
+    if s_sec >= float(inf.duration):
+        raise PocketError("start_sec must be less than audio duration", code="invalid_arguments")
+    f0 = max(0, round(s_sec * sr))
+    f1 = min(inf.frames, round((s_sec + w_sec) * sr))
     if f1 - f0 < sr * 8:
-        raise PocketError("Audio span too short (< 8s) for phase-histogram BPM estimation", code="span_too_short")
+        raise PocketError("Audio span too short (< 8s) for phase-histogram BPM estimation", code="invalid_arguments")
 
-    pcm, _ = sf.read(audio_path, start=f0, stop=f1, dtype="float64", always_2d=True)
+    pcm = _read_finite_pcm(resolved_path, start=f0, stop=f1)
     mono = np.mean(pcm, axis=1)
-    hi = min(float(band_high_hz), sr * 0.45)
-    lo = max(20.0, min(float(band_low_hz), hi * 0.8))
+    hi = min(hi_hz, sr * 0.45)
+    lo = max(20.0, min(lo_hz, hi * 0.8))
     p = sosfiltfilt(butter(3, [lo, hi], btype="bandpass", fs=sr, output="sos"), mono)
 
     hop = max(1, round(0.002 * sr))
@@ -6061,14 +6109,14 @@ def estimate_phase_histogram_bpm(
         h = np.bincount(bins, weights=fl, minlength=48)
         return float(h.max() / (h.mean() + 1e-9))
 
-    best_b, best_s = float(bpm_min), -1.0
-    for b in np.arange(float(bpm_min), float(bpm_max) + 0.001, 0.05):
+    best_b, best_s = b_min, -1.0
+    for b in np.arange(b_min, b_max + 0.001, 0.05):
         s = _sharpness(float(b))
         if s > best_s:
             best_s, best_b = s, float(b)
 
-    lo_fine = max(float(bpm_min), best_b - 0.1)
-    hi_fine = min(float(bpm_max), best_b + 0.1)
+    lo_fine = max(b_min, best_b - 0.1)
+    hi_fine = min(b_max, best_b + 0.1)
     for b in np.arange(lo_fine, hi_fine + 0.0001, 0.005):
         s = _sharpness(float(b))
         if s > best_s:
@@ -6079,8 +6127,8 @@ def estimate_phase_histogram_bpm(
         "audio_path": str(audio_path),
         "bpm": round(best_b, 3),
         "sharpness": round(best_s, 3),
-        "bpm_min": float(bpm_min),
-        "bpm_max": float(bpm_max),
+        "bpm_min": b_min,
+        "bpm_max": b_max,
         "window_sec": round((f1 - f0) / float(sr), 3),
         "evidence_status": "hypothesis",
         "automatic_edit_authorized": False,
@@ -6094,23 +6142,30 @@ def lock_kick_and_clap_grid(
     duration_beats: float = 128.0,
 ) -> dict:
     """Solve beat-1 start time and 2-endpoint linear warp markers via 80-260 Hz kick-punch + beat-2/4 clap parity."""
-    nbpm = float(native_bpm)
+    nbpm = _require_finite_num(native_bpm, "native_bpm")
     if nbpm <= 20.0 or nbpm >= 400.0:
-        raise PocketError("native_bpm must be in (20, 400)", code="invalid_bpm")
+        raise PocketError("native_bpm must be in (20, 400)", code="invalid_arguments")
+    s_sec = _require_finite_num(start_sec, "start_sec")
+    d_beats = _require_finite_num(duration_beats, "duration_beats")
+    if s_sec < 0.0 or d_beats <= 0.0:
+        raise PocketError("start_sec must be >= 0 and duration_beats must be > 0", code="invalid_arguments")
     spb = 60.0 / nbpm
     bar_s = 4.0 * spb
 
-    inf = sf.info(audio_path)
+    resolved_path, inf = _open_audio_info(audio_path)
     sr = int(inf.samplerate)
     dur_s = float(inf.duration)
-    pcm, _ = sf.read(audio_path, dtype="float64", always_2d=True)
-    mono_all = np.mean(pcm, axis=1)
+    if s_sec >= dur_s:
+        raise PocketError("start_sec must be less than audio duration", code="invalid_arguments")
 
-    r0 = max(0.0, float(start_sec) - 4.0)
-    r1 = min(dur_s, float(start_sec) + min(180.0, float(duration_beats) * spb))
-    mono = mono_all[round(r0 * sr) : round(r1 * sr)]
-    if len(mono) < sr * 4:
-        raise PocketError("Audio span too short for kick/clap grid lock", code="span_too_short")
+    r0 = max(0.0, s_sec - 4.0)
+    r1 = min(dur_s, s_sec + min(180.0, d_beats * spb))
+    f0 = max(0, round(r0 * sr))
+    f1 = min(inf.frames, round(r1 * sr))
+    if f1 - f0 < sr * 4:
+        raise PocketError("Audio span too short for kick/clap grid lock", code="invalid_arguments")
+    pcm = _read_finite_pcm(resolved_path, start=f0, stop=f1)
+    mono = np.mean(pcm, axis=1)
 
     punch = sosfiltfilt(butter(3, [80.0, min(260.0, sr * 0.45)], btype="bandpass", fs=sr, output="sos"), mono)
     hop = max(1, round(0.001 * sr))
@@ -6121,7 +6176,7 @@ def lock_kick_and_clap_grid(
     flux /= float(np.std(flux)) + 1e-9
 
     per_ms = spb * 1000.0
-    n_bins = max(10, int(round(per_ms)))
+    n_bins = max(10, round(per_ms))
     t_ms = (r0 * 1000.0) + np.arange(nf, dtype=np.float64) * frame_ms
     bins = (np.round((t_ms % per_ms) * n_bins / per_ms).astype(int)) % n_bins
     hist = np.bincount(bins, weights=flux, minlength=n_bins)
@@ -6146,7 +6201,7 @@ def lock_kick_and_clap_grid(
 
         def _sample(b_add: float, arr: np.ndarray, _bt: np.ndarray = b_times, shift_ms: float = 0.0) -> float:
             idxs = np.clip(
-                np.round(((_bt + b_add * spb + shift_ms / 1000.0 - r0) * float(sr) / float(hop))).astype(int),
+                np.round((_bt + b_add * spb + shift_ms / 1000.0 - r0) * float(sr) / float(hop)).astype(int),
                 0,
                 nf - 1,
             )
@@ -6159,9 +6214,9 @@ def lock_kick_and_clap_grid(
             best_sc, best_bar_off = sc, off
 
     bar1_phi = (beat_phi + best_bar_off * spb) % bar_s
-    n_bar = max(0, round((float(start_sec) - bar1_phi) / bar_s))
+    n_bar = max(0, round((s_sec - bar1_phi) / bar_s))
     snapped_st = bar1_phi + n_bar * bar_s
-    while snapped_st > bar_s and (dur_s - snapped_st) < (float(duration_beats) * spb + 0.5):
+    while snapped_st > bar_s and (dur_s - snapped_st) < (d_beats * spb + 0.5):
         snapped_st -= bar_s
 
     beat_phi = snapped_st % spb
@@ -6197,19 +6252,32 @@ def compute_drift_tracked_warps(
     clamping per-segment adjustments to ``max_segment_correction_ms`` so
     breakdowns cannot pull markers off-grid.
     """
-    nbpm = float(nominal_bpm)
+    nbpm = _require_finite_num(nominal_bpm, "nominal_bpm")
     if nbpm <= 20.0 or nbpm >= 400.0:
-        raise PocketError("nominal_bpm must be in (20, 400)", code="invalid_bpm")
-    if segment_bars < 4:
-        raise PocketError("segment_bars must be >= 4", code="invalid_segment_bars")
+        raise PocketError("nominal_bpm must be in (20, 400)", code="invalid_arguments")
+    if isinstance(segment_bars, bool) or not isinstance(segment_bars, int) or segment_bars < 4:
+        raise PocketError("segment_bars must be an integer >= 4", code="invalid_arguments")
+    s_sec = _require_finite_num(start_sec, "start_sec")
+    if s_sec < 0.0:
+        raise PocketError("start_sec must be >= 0", code="invalid_arguments")
+    d_beats: float | None = None
+    if duration_beats is not None:
+        d_beats = _require_finite_num(duration_beats, "duration_beats")
+        if d_beats <= 0.0:
+            raise PocketError("duration_beats must be > 0", code="invalid_arguments")
+    max_corr_ms = _require_finite_num(max_segment_correction_ms, "max_segment_correction_ms")
+    if max_corr_ms < 0.0 or max_corr_ms > 500.0:
+        raise PocketError("max_segment_correction_ms must be in [0, 500]", code="invalid_arguments")
 
-    inf = sf.info(audio_path)
+    resolved_path, inf = _open_audio_info(audio_path)
     sr = int(inf.samplerate)
     dur_s = float(inf.duration)
+    if s_sec >= dur_s:
+        raise PocketError("start_sec must be less than audio duration", code="invalid_arguments")
     spb = 60.0 / nbpm
     step_beats = float(segment_bars * 4)
 
-    pcm, _ = sf.read(audio_path, dtype="float64", always_2d=True)
+    pcm = _read_finite_pcm(resolved_path)
     mono = np.mean(pcm, axis=1)
     punch = sosfiltfilt(butter(3, [80.0, min(260.0, sr * 0.45)], btype="bandpass", fs=sr, output="sos"), mono)
     hop = max(1, round(0.002 * sr))
@@ -6218,13 +6286,13 @@ def compute_drift_tracked_warps(
     e = np.sqrt(np.mean(punch[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
     flux = np.maximum(0.0, np.diff(e, prepend=e[0]))
 
-    total_beats = float(duration_beats) if duration_beats is not None else max(step_beats, (dur_s - start_sec - 0.5) / spb)
-    markers: list[list[float]] = [[round(float(start_sec), 6), 0.0]]
+    total_beats = d_beats if d_beats is not None else max(step_beats, (dur_s - s_sec - 0.5) / spb)
+    markers: list[list[float]] = [[round(s_sec, 6), 0.0]]
     segment_offsets_ms: list[float] = []
 
-    cur_sec = float(start_sec)
+    cur_sec = s_sec
     cur_beat = 0.0
-    max_corr_s = float(max_segment_correction_ms) / 1000.0
+    max_corr_s = max_corr_ms / 1000.0
 
     while cur_beat + step_beats <= total_beats + 1e-6:
         pred_next_sec = cur_sec + step_beats * spb

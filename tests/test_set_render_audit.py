@@ -244,3 +244,85 @@ def test_auto_profile_recognizes_16step_twostep_and_halftime_beat3_without_hard_
     res_auto = set_render_audit(str(b_dir), str(a_dir), rhythm_profile="auto")
     assert res_auto["hard_flag_count"] == 0, res_auto["hard_flags"]
 
+
+def test_json_out_path_refuses_overwrite_and_emits_valid_v3_error(tmp_path: Path) -> None:
+    from pocket_music.error_contracts import CODES, error_envelope
+
+    b_dir, a_dir = _make_fixture(tmp_path)
+    existing = tmp_path / "already_there.json"
+    existing.write_text('{"keep": true}\n', encoding="utf-8")
+
+    with pytest.raises(PocketError) as exc_info:
+        set_render_audit(str(b_dir), str(a_dir), json_out_path=str(existing))
+
+    assert exc_info.value.code in CODES
+    env = error_envelope(exc_info.value, version="v3")
+    assert env["schema"] == "pocket.error/v3"
+    assert existing.read_text(encoding="utf-8") == '{"keep": true}\n'
+
+
+def test_real_set_build_als_and_set_audition_plan_and_indexless_manifest_compat(tmp_path: Path) -> None:
+    from pocket_music.set_audition import set_audition_plan
+    from pocket_music.set_build_als import set_build_als
+    from tests.e2e_synth_helpers import synth_groove, write_minimal_template_als
+
+    tpl = write_minimal_template_als(tmp_path / "tpl.als", include_returns=True)
+    w1 = synth_groove(tmp_path / "s1.wav", bpm=124.0, duration_sec=36.0, sr=24000)
+    w2 = synth_groove(tmp_path / "s2.wav", bpm=124.0, duration_sec=36.0, sr=24000)
+
+    b_dir = tmp_path / "real_build"
+    a_dir = tmp_path / "real_audition"
+    set_build_als(
+        template_als_path=str(tpl),
+        output_dir=str(b_dir),
+        project_name="RealAuditTest",
+        tempo_bpm=124.0,
+        slots=[
+            {"deck": "A", "label": "Opener", "source_path": str(w1), "duration_beats": 48.0, "native_bpm": 124.0},
+            {
+                "deck": "B",
+                "label": "Follow",
+                "source_path": str(w2),
+                "duration_beats": 48.0,
+                "native_bpm": 124.0,
+                "overlap_from_prev": 16.0,
+                "transition_mode": "sculpt",
+            },
+        ],
+    )
+    set_audition_plan(
+        build_manifest_path=str(b_dir / "build_manifest.json"),
+        output_dir=str(a_dir),
+        render_full_set=True,
+    )
+
+    res = set_render_audit(str(b_dir), str(a_dir))
+    assert res["schema"] == "pocket.set-render-audit/v1"
+    assert len(res["tracks"]) == 2
+    assert len(res["transitions"]) == 1
+    assert res["transitions"][0]["ov_b"] == 16.0
+
+    # Also verify compatibility with manifests whose slots use "slot" or omit "index"
+    # and transitions using 0-based outgoing_index / incoming_index.
+    bm_path = b_dir / "build_manifest.json"
+    ap_path = a_dir / "audition_plan.json"
+    bm_mod = json.loads(bm_path.read_text(encoding="utf-8"))
+    bm_mod["slots"][0].pop("index", None)
+    bm_mod["slots"][1].pop("index", None)
+    bm_mod["slots"][1]["slot"] = 2
+    bm_path.write_text(json.dumps(bm_mod), encoding="utf-8")
+
+    ap_mod = json.loads(ap_path.read_text(encoding="utf-8"))
+    tr0 = ap_mod["transitions"][0]
+    tr0.pop("outgoing_slot_index", None)
+    tr0.pop("incoming_slot_index", None)
+    tr0["outgoing_index"] = 0
+    tr0["incoming_index"] = 1
+    ap_path.write_text(json.dumps(ap_mod), encoding="utf-8")
+
+    res_compat = set_render_audit(str(b_dir), str(a_dir), slot_rhythm_profiles={"2": "auto"})
+    assert [t["index"] for t in res_compat["tracks"]] == [1, 2]
+    assert res_compat["tracks"][1]["rhythm_profile"] == "auto"
+    assert res_compat["transitions"][0]["outgoing_slot_index"] == 1
+    assert res_compat["transitions"][0]["incoming_slot_index"] == 2
+
