@@ -8,6 +8,7 @@ classification, expressive DJ builder primitives, hardlink staging, and crate hy
 from __future__ import annotations
 
 import gzip
+import itertools
 import json
 import subprocess
 import sys
@@ -519,7 +520,7 @@ def test_phase5_sparse_intro_aware_overlap_exit_curve(tmp_path: Path) -> None:
                     pts.append((float(fe.attrib["Time"]), float(fe.attrib["Value"])))
                 break
         pts.sort(key=lambda x: x[0])
-        for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
+        for (t0, v0), (t1, v1) in itertools.pairwise(pts):
             if t0 <= target_beat <= t1:
                 return v0 if t1 <= t0 else v0 + (v1 - v0) * ((target_beat - t0) / (t1 - t0))
         return pts[-1][1]
@@ -755,9 +756,9 @@ def test_pr37_review_fixes_reconcile_timing_master_digest_metric_mod_and_ffmpeg_
         orig_info = sf.info
         monkeypatch.setattr(sf, "SoundFile", _PartialFailSoundFile)
         monkeypatch.setattr(sf, "info", orig_info)
-        rep_fb = verify_render_delivery(str(wav_6s), max_peak_dbfs=-1.0, check_coreaudio_seek=False)
+        rep_fb = verify_render_delivery(str(wav_6s), max_peak_dbfs=-1.0, coreaudio_tail_seek=False)
         assert rep_fb["passed"] is True
-        assert rep_fb["duration_sec"] == pytest.approx(6.0, abs=0.05)
+        assert rep_fb["decoded_duration_sec"] == pytest.approx(6.0, abs=0.05)
 
 
 def test_exact_duration_studio_grid_lock_does_not_overrun_source(tmp_path: Path) -> None:

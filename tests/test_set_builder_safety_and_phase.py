@@ -12,9 +12,10 @@ import pytest
 import soundfile as sf
 
 from pocket_music import capabilities_list, check_seam_energy, set_export_deliverables
+from pocket_music.error_contracts import error_envelope
 from pocket_music.errors import PocketError
 from pocket_music.set_audition import _check_disk_space_for_render
-from pocket_music.set_build_als import _validate_aux_lane_overlaps, apply_slot_phase_trim
+from pocket_music.set_build_als import _validate_aux_lane_overlaps, apply_slot_phase_trim, set_build_als
 
 
 def _write_tone_wav(path: Path, dur_sec: float = 40.0, sr: int = 48000, quiet_spans: list[tuple[float, float]] | None = None) -> None:
@@ -31,7 +32,8 @@ def test_disk_space_preflight_blocks_low_free_space(tmp_path: Path, monkeypatch:
     monkeypatch.setattr("shutil.disk_usage", lambda _p: Usage(10**9, 999 * 10**6, 10 * 1024 * 1024))
     with pytest.raises(PocketError) as exc_info:
         _check_disk_space_for_render(tmp_path, total_frames=48000 * 3600)
-    assert exc_info.value.code == "insufficient_disk_space"
+    assert exc_info.value.code == "io_error"
+    assert error_envelope(exc_info.value, version="v3")["code"] == "io_error"
 
 
 def test_aux_lane_overlap_guard() -> None:
@@ -50,7 +52,8 @@ def test_aux_lane_overlap_guard() -> None:
                 {"lane": "aux", "label": "C1", "arr_start_beat": 112.0, "duration_beats": 64.0},
             ]
         )
-    assert exc_info.value.code == "aux_lane_overlap"
+    assert exc_info.value.code == "invalid_arguments"
+    assert error_envelope(exc_info.value, version="v3")["code"] == "invalid_arguments"
 
 
 def test_apply_slot_phase_trim_recomputes_markers(tmp_path: Path) -> None:
@@ -68,6 +71,24 @@ def test_apply_slot_phase_trim_recomputes_markers(tmp_path: Path) -> None:
     assert abs(trimmed["source_start_sec"] - 4.475) < 0.002
     assert len(trimmed["warp_markers"]) == 2
     assert "phase_trim_ms" not in trimmed and "beat_shift" not in trimmed
+
+    # Reject boolean phase_trim_ms and beat_shift directly and through set_build_als
+    for bad_kwargs in ({"phase_trim_ms": True}, {"phase_trim_ms": False}, {"beat_shift": True}, {"beat_shift": False}):
+        with pytest.raises(PocketError) as exc_bool:
+            apply_slot_phase_trim(slot, **bad_kwargs)
+        assert exc_bool.value.code == "invalid_arguments"
+
+    from tests.e2e_synth_helpers import write_minimal_template_als
+
+    tpl = write_minimal_template_als(tmp_path / "tpl_trim.als")
+    with pytest.raises(PocketError) as exc_als_bool:
+        set_build_als(
+            template_als_path=str(tpl),
+            output_dir=str(tmp_path / "bad_bool_build"),
+            project_name="BadBoolTrim",
+            slots=[{**slot, "phase_trim_ms": True}],
+        )
+    assert exc_als_bool.value.code == "invalid_arguments"
 
 
 def test_check_seam_energy_flags_quiet_intro_and_breakdown_weave(tmp_path: Path) -> None:
@@ -87,6 +108,18 @@ def test_check_seam_energy_flags_quiet_intro_and_breakdown_weave(tmp_path: Path)
     assert res["ok"] is False
     assert any("QUIET_INCOMING_SEAM" in w for w in res["warnings"])
     assert any("WEAVE_OVER_BREAKDOWN" in w for w in res["warnings"])
+
+    # Empty aux_clips=[] is allowed; empty slots=[] and out-of-bounds source_start_sec are rejected
+    res_no_aux = check_seam_energy([slots[0]], aux_clips=[])
+    assert res_no_aux["aux"] == []
+
+    with pytest.raises(PocketError) as exc_empty:
+        check_seam_energy([])
+    assert exc_empty.value.code == "invalid_arguments"
+
+    with pytest.raises(PocketError) as exc_oob:
+        check_seam_energy([{**slots[0], "source_start_sec": 45.0}])
+    assert exc_oob.value.code == "invalid_arguments"
 
 
 def test_set_export_deliverables_writes_cue_and_tracklist(tmp_path: Path) -> None:
@@ -119,3 +152,8 @@ def test_set_export_deliverables_writes_cue_and_tracklist(tmp_path: Path) -> Non
 
     names = {c["public_tool"] for c in capabilities_list(domain="set", limit=50)["capabilities"]}
     assert "check_seam_energy" in names and "set_export_deliverables" in names
+
+    # Refuses overwriting existing deliverables for the same title+tag
+    with pytest.raises(PocketError, match="will not be overwritten") as exc_dup:
+        set_export_deliverables(str(bm), str(ap), str(tmp_path / "renders"), title="Test Set", tag="v1")
+    assert exc_dup.value.code == "io_error"

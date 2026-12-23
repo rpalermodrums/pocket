@@ -186,3 +186,103 @@ def test_set_build_als_auto_portal_speed_invariance_and_complex_execution_audit(
     assert {"build_portal_speed_invariant_warps", "audit_complex_set_execution"}.issubset(mcp_names)
     assert hasattr(pm, "build_portal_speed_invariant_warps")
     assert hasattr(pm, "audit_complex_set_execution")
+
+
+def test_portal_warp_bounds_double_portal_slot_and_dict_tempo_curve(tmp_path: Path) -> None:
+    """Edge-case coverage: out-of-bounds source_start_sec, 2-portal outgoing slot, and dict tempo_curve."""
+    from pocket_music.errors import PocketError
+
+    with pytest.raises(PocketError, match="strictly less than source_duration_sec") as exc_bounds:
+        build_portal_speed_invariant_warps(
+            source_start_sec=30.0,
+            source_duration_sec=30.0,
+            native_bpm=128.0,
+            pivot_rel_beat=16.0,
+            bpm_pre=128.0,
+            bpm_post=120.0,
+        )
+    assert exc_bounds.value.code == "invalid_arguments"
+
+    with pytest.raises(PocketError, match="source_duration_sec must be > 0"):
+        build_portal_speed_invariant_warps(
+            source_start_sec=0.0,
+            source_duration_sec=0.0,
+            native_bpm=128.0,
+            pivot_rel_beat=16.0,
+            bpm_pre=128.0,
+            bpm_post=120.0,
+        )
+
+    # Outgoing Slot 1 spans TWO consecutive metric-modulation portals (160 -> 120 at beat 48, 120 -> 140 at beat 64)
+    tpl = _write_minimal_4deck_template_als(tmp_path / "tpl_double.als")
+    w160 = _write_triad_groove_wav(tmp_path / "long160.wav", (261.63, 329.63, 392.00), bpm=160.0, dur_s=50.0)
+    w120 = _write_triad_groove_wav(tmp_path / "mid120.wav", (220.00, 261.63, 329.63), bpm=120.0, dur_s=35.0)
+    w140 = _write_triad_groove_wav(tmp_path / "end140.wav", (261.63, 329.63, 392.00), bpm=140.0, dur_s=35.0)
+
+    slots_double = [
+        {
+            "deck": "A",
+            "label": "LongSpan 160",
+            "source_path": str(w160),
+            "native_bpm": 160.0,
+            "source_start_sec": 0.0,
+            "duration_beats": 80.0,  # [0..80], spans beat 48 AND beat 64!
+            "skip_aural_resnap": True,
+        },
+        {
+            "deck": "B",
+            "label": "Portal1 120",
+            "source_path": str(w120),
+            "native_bpm": 120.0,
+            "source_start_sec": 0.0,
+            "duration_beats": 32.0,  # [48..80]
+            "overlap_from_prev": 32.0,
+            "swap_beats": 16.0,
+            "transition_mode": "subdivision_pivot",
+            "skip_aural_resnap": True,
+        },
+        {
+            "deck": "A",
+            "label": "Portal2 140",
+            "source_path": str(w140),
+            "native_bpm": 140.0,
+            "source_start_sec": 16.0 * (60.0 / 140.0),
+            "duration_beats": 32.0,  # [80..112] after Deck A finishes, or gapless portal at 80
+            "overlap_from_prev": 0.0,
+            "transition_mode": "hardcut",
+            "skip_aural_resnap": True,
+        },
+    ]
+    # Custom curve with TWO instant portals inside Slot 1's [0..80] span (at 48.0 and 64.0)
+    tc_two_steps = [
+        [0.0, 160.0],
+        [47.98, 160.0],
+        [48.0, 120.0],
+        [63.98, 120.0],
+        [64.0, 140.0],
+        [112.0, 140.0],
+    ]
+    out_dbl = tmp_path / "build_double_portal"
+    set_build_als(
+        template_als_path=str(tpl),
+        output_dir=str(out_dbl),
+        project_name="DoublePortal",
+        slots=slots_double,
+        tempo_bpm=160.0,
+        tempo_curve=tc_two_steps,
+        metric_mod_indices=[1, 2],
+        multi_warp=False,
+    )
+    bm_path = out_dbl / "build_manifest.json"
+    audit_pair = audit_complex_set_execution(build_manifest_path=str(bm_path))
+    assert audit_pair["slot_speeds"][0]["speed_lurch_flag"] is False
+    assert audit_pair["slot_speeds"][0]["max_4b_step_pct"] < 1.0
+
+    # Rewrite manifest tempo_curve using {"beat": ..., "bpm": ...} dicts and verify identical audit result
+    bm_dict_p = out_dbl / "build_manifest_dict_tc.json"
+    bm_obj = json.loads(bm_path.read_text(encoding="utf-8"))
+    bm_obj["tempo_curve"] = [{"beat": float(b), "bpm": float(bpm)} for b, bpm in bm_obj["tempo_curve"]]
+    bm_dict_p.write_text(json.dumps(bm_obj), encoding="utf-8")
+    audit_dict = audit_complex_set_execution(build_manifest_path=str(bm_dict_p))
+    assert audit_dict["slot_speeds"] == audit_pair["slot_speeds"]
+    assert audit_dict["transitions"] == audit_pair["transitions"]

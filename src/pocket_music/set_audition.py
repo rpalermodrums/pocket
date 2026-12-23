@@ -10,6 +10,7 @@ import hashlib
 import itertools
 import json
 import math
+import os
 import platform
 import shutil
 import subprocess
@@ -24,6 +25,7 @@ from scipy.signal import butter, fftconvolve, sosfilt, sosfiltfilt
 
 from .assets import identify_audio, sha256_file
 from .aural_handoff import aural_handoff_batch
+from .clasp import enforce_clasp_read_path
 from .errors import PocketError
 
 PLAN_SCHEMA = "pocket.set-audition-plan/v1"
@@ -108,13 +110,41 @@ def _seg_seconds(b0: float, bpm0: float, b1: float, bpm1: float, b_end: float) -
     return 60.0 * math.log(max(bpm_end, 1.0) / max(bpm0, 1.0)) / slope
 
 
+def _parse_tempo_curve_point(pt: object) -> tuple[float, float]:
+    """Parse a tempo_curve entry represented either as [beat, bpm] or {'beat': ..., 'bpm': ...}."""
+    if isinstance(pt, dict):
+        b_raw = pt.get("beat", pt.get("arr_beat", pt.get("time")))
+        bpm_raw = pt.get("bpm", pt.get("tempo_bpm", pt.get("tempo", pt.get("value"))))
+        if b_raw is None or bpm_raw is None:
+            raise PocketError(
+                "tempo_curve dict entries must provide 'beat' and 'bpm' numbers",
+                code="invalid_arguments",
+            )
+    elif isinstance(pt, (list, tuple)) and len(pt) == 2:
+        b_raw, bpm_raw = pt[0], pt[1]
+    else:
+        raise PocketError(
+            "tempo_curve entries must be [beat, bpm] pairs or {'beat': ..., 'bpm': ...} dicts",
+            code="invalid_arguments",
+        )
+    if (
+        isinstance(b_raw, bool)
+        or isinstance(bpm_raw, bool)
+        or not isinstance(b_raw, (int, float))
+        or not isinstance(bpm_raw, (int, float))
+        or not (math.isfinite(float(b_raw)) and math.isfinite(float(bpm_raw)))
+    ):
+        raise PocketError("tempo_curve beat and bpm values must be finite numbers", code="invalid_arguments")
+    return float(b_raw), float(bpm_raw)
+
+
 def _beat_to_sec(beat: float, base_bpm: float, tempo_curve: list | None) -> float:
     """Integrate piecewise-linear tempo_curve (or constant base_bpm) to seconds."""
     if beat <= 0.0:
         return 0.0
     if not tempo_curve:
         return beat * (60.0 / base_bpm)
-    pts = sorted((float(b), float(bpm)) for b, bpm in tempo_curve)
+    pts = sorted(_parse_tempo_curve_point(pt) for pt in tempo_curve)
     if pts[0][0] > 0.0:
         pts.insert(0, (0.0, base_bpm))
     total_sec = 0.0
@@ -1865,7 +1895,7 @@ def _check_disk_space_for_render(out_dir: Path, total_frames: int, channels: int
             f"Insufficient free disk space in {out_dir}: "
             f"{usage.free / (1024 ** 2):.1f} MiB free, need >= {required_bytes / (1024 ** 2):.1f} MiB "
             f"for {est_wav_bytes / (1024 ** 2):.1f} MiB rendered WAV + headroom",
-            code="insufficient_disk_space",
+            code="io_error",
         )
 
 
@@ -2262,7 +2292,7 @@ def _probe_audio_header(path: Path) -> tuple[int, int, float | None, str]:
         if info.samplerate > 0 and info.channels > 0:
             dur = float(info.frames) / float(info.samplerate) if info.frames > 0 else None
             return int(info.samplerate), int(info.channels), dur, str(info.format or path.suffix.lstrip(".").upper())
-    except (OSError, RuntimeError, ValueError):
+    except (AttributeError, OSError, RuntimeError, ValueError):
         info = None
     ffprobe = _find_tool("ffprobe")
     if not ffprobe:
@@ -3074,7 +3104,11 @@ def set_audition_plan(
     )
     als_reconcile_summary: dict | None = None
     if als_reconciled:
-        als_p_rec = Path(manifest["als_path"]) if manifest.get("als_path") else None
+        als_p_rec = (
+            enforce_clasp_read_path(manifest["als_path"], field_name="als_path")
+            if manifest.get("als_path")
+            else None
+        )
         if als_p_rec is None or not als_p_rec.is_file():
             raise PocketError("reconcile_als=True requires an existing als_path in build_manifest.json")
         manifest, als_reconcile_summary = _reconcile_manifest_from_als(als_p_rec, manifest)
@@ -3421,9 +3455,13 @@ def set_audition_review(
 
     if is_master_only:
         m_path_str = plan.get("master_render_path") or plan.get("full_set_render_path")
-        if not m_path_str or not Path(m_path_str).is_file():
+        m_path_obj = (
+            enforce_clasp_read_path(m_path_str, field_name="master_render_path")
+            if isinstance(m_path_str, str) and m_path_str.strip()
+            else None
+        )
+        if m_path_obj is None or not m_path_obj.is_file():
             raise PocketError("master_only audition_plan has no readable master_render_path")
-        m_path_obj = Path(m_path_str)
         expected_master_sha = plan.get("master_render_sha256") or plan.get("full_set_render_sha256")
         if not expected_master_sha:
             raise PocketError("master_only audition_plan is missing master_render_sha256 binding")
@@ -3494,20 +3532,27 @@ def set_audition_review(
         (out_dir / "audition_review.json").write_text(json.dumps(review, indent=2, sort_keys=True), encoding="utf-8")
         return review
 
-    if not hm_path or not Path(hm_path).is_file():
+    hm_p = (
+        enforce_clasp_read_path(hm_path, field_name="handoff_batch_manifest_path")
+        if isinstance(hm_path, str) and hm_path.strip()
+        else None
+    )
+    if hm_p is None or not hm_p.is_file():
         raise PocketError("audition_plan has no bound renders or rough preview; pass renders or render_rough_preview=True")
 
     batch = aural_handoff_batch(
-        manifest_path=hm_path,
+        manifest_path=str(hm_p),
         bands_profile=bands_profile,
         flam_threshold_ms=flam_threshold_ms,
     )
     timeline_master = plan.get("master_render_path") or plan.get("full_set_render_path")
     energy_profiles: dict[str, dict] | None = None
-    if timeline_master and Path(timeline_master).is_file():
-        energy_profiles = _measure_transition_energy_profile(
-            Path(timeline_master), plan.get("transitions") or [], base_bpm, tempo_curve
-        )
+    if isinstance(timeline_master, str) and timeline_master.strip():
+        tm_p = enforce_clasp_read_path(timeline_master, field_name="master_render_path")
+        if tm_p.is_file():
+            energy_profiles = _measure_transition_energy_profile(
+                tm_p, plan.get("transitions") or [], base_bpm, tempo_curve
+            )
     cue_cards = _summarize_review_cues(batch, plan, energy_profiles=energy_profiles)
 
     out_dir.mkdir(parents=True, exist_ok=False)
@@ -3518,10 +3563,15 @@ def set_audition_review(
             raise PocketError("compare_audition_plan_path does not exist")
         cmp_plan = json.loads(cmp_p.read_text(encoding="utf-8"))
         cmp_hm = cmp_plan.get("handoff_batch_manifest_path")
-        if not cmp_hm or not Path(cmp_hm).is_file():
+        cmp_hm_p = (
+            enforce_clasp_read_path(cmp_hm, field_name="handoff_batch_manifest_path")
+            if isinstance(cmp_hm, str) and cmp_hm.strip()
+            else None
+        )
+        if cmp_hm_p is None or not cmp_hm_p.is_file():
             raise PocketError("compare_audition_plan_path has no bound handoff_batch_manifest_path")
         cmp_batch = aural_handoff_batch(
-            manifest_path=cmp_hm,
+            manifest_path=str(cmp_hm_p),
             bands_profile=bands_profile,
             flam_threshold_ms=flam_threshold_ms,
         )
@@ -3990,19 +4040,31 @@ def measure_perceptual_slot_loudness(
         "uncalibrated_k_spread_db": round(max(k_vals) - min(k_vals), 3) if k_vals else 0.0,
         "excess_sub_slot_count": sum(1 for r in reports if r["excess_sub_flag"]),
         "slots": reports,
+        "automatic_edit_authorized": False,
+        "read_only": True,
+    }
+
+
 COMPLEX_EXECUTION_AUDIT_SCHEMA = "pocket.complex-set-execution-audit/v1"
 
 
 def _clip_rel_beat_to_source_sec(clip: dict, rel_beat: float) -> float:
-    if clip.get("unwarped"):
+    if clip.get("unwarped") or clip.get("free_time_unwarped") or clip.get("loop_coordinate_unit") == "seconds":
         nbpm = float(clip.get("native_bpm") or 120.0)
         return float(clip.get("source_start_sec") or 0.0) + rel_beat * 60.0 / max(nbpm, 1.0)
     wms = clip.get("warp_markers")
     lsb = float(clip.get("loop_start_beat") or 0.0)
+    eff_rel = max(0.0, float(rel_beat))
+    if clip.get("loop_on"):
+        leb = float(clip.get("loop_end_beat") or 0.0)
+        if leb > lsb + 1e-6:
+            span = leb - lsb
+            rem = eff_rel % span
+            eff_rel = span if (eff_rel > 0.0 and rem <= 1e-6) else rem
     if wms and len(wms) >= 2:
         secs = np.array([float(m[0]) for m in wms], dtype=np.float64)
         beats = np.array([float(m[1]) for m in wms], dtype=np.float64)
-        b_q = lsb + rel_beat
+        b_q = lsb + eff_rel
         if b_q < beats[0]:
             sl0 = (secs[1] - secs[0]) / max(beats[1] - beats[0], 1e-9)
             return max(0.0, float(secs[0] + (b_q - beats[0]) * sl0))
@@ -4011,17 +4073,39 @@ def _clip_rel_beat_to_source_sec(clip: dict, rel_beat: float) -> float:
             return max(0.0, float(secs[-1] + (b_q - beats[-1]) * sl1))
         return max(0.0, float(np.interp(b_q, beats, secs)))
     nbpm = float(clip.get("native_bpm") or 120.0)
-    return float(clip.get("source_start_sec") or 0.0) + rel_beat * 60.0 / max(nbpm, 1.0)
+    return float(clip.get("source_start_sec") or 0.0) + eff_rel * 60.0 / max(nbpm, 1.0)
 
 
 def _resolve_manifest_clip_audio(build_dir: Path, clip: dict) -> Path:
+    build_root = build_dir.resolve()
     cf = clip.get("collected_file")
-    if cf and (build_dir / cf).is_file():
-        return (build_dir / cf).resolve()
+    if isinstance(cf, str) and cf.strip():
+        if os.path.isabs(cf):
+            raise PocketError(
+                f"Manifest collected_file must be relative to build directory: {cf!r}",
+                code="invalid_arguments",
+            )
+        cand_cf = enforce_clasp_read_path(build_root / cf, field_name="collected_file")
+        if not cand_cf.is_relative_to(build_root):
+            raise PocketError(
+                f"Manifest collected_file escapes build directory: {cf!r}",
+                code="invalid_arguments",
+            )
+        if cand_cf.is_file():
+            return cand_cf
     sp = clip.get("source_path")
-    if sp and Path(str(sp)).expanduser().is_file():
-        return Path(str(sp)).expanduser().resolve()
-    raise PocketError(f"Could not resolve clip audio file for {clip.get('label', cf or sp)!r}")
+    if isinstance(sp, str) and sp.strip():
+        sp_raw = Path(sp).expanduser()
+        sp_cand = enforce_clasp_read_path(
+            sp_raw if sp_raw.is_absolute() else (build_root / sp_raw),
+            field_name="source_path",
+        )
+        if sp_cand.is_file():
+            return sp_cand
+    raise PocketError(
+        f"Could not resolve clip audio file for {clip.get('label', cf or sp)!r}",
+        code="io_error",
+    )
 
 
 def audit_complex_set_execution(
@@ -4040,34 +4124,47 @@ def audit_complex_set_execution(
     """
     from .aural_harmony import assess_chroma_dissonance, compute_audio_span_chroma
 
-    if isinstance(overlap_slice_beats, bool) or not isinstance(overlap_slice_beats, (int, float)) or overlap_slice_beats <= 0:
-        raise PocketError("overlap_slice_beats must be > 0")
-    if isinstance(aux_slice_sec, bool) or not isinstance(aux_slice_sec, (int, float)) or aux_slice_sec <= 0:
-        raise PocketError("aux_slice_sec must be > 0")
-    if isinstance(speed_lurch_threshold_pct, bool) or not isinstance(speed_lurch_threshold_pct, (int, float)) or speed_lurch_threshold_pct <= 0:
-        raise PocketError("speed_lurch_threshold_pct must be > 0")
+    if isinstance(overlap_slice_beats, bool) or not isinstance(overlap_slice_beats, (int, float)) or not math.isfinite(overlap_slice_beats) or overlap_slice_beats <= 0:
+        raise PocketError("overlap_slice_beats must be > 0", code="invalid_arguments")
+    if isinstance(aux_slice_sec, bool) or not isinstance(aux_slice_sec, (int, float)) or not math.isfinite(aux_slice_sec) or aux_slice_sec <= 0:
+        raise PocketError("aux_slice_sec must be > 0", code="invalid_arguments")
+    if isinstance(speed_lurch_threshold_pct, bool) or not isinstance(speed_lurch_threshold_pct, (int, float)) or not math.isfinite(speed_lurch_threshold_pct) or speed_lurch_threshold_pct <= 0:
+        raise PocketError("speed_lurch_threshold_pct must be > 0", code="invalid_arguments")
 
-    manifest_p = Path(build_manifest_path).expanduser().resolve()
+    manifest_p = enforce_clasp_read_path(
+        Path(_text(build_manifest_path, "build_manifest_path")).expanduser(),
+        field_name="build_manifest_path",
+    )
     if not manifest_p.is_file():
-        raise PocketError(f"build_manifest_path does not exist: {manifest_p}")
+        raise PocketError(f"build_manifest_path does not exist: {manifest_p}", code="io_error")
     bm = json.loads(manifest_p.read_text(encoding="utf-8"))
+    if not isinstance(bm, dict):
+        raise PocketError("build_manifest_path must contain a JSON object", code="invalid_arguments")
     build_dir = manifest_p.parent
     slots = bm.get("slots") or []
-    if not slots:
-        raise PocketError("build_manifest.json contains no slots")
+    if not isinstance(slots, list) or not slots:
+        raise PocketError("build_manifest.json contains no slots", code="invalid_arguments")
     aux_clips = bm.get("aux_clips") or []
+    if not isinstance(aux_clips, list):
+        raise PocketError("build_manifest.json aux_clips must be a list", code="invalid_arguments")
     base_bpm = float(bm.get("tempo_bpm") or 128.0)
     raw_tc = bm.get("tempo_curve")
-    tempo_curve = [(float(p[0]), float(p[1])) for p in raw_tc] if raw_tc else [(0.0, base_bpm)]
+    if raw_tc is not None and not isinstance(raw_tc, list):
+        raise PocketError("build_manifest.json tempo_curve must be a list when present", code="invalid_arguments")
+    tempo_curve = [_parse_tempo_curve_point(p) for p in raw_tc] if raw_tc else [(0.0, base_bpm)]
 
     sub_band: np.ndarray | None = None
     sr_render = 0
     dur_render_s = 0.0
+    resolved_render_p: Path | None = None
     if rendered_wav_path is not None:
-        wav_p = Path(rendered_wav_path).expanduser().resolve()
-        if not wav_p.is_file():
-            raise PocketError(f"rendered_wav_path does not exist: {wav_p}")
-        pcm, sr_render = sf.read(str(wav_p), dtype="float64", always_2d=True)
+        resolved_render_p = enforce_clasp_read_path(
+            Path(_text(rendered_wav_path, "rendered_wav_path")).expanduser(),
+            field_name="rendered_wav_path",
+        )
+        if not resolved_render_p.is_file():
+            raise PocketError(f"rendered_wav_path does not exist: {resolved_render_p}", code="io_error")
+        pcm, sr_render = sf.read(str(resolved_render_p), dtype="float64", always_2d=True)
         mono = np.mean(pcm, axis=1)
         dur_render_s = len(mono) / float(sr_render)
         if sr_render > 400 and len(mono) > 64:
@@ -4268,7 +4365,7 @@ def audit_complex_set_execution(
     return {
         "schema": COMPLEX_EXECUTION_AUDIT_SCHEMA,
         "build_manifest_path": str(manifest_p),
-        "rendered_wav_path": str(Path(rendered_wav_path).expanduser().resolve()) if rendered_wav_path else None,
+        "rendered_wav_path": str(resolved_render_p) if resolved_render_p is not None else None,
         "hard_flags": hard_flags,
         "advisory_flags": advisory_flags,
         "transition_clash_count": sum(1 for t in tr_reports if t["slice_clashes"] > 0),

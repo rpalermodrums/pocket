@@ -160,9 +160,9 @@ def _measure_sparse_intro_deficit_db(
         with sf.SoundFile(source_path) as af:
             sr = int(af.samplerate)
             total = int(af.frames)
-            f0 = max(0, min(total - 1, int(round(max(0.0, src_start_sec) * sr))))
-            f_ov = max(f0 + 1, min(total, int(round((src_start_sec + ov_s) * sr))))
-            f_body = max(f_ov + 1, min(total, int(round((src_start_sec + ov_s + body_s) * sr))))
+            f0 = max(0, min(total - 1, round(max(0.0, src_start_sec) * sr)))
+            f_ov = max(f0 + 1, min(total, round((src_start_sec + ov_s) * sr)))
+            f_body = max(f_ov + 1, min(total, round((src_start_sec + ov_s + body_s) * sr)))
             if (f_ov - f0) < int(0.5 * sr) or (f_body - f_ov) < int(0.5 * sr):
                 return None
             af.seek(f0)
@@ -1074,6 +1074,7 @@ def _validate_tempo_curve_rules(
                     and (
                         abs(b1 - slot_starts[i][0]) <= 0.5
                         or abs(b1 - slot_starts[i - 1][1]) <= 0.5
+                        or (slot_starts[i][0] - 0.5 <= b1 <= slot_starts[i - 1][1] + 0.5)
                     )
                 )
                 or (
@@ -2317,13 +2318,19 @@ def apply_slot_phase_trim(
     Recomputes ``source_start_sec``, ``loop_start_beat``, and 2-endpoint linear
     ``warp_markers`` without mutating the source audio file.
     """
-    if type(phase_trim_ms) not in (int, float) or not math.isfinite(float(phase_trim_ms)):
-        raise PocketError("phase_trim_ms must be a finite number", code="invalid_phase_trim")
-    if type(beat_shift) is not int:
-        raise PocketError("beat_shift must be an integer", code="invalid_beat_shift")
+    if not isinstance(slot, dict):
+        raise PocketError("slot must be a dict", code="invalid_arguments")
+    if isinstance(phase_trim_ms, bool) or not isinstance(phase_trim_ms, (int, float)) or not math.isfinite(float(phase_trim_ms)):
+        raise PocketError("phase_trim_ms must be a finite number", code="invalid_arguments")
+    if isinstance(beat_shift, bool) or not isinstance(beat_shift, int):
+        raise PocketError("beat_shift must be an integer", code="invalid_arguments")
 
     tsl = copy.deepcopy(slot)
+    tsl.pop("phase_trim_ms", None)
+    tsl.pop("beat_shift", None)
     nbpm = float(tsl["native_bpm"])
+    if not math.isfinite(nbpm) or nbpm <= 0.0:
+        raise PocketError("slot native_bpm must be > 0", code="invalid_arguments")
     spb = 60.0 / nbpm
     delta_s = (float(phase_trim_ms) / 1000.0) + (int(beat_shift) * spb)
     if abs(delta_s) < 1e-9:
@@ -2335,6 +2342,11 @@ def apply_slot_phase_trim(
     t_zero = phi if phi >= 0.002 else 0.0
     sb_idx = max(0, round((new_st - t_zero) / spb))
     new_st = t_zero + sb_idx * spb
+    if new_st >= src_dur:
+        raise PocketError(
+            f"Trimmed source_start_sec ({new_st:.3f}s) reaches or exceeds source duration ({src_dur:.3f}s)",
+            code="invalid_arguments",
+        )
     end_sec = round(max(t_zero + spb, src_dur - 0.005), 8)
     end_beat = round((end_sec - t_zero) / spb, 6)
 
@@ -2343,8 +2355,6 @@ def apply_slot_phase_trim(
     tsl["warp_markers"] = [[round(t_zero, 8), 0.0], [end_sec, end_beat]]
     tsl["skip_aural_resnap"] = True
     tsl["bar_align_beats"] = 1
-    tsl.pop("phase_trim_ms", None)
-    tsl.pop("beat_shift", None)
     return tsl
 
 
@@ -2376,13 +2386,20 @@ def build_portal_speed_invariant_warps(
         ("bpm_post", bpm_post),
     ):
         if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
-            raise PocketError(f"{name} must be a finite number")
+            raise PocketError(f"{name} must be a finite number", code="invalid_arguments")
     if source_start_sec < 0.0:
-        raise PocketError("source_start_sec must be >= 0")
+        raise PocketError("source_start_sec must be >= 0", code="invalid_arguments")
+    if source_duration_sec <= 0.0:
+        raise PocketError("source_duration_sec must be > 0", code="invalid_arguments")
+    if source_start_sec >= source_duration_sec:
+        raise PocketError(
+            "source_start_sec must be strictly less than source_duration_sec",
+            code="invalid_arguments",
+        )
     if native_bpm <= 0.0 or bpm_pre <= 0.0 or bpm_post <= 0.0:
-        raise PocketError("native_bpm, bpm_pre, and bpm_post must be > 0")
+        raise PocketError("native_bpm, bpm_pre, and bpm_post must be > 0", code="invalid_arguments")
     if pivot_rel_beat <= 0.0:
-        raise PocketError("pivot_rel_beat must be > 0")
+        raise PocketError("pivot_rel_beat must be > 0", code="invalid_arguments")
 
     spb = 60.0 / float(native_bpm)
     phi = float(source_start_sec) % spb
@@ -2411,22 +2428,33 @@ def build_portal_speed_invariant_warps(
     }
 
 
-def _find_portal_step_inside_slot(
+def _find_portal_steps_inside_slot(
     start_b: float,
     end_b: float,
     tempo_curve: list[tuple[float, float]] | None,
-) -> tuple[float, float, float] | None:
-    """Return (pivot_arr_beat, bpm_pre, bpm_post) if tempo_curve has an instant step inside (start_b, end_b)."""
+) -> list[tuple[float, float, float]]:
+    """Return all (pivot_arr_beat, bpm_pre, bpm_post) instant tempo steps strictly inside (start_b, end_b)."""
     if not tempo_curve or len(tempo_curve) < 2:
-        return None
+        return []
+    steps: list[tuple[float, float, float]] = []
     for k in range(len(tempo_curve) - 1):
         b0, t0 = tempo_curve[k]
         b1, t1 = tempo_curve[k + 1]
         if (b1 - b0) <= 0.5 and abs(t1 - t0) >= 2.0:
             piv = 0.5 * (b0 + b1)
             if (start_b + 0.5) < piv < (end_b - 0.5):
-                return (b1, float(t0), float(t1))
-    return None
+                steps.append((b1, float(t0), float(t1)))
+    return steps
+
+
+def _find_portal_step_inside_slot(
+    start_b: float,
+    end_b: float,
+    tempo_curve: list[tuple[float, float]] | None,
+) -> tuple[float, float, float] | None:
+    """Return first (pivot_arr_beat, bpm_pre, bpm_post) if tempo_curve has an instant step inside (start_b, end_b)."""
+    steps = _find_portal_steps_inside_slot(start_b, end_b, tempo_curve)
+    return steps[0] if steps else None
 
 
 def _rescale_warps_past_portal(
@@ -2438,6 +2466,7 @@ def _rescale_warps_past_portal(
     pivot_rel_beat: float,
     bpm_pre: float,
     bpm_post: float,
+    check_caller_kink: bool = True,
 ) -> list[tuple[float, float]]:
     """Rescale clip beat coordinates after pivot_rel_beat by (bpm_post / bpm_pre) to preserve source speed."""
     spb = 60.0 / max(native_bpm, 1.0)
@@ -2460,14 +2489,15 @@ def _rescale_warps_past_portal(
     if b_piv <= beats[0] + 1e-4 or b_piv >= beats[-1] - 1e-4:
         return clip_warps
     t_piv = float(np.interp(b_piv, beats, secs))
-    # Compare pre-pivot vs post-pivot d(beat)/d(sec)
-    t_pre = max(float(secs[0]), t_piv - 2.0 * spb)
-    t_post = min(float(secs[-1]), t_piv + 2.0 * spb)
-    if (t_piv - t_pre) > 1e-3 and (t_post - t_piv) > 1e-3:
-        sl_pre = (_sec_to_beat_on_markers(t_piv, clip_warps) - _sec_to_beat_on_markers(t_pre, clip_warps)) / (t_piv - t_pre)
-        sl_post = (_sec_to_beat_on_markers(t_post, clip_warps) - _sec_to_beat_on_markers(t_piv, clip_warps)) / (t_post - t_piv)
-        if sl_pre > 1e-6 and abs(sl_post / sl_pre - 1.0) > 0.03:
-            return clip_warps
+    if check_caller_kink:
+        # Compare pre-pivot vs post-pivot d(beat)/d(sec)
+        t_pre = max(float(secs[0]), t_piv - 2.0 * spb)
+        t_post = min(float(secs[-1]), t_piv + 2.0 * spb)
+        if (t_piv - t_pre) > 1e-3 and (t_post - t_piv) > 1e-3:
+            sl_pre = (_sec_to_beat_on_markers(t_piv, clip_warps) - _sec_to_beat_on_markers(t_pre, clip_warps)) / (t_piv - t_pre)
+            sl_post = (_sec_to_beat_on_markers(t_post, clip_warps) - _sec_to_beat_on_markers(t_piv, clip_warps)) / (t_post - t_piv)
+            if sl_pre > 1e-6 and abs(sl_post / sl_pre - 1.0) > 0.03:
+                return clip_warps
 
     beat_rate_scale = float(bpm_post) / float(bpm_pre)
     new_markers: list[tuple[float, float]] = []
@@ -2498,11 +2528,11 @@ def _validate_aux_lane_overlaps(aux_clips: list[dict]) -> None:
         by_lane.setdefault(lane, []).append((st, en, str(ax.get("label", lane))))
     for lane, items in by_lane.items():
         items.sort(key=lambda x: x[0])
-        for (s0, e0, l0), (s1, e1, l1) in zip(items, items[1:]):
+        for (s0, e0, l0), (s1, e1, l1) in itertools.pairwise(items):
             if s1 < e0 - 0.01:
                 raise PocketError(
                     f"Overlapping aux_clips on lane {lane!r}: {l0!r} [{s0:.2f}..{e0:.2f}] overlaps {l1!r} [{s1:.2f}..{e1:.2f}]",
-                    code="aux_lane_overlap",
+                    code="invalid_arguments",
                 )
 
 
@@ -2573,16 +2603,24 @@ def set_build_als(
         raise PocketError(f"Unsupported loudness_mode {loudness_mode!r}; expected one of {_VALID_LOUDNESS_MODES}")
     if not isinstance(slots, list) or not slots:
         raise PocketError("slots must be a nonempty list of clip descriptors")
-    slots = [
-        apply_slot_phase_trim(
-            s,
-            phase_trim_ms=float(s.get("phase_trim_ms") or 0.0),
-            beat_shift=int(s.get("beat_shift") or 0),
+    normalized_slots: list[dict] = []
+    for s_idx, s in enumerate(slots):
+        if not isinstance(s, dict):
+            raise PocketError(f"slots[{s_idx}] must be a dict", code="invalid_arguments")
+        has_trim = ("phase_trim_ms" in s and s["phase_trim_ms"] is not None) or (
+            "beat_shift" in s and s["beat_shift"] is not None
         )
-        if (s.get("phase_trim_ms") or s.get("beat_shift"))
-        else s
-        for s in slots
-    ]
+        if has_trim:
+            normalized_slots.append(
+                apply_slot_phase_trim(
+                    s,
+                    phase_trim_ms=0.0 if s.get("phase_trim_ms") is None else s["phase_trim_ms"],
+                    beat_shift=0 if s.get("beat_shift") is None else s["beat_shift"],
+                )
+            )
+        else:
+            normalized_slots.append(s)
+    slots = normalized_slots
     if type(tempo_bpm) not in (int, float) or not 20.0 <= tempo_bpm <= 400.0:
         raise PocketError("tempo_bpm must be a number in [20, 400]")
 
@@ -2938,25 +2976,33 @@ def set_build_als(
         start_b = 0.0 if idx == 0 else max(0.0, cur_end + gap_before_beats - overlap_prev)
         end_b = start_b + dur_beats
         if (
-            (idx + 1) < len(slots)
-            and (idx + 1) in mod_set
-            and validated_tempo_curve
+            validated_tempo_curve
             and not bool(slot.get("allow_portal_speed_ramp", False))
             and not bool(slot.get("free_time_unwarped", False))
         ):
-            portal_step = _find_portal_step_inside_slot(start_b, end_b, validated_tempo_curve)
-            if portal_step is not None:
-                piv_arr_b, portal_bpm_pre, portal_bpm_post = portal_step
+            portal_steps = _find_portal_steps_inside_slot(start_b, end_b, validated_tempo_curve)
+            if portal_steps:
                 max_sec_portal = asset["frames"] / max(float(asset["sample_rate"]), 1.0)
-                clip_warps = _rescale_warps_past_portal(
-                    clip_warps,
-                    src_start_sec=src_start_sec,
-                    max_sec=max_sec_portal,
-                    native_bpm=native_bpm,
-                    pivot_rel_beat=piv_arr_b - start_b,
-                    bpm_pre=portal_bpm_pre,
-                    bpm_post=portal_bpm_post,
-                )
+                applied_portal_steps = 0
+                for piv_arr_b, portal_bpm_pre, portal_bpm_post in portal_steps:
+                    # Skip if this step is the incoming slot's own delayed swap-beat step matching its native BPM
+                    if (
+                        idx in mod_set
+                        and applied_portal_steps == 0
+                        and abs(native_bpm - portal_bpm_post) + 1.0 < abs(native_bpm - portal_bpm_pre)
+                    ):
+                        continue
+                    clip_warps = _rescale_warps_past_portal(
+                        clip_warps,
+                        src_start_sec=src_start_sec,
+                        max_sec=max_sec_portal,
+                        native_bpm=native_bpm,
+                        pivot_rel_beat=piv_arr_b - start_b,
+                        bpm_pre=portal_bpm_pre,
+                        bpm_post=portal_bpm_post,
+                        check_caller_kink=(applied_portal_steps == 0),
+                    )
+                    applied_portal_steps += 1
         slot_bar_align = 1 if skip_aural_resnap else int(slot.get("bar_align_beats", bar_align_beats))
         raw_bar_off = slot.get("bar_offset_beats")
         auto_parity_requested = bool(
@@ -3657,8 +3703,7 @@ def set_build_als(
         if raw_id is not None:
             try:
                 iv = int(raw_id)
-                if iv > max_any_id:
-                    max_any_id = iv
+                max_any_id = max(max_any_id, iv)
             except ValueError:
                 pass
     live_set_el = root.find("LiveSet")

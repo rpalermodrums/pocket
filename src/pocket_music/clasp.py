@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -78,7 +79,7 @@ _PATH_EXACT_KEYS = frozenset({
     "python_executable",
     "executable",
 })
-_PATH_SUFFIXES = ("_path", "_paths", "_dir", "_dirs", "_root", "_roots", "_file", "_files")
+_PATH_SUFFIXES = ("_path", "_paths", "_dir", "_dirs", "_root", "_roots", "_file", "_files", "_executable")
 _WRITE_DEST_KEYS = frozenset({
     "output_dir",
     "output_path",
@@ -129,6 +130,26 @@ _STATIC_CONTENT_TYPES = {
 }
 
 _WEB_ROOT = Path(__file__).parent / "web" / "clasp"
+_ACTIVE_CLASP_ROOTS: ContextVar[tuple[str, ...] | None] = ContextVar("_ACTIVE_CLASP_ROOTS", default=None)
+
+
+def enforce_clasp_read_path(path: str | Path, *, field_name: str = "manifest path") -> Path:
+    """Confine manifest-referenced filesystem reads strictly to authorized Clasp workspaces when active."""
+    raw = str(path)
+    if not raw or "\x00" in raw:
+        raise PocketError(f"Invalid empty or NUL path for '{field_name}'", code="invalid_arguments")
+    resolved_str = os.path.realpath(os.path.normpath(os.path.expanduser(raw)))
+    active_roots = _ACTIVE_CLASP_ROOTS.get()
+    if active_roots is not None and not any(
+        resolved_str == root or resolved_str.startswith(root + os.sep) for root in active_roots
+    ):
+        raise ClaspRefusal(
+            403,
+            "invalid_arguments",
+            f"Manifest-referenced path '{field_name}' escapes authorized Clasp workspace",
+            hint="Keep all manifest-referenced audio and render files inside an authorized Clasp workspace.",
+        )
+    return Path(resolved_str)
 
 
 class ClaspRefusal(Exception):
@@ -557,6 +578,21 @@ class ClaspGateway:
     ) -> Any:
         if value is None:
             return None
+        if (key == "executable" or key.endswith("_executable")) and isinstance(value, str):
+            param = spec.signature.parameters.get(key)
+            default_exec = param.default if (param is not None and isinstance(param.default, str)) else None
+            if default_exec is not None and value == default_exec:
+                return value
+            raise ClaspRefusal(
+                403,
+                "invalid_arguments",
+                f"Executable override '{key}' is not permitted through Clasp",
+                hint=(
+                    f"Omit '{key}' or keep its default '{default_exec}' when calling through Clasp."
+                    if default_exec is not None
+                    else f"Custom host executable '{key}' cannot be invoked through Clasp."
+                ),
+            )
         is_write_dest = (key in _WRITE_DEST_KEYS) or (not spec.read_only and key in _CONDITIONAL_WRITE_KEYS)
         if isinstance(value, str):
             return self._scope_single_path(value, default_ws, is_write_dest=is_write_dest, field_name=key)
@@ -745,7 +781,11 @@ class ClaspGateway:
             actor_kind = self._enforce_attribution(raw_args, declared_actor_kind, effective_policy)
             scoped_args = self._scope_container(raw_args, default_ws, spec)
 
-            result = spec.function(**scoped_args)
+            roots_token = _ACTIVE_CLASP_ROOTS.set(tuple(os.path.realpath(str(ws.root)) for ws in self.config.workspaces))
+            try:
+                result = spec.function(**scoped_args)
+            finally:
+                _ACTIVE_CLASP_ROOTS.reset(roots_token)
             elapsed = (time.monotonic() - started) * 1000.0
             self._record_audit(
                 provider=provider_name,
