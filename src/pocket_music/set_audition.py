@@ -1854,6 +1854,21 @@ def _render_rough_preview_prints(
     return master_path, deck_paths, cue_entries
 
 
+def _check_disk_space_for_render(out_dir: Path, total_frames: int, channels: int = 2, bytes_per_sample: int = 4) -> None:
+    """Preflight free disk space before rendering a full-set WAV to avoid mid-render ENOSPC."""
+    est_wav_bytes = int(total_frames) * int(channels) * int(bytes_per_sample)
+    required_bytes = int(est_wav_bytes * 2.0) + (64 * 1024 * 1024)
+    target = out_dir if out_dir.exists() else out_dir.parent
+    usage = shutil.disk_usage(str(target))
+    if usage.free < required_bytes:
+        raise PocketError(
+            f"Insufficient free disk space in {out_dir}: "
+            f"{usage.free / (1024 ** 2):.1f} MiB free, need >= {required_bytes / (1024 ** 2):.1f} MiB "
+            f"for {est_wav_bytes / (1024 ** 2):.1f} MiB rendered WAV + headroom",
+            code="insufficient_disk_space",
+        )
+
+
 def _render_full_set_print(
     manifest: dict,
     manifest_dir: Path,
@@ -1877,6 +1892,7 @@ def _render_full_set_print(
     total_beats = float(manifest["total_beats"])
     total_sec = _beat_to_sec(total_beats, base_bpm, tempo_curve)
     total_frames = max(1, round(total_sec * sample_rate))
+    _check_disk_space_for_render(out_dir, total_frames)
     b_vec = _window_beat_vector(0.0, total_beats, total_frames, base_bpm, tempo_curve)
 
     master = np.zeros((total_frames, 2), dtype=np.float32)
@@ -3974,6 +3990,294 @@ def measure_perceptual_slot_loudness(
         "uncalibrated_k_spread_db": round(max(k_vals) - min(k_vals), 3) if k_vals else 0.0,
         "excess_sub_slot_count": sum(1 for r in reports if r["excess_sub_flag"]),
         "slots": reports,
+COMPLEX_EXECUTION_AUDIT_SCHEMA = "pocket.complex-set-execution-audit/v1"
+
+
+def _clip_rel_beat_to_source_sec(clip: dict, rel_beat: float) -> float:
+    if clip.get("unwarped"):
+        nbpm = float(clip.get("native_bpm") or 120.0)
+        return float(clip.get("source_start_sec") or 0.0) + rel_beat * 60.0 / max(nbpm, 1.0)
+    wms = clip.get("warp_markers")
+    lsb = float(clip.get("loop_start_beat") or 0.0)
+    if wms and len(wms) >= 2:
+        secs = np.array([float(m[0]) for m in wms], dtype=np.float64)
+        beats = np.array([float(m[1]) for m in wms], dtype=np.float64)
+        b_q = lsb + rel_beat
+        if b_q < beats[0]:
+            sl0 = (secs[1] - secs[0]) / max(beats[1] - beats[0], 1e-9)
+            return max(0.0, float(secs[0] + (b_q - beats[0]) * sl0))
+        if b_q > beats[-1]:
+            sl1 = (secs[-1] - secs[-2]) / max(beats[-1] - beats[-2], 1e-9)
+            return max(0.0, float(secs[-1] + (b_q - beats[-1]) * sl1))
+        return max(0.0, float(np.interp(b_q, beats, secs)))
+    nbpm = float(clip.get("native_bpm") or 120.0)
+    return float(clip.get("source_start_sec") or 0.0) + rel_beat * 60.0 / max(nbpm, 1.0)
+
+
+def _resolve_manifest_clip_audio(build_dir: Path, clip: dict) -> Path:
+    cf = clip.get("collected_file")
+    if cf and (build_dir / cf).is_file():
+        return (build_dir / cf).resolve()
+    sp = clip.get("source_path")
+    if sp and Path(str(sp)).expanduser().is_file():
+        return Path(str(sp)).expanduser().resolve()
+    raise PocketError(f"Could not resolve clip audio file for {clip.get('label', cf or sp)!r}")
+
+
+def audit_complex_set_execution(
+    *,
+    build_manifest_path: str,
+    rendered_wav_path: str | None = None,
+    overlap_slice_beats: float = 8.0,
+    aux_slice_sec: float = 5.0,
+    speed_lurch_threshold_pct: float = 4.0,
+) -> dict:
+    """Audit multi-slice overlap chroma, 3rd/4th-deck slice consonance, swap hypermeter, and deck speed lurches.
+
+    Catches mid-overlap harmonic clashes that single-vector overlap averages mask, verifies every
+    aux/vocals weave against all concurrently active spine decks (including cross-transition bridges),
+    and detects unintended playback speed lurches across metric-modulation tempo portals.
+    """
+    from .aural_harmony import assess_chroma_dissonance, compute_audio_span_chroma
+
+    if isinstance(overlap_slice_beats, bool) or not isinstance(overlap_slice_beats, (int, float)) or overlap_slice_beats <= 0:
+        raise PocketError("overlap_slice_beats must be > 0")
+    if isinstance(aux_slice_sec, bool) or not isinstance(aux_slice_sec, (int, float)) or aux_slice_sec <= 0:
+        raise PocketError("aux_slice_sec must be > 0")
+    if isinstance(speed_lurch_threshold_pct, bool) or not isinstance(speed_lurch_threshold_pct, (int, float)) or speed_lurch_threshold_pct <= 0:
+        raise PocketError("speed_lurch_threshold_pct must be > 0")
+
+    manifest_p = Path(build_manifest_path).expanduser().resolve()
+    if not manifest_p.is_file():
+        raise PocketError(f"build_manifest_path does not exist: {manifest_p}")
+    bm = json.loads(manifest_p.read_text(encoding="utf-8"))
+    build_dir = manifest_p.parent
+    slots = bm.get("slots") or []
+    if not slots:
+        raise PocketError("build_manifest.json contains no slots")
+    aux_clips = bm.get("aux_clips") or []
+    base_bpm = float(bm.get("tempo_bpm") or 128.0)
+    raw_tc = bm.get("tempo_curve")
+    tempo_curve = [(float(p[0]), float(p[1])) for p in raw_tc] if raw_tc else [(0.0, base_bpm)]
+
+    sub_band: np.ndarray | None = None
+    sr_render = 0
+    dur_render_s = 0.0
+    if rendered_wav_path is not None:
+        wav_p = Path(rendered_wav_path).expanduser().resolve()
+        if not wav_p.is_file():
+            raise PocketError(f"rendered_wav_path does not exist: {wav_p}")
+        pcm, sr_render = sf.read(str(wav_p), dtype="float64", always_2d=True)
+        mono = np.mean(pcm, axis=1)
+        dur_render_s = len(mono) / float(sr_render)
+        if sr_render > 400 and len(mono) > 64:
+            hi_c = min(120.0, sr_render * 0.40)
+            sub_band = sosfiltfilt(butter(3, [38.0, hi_c], btype="bandpass", fs=sr_render, output="sos"), mono)
+
+    hard_flags: list[str] = []
+    advisory_flags: list[str] = []
+    tr_reports: list[dict] = []
+
+    # Axis A & C: Multi-slice overlap chroma dissonance + swap hypermeter
+    for idx in range(len(slots) - 1):
+        sa, sb = slots[idx], slots[idx + 1]
+        ov_st = float(sb["arr_start_beat"])
+        ov_en = float(sa["arr_end_beat"])
+        ov_b = max(0.0, ov_en - ov_st)
+        sw_local = float(sb.get("swap_beats", ov_b * 0.5))
+        sw_arr = ov_st + sw_local
+        pa = _resolve_manifest_clip_audio(build_dir, sa)
+        pb = _resolve_manifest_clip_audio(build_dir, sb)
+        da_dur = float(sf.info(str(pa)).duration)
+        db_dur = float(sf.info(str(pb)).duration)
+
+        slice_clashes = 0
+        worst_diat = 1.0
+        worst_exc = -1.0
+        if ov_b > 0.0:
+            a0 = _clip_rel_beat_to_source_sec(sa, ov_st - float(sa["arr_start_beat"]))
+            a1 = _clip_rel_beat_to_source_sec(sa, ov_en - float(sa["arr_start_beat"]))
+            b0 = _clip_rel_beat_to_source_sec(sb, 0.0)
+            b1 = _clip_rel_beat_to_source_sec(sb, ov_b)
+            if (a1 - a0) >= 0.8 and (b1 - b0) >= 0.8 and a0 < da_dur - 0.5 and b0 < db_dur - 0.5:
+                ca = compute_audio_span_chroma(str(pa), a0, min(a1, da_dur))
+                cb = compute_audio_span_chroma(str(pb), b0, min(b1, db_dur))
+                dfull = assess_chroma_dissonance(ca["pitch_class_profile"], cb["pitch_class_profile"])
+                if dfull["acoustic_clash"]:
+                    slice_clashes += 1
+                worst_diat = min(worst_diat, float(dfull["shared_diatonic_fit"]))
+                worst_exc = max(worst_exc, float(dfull["excess_roughness"]))
+
+            step_b = float(overlap_slice_beats)
+            k_b = 0.0
+            while k_b + step_b <= ov_b + 0.01:
+                sa0 = _clip_rel_beat_to_source_sec(sa, (ov_st + k_b) - float(sa["arr_start_beat"]))
+                sa1 = _clip_rel_beat_to_source_sec(sa, (ov_st + k_b + step_b) - float(sa["arr_start_beat"]))
+                sb0 = _clip_rel_beat_to_source_sec(sb, k_b)
+                sb1 = _clip_rel_beat_to_source_sec(sb, k_b + step_b)
+                if (sa1 - sa0) >= 0.8 and (sb1 - sb0) >= 0.8 and sa0 < da_dur - 0.5 and sb0 < db_dur - 0.5:
+                    csa = compute_audio_span_chroma(str(pa), sa0, min(sa1, da_dur))
+                    csb = compute_audio_span_chroma(str(pb), sb0, min(sb1, db_dur))
+                    ds = assess_chroma_dissonance(csa["pitch_class_profile"], csb["pitch_class_profile"])
+                    if ds["acoustic_clash"]:
+                        slice_clashes += 1
+                    worst_diat = min(worst_diat, float(ds["shared_diatonic_fit"]))
+                    worst_exc = max(worst_exc, float(ds["excess_roughness"]))
+                k_b += step_b
+
+        flags: list[str] = []
+        if slice_clashes > 0:
+            flags.append(f"SLICE_CLASHES={slice_clashes}")
+            hard_flags.append(f"T{idx + 1:02d}: SLICE_CLASHES={slice_clashes}")
+        if ov_b >= 16.0 and (sw_arr % 16.0) > 1e-3 and abs((sw_arr % 16.0) - 16.0) > 1e-3:
+            flags.append(f"SWAP_OFF16={sw_arr % 16.0:.2f}")
+            advisory_flags.append(f"T{idx + 1:02d}: SWAP_OFF16={sw_arr % 16.0:.2f}")
+
+        sub_pre_db = None
+        sub_post_db = None
+        if sub_band is not None and sr_render > 0:
+            t_sw = _beat_to_sec(sw_arr, base_bpm, tempo_curve)
+            t_pre = _beat_to_sec(max(0.0, sw_arr - 16.0), base_bpm, tempo_curve)
+            t_post = _beat_to_sec(sw_arr + 16.0, base_bpm, tempo_curve)
+            s_pre = sub_band[max(0, round(t_pre * sr_render)) : min(len(sub_band), round(t_sw * sr_render))]
+            s_post = sub_band[max(0, round(t_sw * sr_render)) : min(len(sub_band), round(min(dur_render_s, t_post) * sr_render))]
+            if len(s_pre) > 0:
+                sub_pre_db = round(20.0 * math.log10(max(float(np.sqrt(np.mean(s_pre ** 2))), 1e-12)), 2)
+            if len(s_post) > 0:
+                sub_post_db = round(20.0 * math.log10(max(float(np.sqrt(np.mean(s_post ** 2))), 1e-12)), 2)
+                if sub_post_db < -31.0 and (idx + 1) < (len(slots) - 1):
+                    flags.append(f"WEAK_POST_SWAP_SUB={sub_post_db:.1f}dB")
+                    advisory_flags.append(f"T{idx + 1:02d}: WEAK_POST_SWAP_SUB={sub_post_db:.1f}dB")
+
+        tr_reports.append({
+            "transition": f"T{idx + 1:02d}",
+            "ov_beats": ov_b,
+            "swap_arr_beat": sw_arr,
+            "slice_clashes": slice_clashes,
+            "min_diatonic_fit": round(worst_diat, 4),
+            "max_excess_roughness": round(worst_exc, 4),
+            "sub_pre_db": sub_pre_db,
+            "sub_post_db": sub_post_db,
+            "flags": flags,
+        })
+
+    # Axis B: 3rd/4th-deck aux_clips slice-by-slice consonance & cross-transition bridge coverage
+    seam_beats = [float(slots[i]["arr_start_beat"]) for i in range(1, len(slots))]
+    bridge_count = 0
+    aux_reports: list[dict] = []
+    for ai, ax in enumerate(aux_clips, start=1):
+        ast = float(ax["arr_start_beat"])
+        aen = float(ax["arr_end_beat"]) if ax.get("arr_end_beat") is not None else (ast + float(ax.get("duration_beats") or 0.0))
+        adur_b = max(0.0, aen - ast)
+        t_ast = _beat_to_sec(ast, base_bpm, tempo_curve)
+        t_aen = _beat_to_sec(aen, base_bpm, tempo_curve)
+        adur_s = max(0.5, t_aen - t_ast)
+        ap_wav = _resolve_manifest_clip_audio(build_dir, ax)
+        ax_dur = float(sf.info(str(ap_wav)).duration)
+        ax_st_s = float(ax.get("source_start_sec") or 0.0)
+
+        bridged_seams = [i + 1 for i, sb_b in enumerate(seam_beats) if (ast <= sb_b - 8.0 and aen >= sb_b + 8.0)]
+        if bridged_seams:
+            bridge_count += 1
+
+        n_slices = max(1, math.floor(adur_s / float(aux_slice_sec)))
+        ax_clashes = 0
+        min_ax_diat = 1.0
+        for si in range(n_slices):
+            w_t0 = t_ast + si * float(aux_slice_sec)
+            w_t1 = min(t_aen, w_t0 + float(aux_slice_sec)) if n_slices > 1 else t_aen
+            if (w_t1 - w_t0) < 0.8:
+                continue
+            if ax.get("unwarped"):
+                as0 = ax_st_s + (w_t0 - t_ast)
+                as1 = ax_st_s + (w_t1 - t_ast)
+            else:
+                frac0 = (w_t0 - t_ast) / adur_s
+                frac1 = (w_t1 - t_ast) / adur_s
+                as0 = _clip_rel_beat_to_source_sec(ax, frac0 * adur_b)
+                as1 = _clip_rel_beat_to_source_sec(ax, frac1 * adur_b)
+            if as0 >= ax_dur - 0.8 or (as1 - as0) < 0.8:
+                continue
+            c_ax = compute_audio_span_chroma(str(ap_wav), as0, min(ax_dur, as1))
+            if not c_ax["tonal_salient"]:
+                continue
+            b_mid = ast + ((0.5 * (w_t0 + w_t1) - t_ast) / adur_s) * adur_b
+            for sl in slots:
+                sst, sen = float(sl["arr_start_beat"]), float(sl["arr_end_beat"])
+                if sst <= b_mid <= sen:
+                    sp_wav = _resolve_manifest_clip_audio(build_dir, sl)
+                    sp_dur = float(sf.info(str(sp_wav)).duration)
+                    hs0 = _clip_rel_beat_to_source_sec(sl, max(0.0, b_mid - 4.0 - sst))
+                    hs1 = _clip_rel_beat_to_source_sec(sl, min(sen - sst, b_mid + 4.0 - sst))
+                    if (hs1 - hs0) >= 0.8 and hs0 < sp_dur - 0.5:
+                        c_host = compute_audio_span_chroma(str(sp_wav), hs0, min(sp_dur, hs1))
+                        d_ax = assess_chroma_dissonance(c_host["pitch_class_profile"], c_ax["pitch_class_profile"])
+                        min_ax_diat = min(min_ax_diat, float(d_ax["shared_diatonic_fit"]))
+                        if d_ax["acoustic_clash"]:
+                            ax_clashes += 1
+
+        ax_flags: list[str] = []
+        if ax_clashes > 0:
+            ax_flags.append(f"AUX_SLICE_CLASHES={ax_clashes}")
+            hard_flags.append(f"AX{ai:02d} {ax.get('label', ai)}: AUX_SLICE_CLASHES={ax_clashes}")
+        aux_reports.append({
+            "index": ai,
+            "label": ax.get("label", f"aux_{ai}"),
+            "bridges_transitions": bridged_seams,
+            "n_slices": n_slices,
+            "min_diatonic_fit": round(min_ax_diat, 4),
+            "slice_clashes": ax_clashes,
+            "flags": ax_flags,
+        })
+
+    # Axis D: Deck playback speed continuity across metric modulations
+    thresh_frac = float(speed_lurch_threshold_pct) / 100.0
+    speed_lurches = 0
+    slot_speed_reports: list[dict] = []
+    for idx, sl in enumerate(slots, start=1):
+        sst, sen = float(sl["arr_start_beat"]), float(sl["arr_end_beat"])
+        ratios: list[float] = []
+        b = sst
+        while b + 4.0 <= sen + 0.01:
+            t0 = _beat_to_sec(b, base_bpm, tempo_curve)
+            t1 = _beat_to_sec(b + 4.0, base_bpm, tempo_curve)
+            s0 = _clip_rel_beat_to_source_sec(sl, b - sst)
+            s1 = _clip_rel_beat_to_source_sec(sl, (b + 4.0) - sst)
+            if (t1 - t0) > 1e-5:
+                ratios.append((s1 - s0) / (t1 - t0))
+            b += 4.0
+        max_step = 0.0
+        if len(ratios) >= 2:
+            max_step = max(
+                abs(ratios[k + 1] - ratios[k]) / max(ratios[k], 1e-6)
+                for k in range(len(ratios) - 1)
+            )
+        lurch = bool(max_step > thresh_frac)
+        if lurch:
+            speed_lurches += 1
+            hard_flags.append(f"S{idx:02d} {sl.get('label', idx)}: DECK_SPEED_LURCH={max_step * 100.0:.2f}%")
+        slot_speed_reports.append({
+            "slot_index": idx,
+            "label": sl.get("label", f"slot_{idx}"),
+            "min_speed_ratio": round(min(ratios), 5) if ratios else 1.0,
+            "max_speed_ratio": round(max(ratios), 5) if ratios else 1.0,
+            "max_4b_step_pct": round(max_step * 100.0, 4),
+            "speed_lurch_flag": lurch,
+        })
+
+    return {
+        "schema": COMPLEX_EXECUTION_AUDIT_SCHEMA,
+        "build_manifest_path": str(manifest_p),
+        "rendered_wav_path": str(Path(rendered_wav_path).expanduser().resolve()) if rendered_wav_path else None,
+        "hard_flags": hard_flags,
+        "advisory_flags": advisory_flags,
+        "transition_clash_count": sum(1 for t in tr_reports if t["slice_clashes"] > 0),
+        "aux_clash_count": sum(1 for a in aux_reports if a["slice_clashes"] > 0),
+        "cross_transition_bridge_count": bridge_count,
+        "speed_lurch_count": speed_lurches,
+        "transitions": tr_reports,
+        "aux_clips": aux_reports,
+        "slot_speeds": slot_speed_reports,
         "automatic_edit_authorized": False,
         "read_only": True,
     }
