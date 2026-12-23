@@ -396,7 +396,7 @@ def time_stretch_pcm_profile(
     pitch_ratio: float = 1.0,
     profile: str = PROFILE_LIBRUBBERBAND_MIXED_FORMANT,
     transients: str = "crisp",
-    formant: str = "shifted",
+    formant: str = "preserved",
     window: str = "standard",
     detector: str = "compound",
     pitchq: str = "quality",

@@ -329,12 +329,16 @@ def _decode_pitch_locked_slot_span(
         if k1 <= k0 + 1:
             blk_ratios.append(1.0)
             continue
-        ds = float(s_src[k1 - 1] - s_src[k0])
-        dt = float(k1 - 1 - k0) / float(sample_rate)
-        r = ds / max(dt, 1e-9)
+        b_diffs = np.diff(s_src[k0:k1])
+        if np.all(b_diffs >= 0.0):
+            ds = float(s_src[k1 - 1] - s_src[k0])
+            dt = float(k1 - 1 - k0) / float(sample_rate)
+            r = ds / max(dt, 1e-9)
+        else:
+            r = -1.0
         if r <= 0.25 or r >= 4.0:
             # Handle loop-wrap discontinuity inside block by taking median per-sample positive step
-            diffs = np.diff(s_src[k0:k1]) * float(sample_rate)
+            diffs = b_diffs * float(sample_rate)
             pos = diffs[(diffs > 0.25) & (diffs < 4.0)]
             r = float(np.median(pos)) if len(pos) else 1.0
         blk_ratios.append(r)
@@ -384,10 +388,17 @@ def _decode_pitch_locked_slot_span(
         seg_s = s_src[p0:p1]
         if len(seg_s) < 2:
             continue
-        # Midpoint ratio minimizes max pitch excursion across smooth solo glides in a single unbroken pass
-        dt_seg = max((len(seg_s) - 1) / float(sample_rate), 1e-6)
-        r_seg = float(seg_s[-1] - seg_s[0]) / dt_seg
-        if r_seg <= 0.25 or r_seg >= 4.0:
+        # Midpoint ratio minimizes max pitch excursion across smooth solo glides in a single unbroken pass;
+        # when loop_on wraps seg_s backward inside a segment, compute ratio from positive forward steps.
+        seg_diffs = np.diff(seg_s)
+        if np.all(seg_diffs >= 0.0):
+            dt_seg = max((len(seg_s) - 1) / float(sample_rate), 1e-6)
+            r_seg = float(seg_s[-1] - seg_s[0]) / dt_seg
+        else:
+            step_rates = seg_diffs * float(sample_rate)
+            valid_rates = step_rates[(step_rates > 0.25) & (step_rates < 4.0)]
+            r_seg = float(np.mean(valid_rates)) if len(valid_rates) else _r_med
+        if not math.isfinite(r_seg) or r_seg <= 0.25 or r_seg >= 4.0:
             r_seg = _r_med
 
         if abs(r_seg - 1.0) <= min_stretch_deviation and len(segments) == 1:
@@ -418,24 +429,27 @@ def _decode_pitch_locked_slot_span(
             rel_frac = (seg_s - actual_read_s0) / max(actual_read_dur_s, 1e-9)
             q_idx = np.clip(rel_frac * max(0.0, float(len(stretched) - 1)), 0.0, max(0.0, float(len(stretched) - 1)))
             # Phase-align multi-segment boundary via local cross-correlation (±96 samples) to prevent comb notches
-            if seg_idx > 0 and k0 > p0 and (k0 - p0) >= 64:
+            if seg_idx > 0 and k0 > p0 and (k0 - p0) >= 64 and len(stretched) >= 64:
                 ov_len = k0 - p0
                 ref_mono = np.mean(out[p0:k0] / np.maximum(w_sum[p0:k0, None], 1e-6), axis=1)
                 best_lag = 0
-                best_dot = -1e18
+                best_corr = -1e18
                 cand_init = _cubic_resample_2ch(stretched, q_idx[:ov_len])
                 c_mono = np.mean(cand_init, axis=1)
                 if float(np.std(ref_mono)) > 1e-5 and float(np.std(c_mono)) > 1e-5:
+                    max_idx = len(stretched) - 1
                     max_lag = min(96, max(1, len(stretched) // 64))
                     for lag in range(-max_lag, max_lag + 1, 2):
-                        q_sh = np.clip(q_idx[:ov_len] + lag, 0.0, max(0.0, float(len(stretched) - 1)))
-                        sh_m = 0.5 * (stretched[np.round(q_sh).astype(int), 0] + stretched[np.round(q_sh).astype(int), 1])
-                        dot = float(np.dot(ref_mono, sh_m))
-                        if dot > best_dot:
-                            best_dot = dot
+                        q_sh = np.clip(q_idx[:ov_len] + lag, 0.0, float(max_idx))
+                        idx_sh = np.clip(np.round(q_sh).astype(np.intp), 0, max_idx)
+                        sh_m = 0.5 * (stretched[idx_sh, 0] + stretched[idx_sh, 1])
+                        sh_norm = math.sqrt(float(np.dot(sh_m, sh_m)) + 1e-18)
+                        corr = float(np.dot(ref_mono, sh_m)) / sh_norm
+                        if corr > best_corr:
+                            best_corr = corr
                             best_lag = lag
                     if best_lag != 0:
-                        q_idx = np.clip(q_idx + best_lag, 0.0, max(0.0, float(len(stretched) - 1)))
+                        q_idx = np.clip(q_idx + best_lag, 0.0, float(max_idx))
             seg_pcm = _cubic_resample_2ch(stretched, q_idx)
 
         # Raised-cosine crossfade weights across overlapping segment edges
@@ -1377,7 +1391,14 @@ def _audiophile_open_master(
     """
     n = len(master)
     if n == 0:
-        return {"out_rms_dbfs": -120.0, "peak_dbfs": -120.0, "crest_factor_db": 0.0, "avg_vca_gr_db": 0.0}
+        return {
+            "raw_rms_dbfs": -120.0,
+            "out_rms_dbfs": -120.0,
+            "peak_dbfs": -120.0,
+            "crest_factor_db": 0.0,
+            "avg_vca_gr_db": 0.0,
+            "max_vca_gr_db": 0.0,
+        }
 
     hop = max(1, sr // 100)
     chunk_blks = 2000  # ~20s per chunk (< 16 MB float64 temporary buffer)
@@ -2181,7 +2202,12 @@ def _render_full_set_print(
         pk = float(np.max(np.abs(master))) if len(master) else 0.0
         if pk > ceil:
             master *= float(ceil / pk)
-        rms_db = 20.0 * math.log10(math.sqrt(float(np.mean(master.astype(np.float64) ** 2)) + 1e-24))
+        flat_m = master.reshape(-1)
+        sum_sq_def = 0.0
+        for c0 in range(0, flat_m.size, 2_000_000):
+            sl_m = flat_m[c0 : c0 + 2_000_000]
+            sum_sq_def += float(np.dot(sl_m, sl_m))
+        rms_db = 20.0 * math.log10(math.sqrt(sum_sq_def / max(1, flat_m.size) + 1e-24))
         pk_db = 20.0 * math.log10(max(float(np.max(np.abs(master))), 1e-12))
         master_stats = {
             "out_rms_dbfs": round(rms_db, 3),
@@ -2220,8 +2246,8 @@ def _probe_audio_header(path: Path) -> tuple[int, int, float | None, str]:
         if info.samplerate > 0 and info.channels > 0:
             dur = float(info.frames) / float(info.samplerate) if info.frames > 0 else None
             return int(info.samplerate), int(info.channels), dur, str(info.format or path.suffix.lstrip(".").upper())
-    except Exception:
-        pass
+    except (OSError, RuntimeError, ValueError):
+        info = None
     ffprobe = _find_tool("ffprobe")
     if not ffprobe:
         raise PocketError(f"Cannot read audio header for {path.name} and ffprobe is unavailable")
@@ -2260,8 +2286,8 @@ def _read_audio_span_f64(path: Path, start_sec: float, duration_sec: float, sr: 
                 return np.zeros((0, af.channels), dtype=np.float64)
             af.seek(f0)
             return af.read(n_req, dtype="float64", always_2d=True)
-    except Exception:
-        pass
+    except (OSError, RuntimeError, ValueError):
+        af = None
     ffmpeg = _find_tool("ffmpeg")
     if not ffmpeg:
         return np.zeros((0, ch), dtype=np.float64)
@@ -2352,7 +2378,7 @@ do {{
         return errors, warnings, info
     try:
         res = json.loads(proc.stdout.strip().splitlines()[-1])
-    except Exception as exc:
+    except (IndexError, ValueError, TypeError) as exc:
         warnings.append(f"CoreAudio AVAudioFile parse error: {exc}")
         return errors, warnings, info
     info = {"checked": True, **res}
@@ -2461,8 +2487,7 @@ def verify_render_delivery(
         total_frames += len(block)
         sum_sq_total += float(np.sum(block * block))
         blk_pk = float(np.max(np.abs(block)))
-        if blk_pk > max_abs:
-            max_abs = blk_pk
+        max_abs = max(max_abs, blk_pk)
         blk_rms = math.sqrt(float(np.mean(block * block)) + 1e-24)
         blk_db = 20.0 * math.log10(max(blk_rms, 1e-12))
         if len(block) >= sub_frames * 4 and blk_db > hottest_10s_rms_db:
@@ -2486,7 +2511,7 @@ def verify_render_delivery(
                 if len(blk) == 0:
                     break
                 _consume_block(blk)
-    except Exception:
+    except (OSError, RuntimeError, ValueError):
         used_soundfile = False
 
     if not used_soundfile:
@@ -2600,8 +2625,7 @@ def verify_render_delivery(
                 run_start = idx
         elif run_start is not None:
             run_s = (idx - run_start) * sub_step
-            if run_s > max_interior_s:
-                max_interior_s = run_s
+            max_interior_s = max(max_interior_s, run_s)
             if run_s > float(max_interior_silence_sec) + 1e-9:
                 interior_runs.append({
                     "start_sec": round(run_start * sub_step, 3),
@@ -2611,8 +2635,7 @@ def verify_render_delivery(
             run_start = None
     if run_start is not None:
         run_s = (end_idx - run_start) * sub_step
-        if run_s > max_interior_s:
-            max_interior_s = run_s
+        max_interior_s = max(max_interior_s, run_s)
         if run_s > float(max_interior_silence_sec) + 1e-9:
             interior_runs.append({
                 "start_sec": round(run_start * sub_step, 3),
@@ -2747,12 +2770,18 @@ def _measure_transition_energy_profile(
             }
             continue
 
-        def _slice_rms_db(t0: float, t1: float) -> float | None:
-            i0 = max(0, round((t0 - read_s0) * sr))
-            i1 = min(len(seg), round((t1 - read_s0) * sr))
+        def _slice_rms_db(
+            t0: float,
+            t1: float,
+            *,
+            _r0: float = read_s0,
+            _seg: np.ndarray = seg,
+        ) -> float | None:
+            i0 = max(0, round((t0 - _r0) * sr))
+            i1 = min(len(_seg), round((t1 - _r0) * sr))
             if i1 - i0 < max(16, round(0.1 * sr)):
                 return None
-            sl = seg[i0:i1]
+            sl = _seg[i0:i1]
             return 20.0 * math.log10(max(math.sqrt(float(np.mean(sl * sl))), 1e-12))
 
         pre_db = _slice_rms_db(max(read_s0, scan_s0 - ref_pad_s), scan_s0)
@@ -3048,7 +3077,12 @@ def set_audition_plan(
     sr_candidates = [
         int(entry["sample_rate"])
         for entry in collected.values()
-        if isinstance(entry, dict) and isinstance(entry.get("sample_rate"), int) and entry["sample_rate"] > 0
+        if (
+            isinstance(entry, dict)
+            and not isinstance(entry.get("sample_rate"), bool)
+            and isinstance(entry.get("sample_rate"), int)
+            and entry["sample_rate"] > 0
+        )
     ]
     sample_rate = max(sr_candidates) if sr_candidates else 48000
 
@@ -3564,9 +3598,9 @@ def _measure_bar_band_profile(
         pad_s = 0.25
         t0 = max(0.0, start_sec - pad_s)
         t1 = min(float(af.frames) / float(sr), start_sec + total_s + pad_s)
-        f0 = int(round(t0 * sr))
-        f1 = int(round(t1 * sr))
-        if f1 - f0 < max(128, int(round(0.25 * sr))):
+        f0 = round(t0 * sr)
+        f1 = round(t1 * sr)
+        if f1 - f0 < max(128, round(0.25 * sr)):
             return []
         af.seek(f0)
         pcm = af.read(f1 - f0, dtype="float64", always_2d=True)
@@ -3590,8 +3624,8 @@ def _measure_bar_band_profile(
     rows: list[dict] = []
     for bi in range(n_bars):
         bt = start_sec + bi * bar_s
-        a = int(round((bt - t0) * sr))
-        b = int(round((bt + bar_s - t0) * sr))
+        a = round((bt - t0) * sr)
+        b = round((bt + bar_s - t0) * sr)
         if a < 0 or b > len(mono) or b <= a:
             continue
         rows.append({
@@ -3668,9 +3702,9 @@ def audit_transition_structure(
         # Bound intro scan to incoming slot's selected duration so unplayed events beyond
         # duration_beats are never flagged as delayed drops; measure full overlap coverage
         # independently of scan_intro_bars so long overlaps (e.g. 64b) are never truncated.
-        dur_b_bars = max(1, int(math.floor(dur_b_b / 4.0 + 1e-6))) if dur_b_b > 0.0 else None
+        dur_b_bars = max(1, math.floor(dur_b_b / 4.0 + 1e-6)) if dur_b_b > 0.0 else None
         intro_bars_n = min(scan_intro_bars, dur_b_bars) if dur_b_bars is not None else scan_intro_bars
-        ov_bars = max(0, int(round(ov_b / 4.0)))
+        ov_bars = max(0, round(ov_b / 4.0))
         ov_in_bars_n = min(ov_bars, dur_b_bars) if (dur_b_bars is not None and ov_bars > 0) else ov_bars
         total_in_bars_n = max(intro_bars_n, ov_in_bars_n)
         all_in_bars = _measure_bar_band_profile(pb, ss_b, bpm_b, total_in_bars_n)
@@ -3792,32 +3826,82 @@ def measure_perceptual_slot_loudness(
 
     reports: list[dict] = []
     for idx, sl in enumerate(slots):
-        if not isinstance(sl, dict) or not sl.get("source_path"):
+        if not isinstance(sl, dict):
             raise PocketError(f"slots[{idx}] must be a dict containing source_path")
-        src_p = Path(str(sl["source_path"])).expanduser().resolve()
+        raw_sp = sl.get("source_path")
+        if not isinstance(raw_sp, (str, Path)) or not str(raw_sp).strip():
+            raise PocketError(f"slots[{idx}] must specify a non-empty string source_path")
+        src_p = Path(raw_sp).expanduser().resolve()
         if not src_p.is_file():
             raise PocketError(f"slots[{idx}] source_path does not exist: {src_p}")
-        inf = sf.info(str(src_p))
+        try:
+            inf = sf.info(str(src_p))
+        except (OSError, RuntimeError) as exc:
+            raise PocketError(f"slots[{idx}] unreadable audio source {src_p.name}: {exc}") from exc
         sr, total_frames = int(inf.samplerate), int(inf.frames)
         if sr < 8000 or total_frames < 256:
             raise PocketError(f"slots[{idx}] audio source too short or sample rate < 8000 Hz: {src_p.name}")
 
-        nbpm = float(sl.get("native_bpm") or 128.0)
-        if not math.isfinite(nbpm) or nbpm <= 0:
-            raise PocketError(f"slots[{idx}] native_bpm must be > 0")
+        raw_nbpm = sl.get("native_bpm")
+        if raw_nbpm is None:
+            nbpm = 128.0
+        elif (
+            isinstance(raw_nbpm, bool)
+            or not isinstance(raw_nbpm, (int, float))
+            or not math.isfinite(raw_nbpm)
+            or float(raw_nbpm) <= 0.0
+        ):
+            raise PocketError(f"slots[{idx}] native_bpm must be a finite number > 0")
+        else:
+            nbpm = float(raw_nbpm)
         spb = 60.0 / nbpm
-        st_sec = max(0.0, float(sl.get("source_start_sec") or 0.0))
-        dur_b = float(sl.get("duration_beats") or 64.0)
-        total_sec = total_frames / float(sr)
 
-        # Sample the active solo body when long enough; fall back to full cue span on shorter fixtures.
-        pad_b = 16.0 if dur_b >= 64.0 else 0.0
-        span_b = max(16.0, dur_b - 2.0 * pad_b)
-        t0 = min(max(0.0, total_sec - 1.0), st_sec + pad_b * spb)
-        t1 = min(total_sec, max(t0 + 0.5, t0 + span_b * spb))
-        f0 = max(0, min(total_frames - 1, round(t0 * sr)))
-        f1 = max(f0 + 1, min(total_frames, round(t1 * sr)))
-        seg, _ = sf.read(str(src_p), start=f0, stop=f1, dtype="float64", always_2d=True)
+        raw_st = sl.get("source_start_sec")
+        if raw_st is None:
+            st_sec = 0.0
+        elif (
+            isinstance(raw_st, bool)
+            or not isinstance(raw_st, (int, float))
+            or not math.isfinite(raw_st)
+            or float(raw_st) < 0.0
+        ):
+            raise PocketError(f"slots[{idx}] source_start_sec must be a finite number >= 0")
+        else:
+            st_sec = float(raw_st)
+
+        raw_dur_b = sl.get("duration_beats")
+        if raw_dur_b is None:
+            dur_b = 64.0
+        elif (
+            isinstance(raw_dur_b, bool)
+            or not isinstance(raw_dur_b, (int, float))
+            or not math.isfinite(raw_dur_b)
+            or float(raw_dur_b) <= 0.0
+        ):
+            raise PocketError(f"slots[{idx}] duration_beats must be a finite number > 0")
+        else:
+            dur_b = float(raw_dur_b)
+
+        total_sec = total_frames / float(sr)
+        start_frame = round(st_sec * sr)
+        if st_sec >= total_sec or (total_frames - start_frame) < 128:
+            raise PocketError(
+                f"slots[{idx}] source_start_sec ({st_sec:.3f}s) is out of range for {src_p.name} ({total_sec:.3f}s)"
+            )
+
+        # Sample the active solo body when long enough; fall back to full available cue span on shorter fixtures.
+        avail_b = max(0.0, (total_sec - st_sec) / spb)
+        eff_dur_b = min(dur_b, avail_b)
+        pad_b = 16.0 if eff_dur_b >= 64.0 else 0.0
+        span_b = max(min(16.0, eff_dur_b), eff_dur_b - 2.0 * pad_b)
+        t0 = st_sec + pad_b * spb
+        t1 = min(total_sec, t0 + span_b * spb)
+        f0 = max(start_frame, min(total_frames - 128, round(t0 * sr)))
+        f1 = max(f0 + 128, min(total_frames, round(t1 * sr)))
+        try:
+            seg, _ = sf.read(str(src_p), start=f0, stop=f1, dtype="float64", always_2d=True)
+        except (OSError, RuntimeError) as exc:
+            raise PocketError(f"slots[{idx}] failed decoding audio span from {src_p.name}: {exc}") from exc
         mono = 0.5 * (seg[:, 0] + seg[:, 1]) if seg.shape[1] > 1 else seg[:, 0]
         if len(mono) < 128:
             raise PocketError(f"slots[{idx}] decoded body span has < 128 frames: {src_p.name}")
