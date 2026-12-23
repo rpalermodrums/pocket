@@ -109,6 +109,7 @@ PUBLIC_CAPABILITIES = (
     ('validate_als_integrity', 'thread', 'set', 'validate_als_integrity', True, 'Validate Live 12 .als XML structural integrity gates (non-leaf Value, unique IDs, Pointee headroom, media, overlaps & solo-body filter drift).'),
     ('verify_render_delivery', 'set_audition', 'set', 'verify_render_delivery', True, 'Verify delivery-grade rendered audio start-to-EOF for peak headroom, silence gaps, 32-bit 2 GiB FLAC safety, and optional CoreAudio tail-seek.'),
     ('audit_transition_structure', 'set_audition', 'set', 'audit_transition_structure', True, 'Preflight per-bar transition source energy for delayed incoming drops, outgoing late-overlap surges, and upper-register (>5 kHz) hat competition.'),
+    ('measure_perceptual_slot_loudness', 'set_audition', 'set', 'measure_perceptual_slot_loudness', True, 'Measure K-weighted + stationary-bed perceptual slot loudness and <110 Hz excess-sub balance without mutating audio.'),
     ('stem_extract_eq', 'stem_isolation', 'audio', 'stem_extract_eq', False, 'Carve a clean stem via deterministic Mid/Side focus and Butterworth EQ with sealed acoustic receipts (zero-artifact default).'),
     ('stem_model_inspect', 'stem_isolation', 'audio', 'stem_model_inspect', True, 'Inspect a local SAM Audio (strongly recommended) or custom stem-separation runtime and checkpoint offline.'),
     ('stem_separate_sam', 'stem_isolation', 'audio', 'stem_separate_sam', False, 'Separate target and residual stems using Meta SAM Audio (recommended) or a custom local adapter with reconstruction auditing.'),
@@ -256,6 +257,7 @@ _HANDLE_FAMILIES = {
     'validate_als_integrity': ((), ()),
     'verify_render_delivery': ((), ()),
     'audit_transition_structure': ((), ()),
+    'measure_perceptual_slot_loudness': ((), ()),
     'stem_extract_eq': ((), ('pocket.stem-extract/v1',)),
     'stem_model_inspect': ((), ()),
     'stem_separate_sam': ((), ('pocket.stem-separation/v1',)),
@@ -560,6 +562,9 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
         if name == 'audit_transition_structure':
             profile = 'transition-structure-preflight/v1'
             prerequisites = ['Consecutive slot specs pointing to local audio files; read-only per-bar ALL/SUB/HI preflight for delayed drops, outgoing surges, and upper-register hat clashes']
+        if name == 'measure_perceptual_slot_loudness':
+            profile = 'perceptual-slot-loudness/v1'
+            prerequisites = ['Slot specs pointing to local audio files; read-only K-weighted + stationary-bed loudness and <110 Hz sub-to-mid balance measurement']
         if name == 'aural_build':
             profile = 'portable-aural-sqlite/v1'
             prerequisites = ['Local audio source and fresh output_path; optional Peek JSONs, annotations, or pocket.audio-note-hypotheses/v1 handle; no downloads or DAW']
@@ -657,6 +662,7 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
                                        'midi_timing_query': 'pocket.midi-timing-query/v1',
                                        'set_build_als': 'pocket.set-build/v1',
                                        'set_audition_plan': 'pocket.set-audition-plan/v1',
+                                       'measure_perceptual_slot_loudness': 'pocket.perceptual-slot-loudness/v1',
                                        'set_audition_review': 'pocket.set-audition-review/v1',
                                        'validate_als_integrity': 'pocket.als-integrity/v1',
                                        'verify_render_delivery': 'pocket.render-delivery/v1',

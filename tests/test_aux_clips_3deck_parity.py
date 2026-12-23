@@ -738,4 +738,16 @@ def test_pr25_to_pr28_review_regressions(tmp_path: Path):
     )
     assert round(res_const["slots"][0]["loop_start_beat"]) % 4 == 1
 
+    # 6. Zero-phase _apply_mid_carve never introduces >0.05 dB causal comb-filtering boost outside 500-3500 Hz.
+    from pocket_music.set_audition import _apply_mid_carve
+
+    imp = np.zeros((8192, 2), dtype=np.float64)
+    imp[4096] = 1.0
+    b_imp = np.linspace(0.0, 16.0, 8192, dtype=np.float64)
+    carved_imp = _apply_mid_carve(imp, b_imp, 0.0, 16.0, -14.0, sr)
+    mag_db = 20.0 * np.log10(np.abs(np.fft.rfft(carved_imp[:, 0])) + 1e-12)
+    assert float(np.max(mag_db)) <= 0.05
+    assert float(np.min(mag_db)) <= -13.5
+
+
 
