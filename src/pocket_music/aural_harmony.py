@@ -1089,32 +1089,45 @@ def compute_audio_span_chroma(
     end_sec: float | None = None,
 ) -> dict:
     """Measure HPSS harmonic pitch-class chroma, top tonal hypotheses, and 55-2400 Hz tonal salience."""
+    if not isinstance(audio_path, (str, Path)) or not str(audio_path).strip():
+        raise PocketError("audio_path must be a non-empty file path")
+    if isinstance(start_sec, bool) or not isinstance(start_sec, (int, float)) or not math.isfinite(start_sec) or start_sec < 0.0:
+        raise PocketError("start_sec must be a finite number >= 0.0")
+    if end_sec is not None and (
+        isinstance(end_sec, bool) or not isinstance(end_sec, (int, float)) or not math.isfinite(end_sec) or end_sec < 0.0
+    ):
+        raise PocketError("end_sec must be a finite number >= 0.0")
     p = Path(audio_path).expanduser().resolve()
     if not p.is_file():
         raise PocketError(f"Audio path does not exist: {audio_path}")
-    with sf.SoundFile(str(p)) as af:
-        sr = int(af.samplerate)
-        total_frames = int(af.frames)
-        f0 = max(0, min(total_frames, round(max(0.0, float(start_sec)) * sr)))
-        f1 = total_frames if end_sec is None else max(f0, min(total_frames, round(float(end_sec) * sr)))
-        if f1 - f0 < 256:
-            return {
-                "start_sec": round(f0 / float(sr), 4),
-                "end_sec": round(f1 / float(sr), 4),
-                "top_key": None,
-                "tonal_confidence": 0.0,
-                "tonal_rms_dbfs": -120.0,
-                "tonal_salient": False,
-                "pitch_class_profile": [0.0] * 12,
-                "tonal_hypotheses": [],
-                "hypothesis_margin": 0.0,
-                "mode_certainty": 0.0,
-                "active_pitch_cardinality": 0,
-                "effective_pitch_cardinality": 0.0,
-                "low_tonal_specificity": True,
-            }
-        af.seek(f0)
-        pcm = af.read(f1 - f0, dtype="float64", always_2d=True)
+    try:
+        with sf.SoundFile(str(p)) as af:
+            sr = int(af.samplerate)
+            total_frames = int(af.frames)
+            f0 = max(0, min(total_frames, round(max(0.0, float(start_sec)) * sr)))
+            f1 = total_frames if end_sec is None else max(f0, min(total_frames, round(float(end_sec) * sr)))
+            if f1 - f0 < 256:
+                return {
+                    "start_sec": round(f0 / float(sr), 4),
+                    "end_sec": round(f1 / float(sr), 4),
+                    "top_key": None,
+                    "tonal_confidence": 0.0,
+                    "tonal_rms_dbfs": -120.0,
+                    "tonal_salient": False,
+                    "pitch_class_profile": [0.0] * 12,
+                    "tonal_hypotheses": [],
+                    "hypothesis_margin": 0.0,
+                    "mode_certainty": 0.0,
+                    "active_pitch_cardinality": 0,
+                    "effective_pitch_cardinality": 0.0,
+                    "low_tonal_specificity": True,
+                }
+            af.seek(f0)
+            pcm = af.read(f1 - f0, dtype="float64", always_2d=True)
+    except (OSError, RuntimeError) as exc:
+        raise PocketError(f"Cannot decode audio file {audio_path}: {exc}") from exc
+    if not np.all(np.isfinite(pcm)):
+        raise PocketError("Audio contains non-finite samples")
 
     mono = np.mean(pcm, axis=1)
     ds, ds_sr = _decimate_anti_aliased(mono, sr, target_sr=12000.0)
@@ -1229,12 +1242,39 @@ def resolve_tonal_context_zoom_out(
     contains >= 85% of the local active pitch-class energy, and intersects those with the zoomed-out
     section keys. Result is a hypothesis only; it never authorizes an edit.
     """
+    if not isinstance(audio_path, (str, Path)) or not str(audio_path).strip():
+        raise PocketError("audio_path must be a non-empty file path")
+    if isinstance(start_sec, bool) or not isinstance(start_sec, (int, float)) or not math.isfinite(start_sec) or start_sec < 0.0:
+        raise PocketError("start_sec must be a finite number >= 0.0")
+    if end_sec is not None and (
+        isinstance(end_sec, bool)
+        or not isinstance(end_sec, (int, float))
+        or not math.isfinite(end_sec)
+        or float(end_sec) <= float(start_sec)
+    ):
+        raise PocketError("end_sec must be a finite number > start_sec")
+    if bpm is not None and (
+        isinstance(bpm, bool) or not isinstance(bpm, (int, float)) or not math.isfinite(bpm) or not 20.0 <= float(bpm) <= 400.0
+    ):
+        raise PocketError("bpm must be null or a finite number in [20, 400]")
+    if isinstance(origin_sec, bool) or not isinstance(origin_sec, (int, float)) or not math.isfinite(origin_sec) or origin_sec < 0.0:
+        raise PocketError("origin_sec must be a finite number >= 0.0")
+
     p = Path(audio_path).expanduser().resolve()
     if not p.is_file():
         raise PocketError(f"Audio path does not exist: {audio_path}")
-    info = sf.info(str(p))
+    try:
+        info = sf.info(str(p))
+    except (OSError, RuntimeError) as exc:
+        raise PocketError(f"Cannot decode audio file {audio_path}: {exc}") from exc
+    if info.samplerate <= 0 or info.frames <= 0:
+        raise PocketError(f"Audio file is empty: {audio_path}")
     duration = float(info.frames) / float(info.samplerate)
-    t0 = max(0.0, float(start_sec))
+    if float(start_sec) >= duration:
+        raise PocketError("start_sec is at or beyond the end of the audio")
+    if float(origin_sec) >= duration:
+        raise PocketError("origin_sec is at or beyond the end of the audio")
+    t0 = float(start_sec)
     t1 = duration if end_sec is None else max(t0, min(duration, float(end_sec)))
 
     local = compute_audio_span_chroma(str(p), t0, t1)
@@ -1261,7 +1301,12 @@ def resolve_tonal_context_zoom_out(
         n0, n1 = max(0.0, t0 - pad), min(duration, t1 + pad)
         neighborhood_span = [round(n0, 4), round(n1, 4)]
         neighborhood = compute_audio_span_chroma(str(p), n0, n1)
-        pcm, rate = sf.read(str(p), dtype="float32", always_2d=True)
+        try:
+            pcm, rate = sf.read(str(p), dtype="float32", always_2d=True)
+        except (OSError, RuntimeError) as exc:
+            raise PocketError(f"Cannot decode audio file {audio_path}: {exc}") from exc
+        if not np.all(np.isfinite(pcm)):
+            raise PocketError("Audio contains non-finite samples")
         timeline = compute_harmonic_timeline(pcm, int(rate), bpm=bpm, origin_sec=origin_sec)
         del pcm
         sections = _sections_in_seconds(timeline, origin_sec)

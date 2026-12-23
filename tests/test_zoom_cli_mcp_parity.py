@@ -123,3 +123,45 @@ def test_zoom_capabilities_registered_in_catalog_cli_and_mcp(tmp_path: Path, cap
         "resolve_cue_downbeat_zoom_out",
         "certify_recording_phrase_grid",
     }.issubset(mcp_tool_names)
+
+    # 4. Clasp schema parity and workspace confinement across all four PR #44 tools
+    import pytest
+
+    from pocket_music.clasp import ClaspConfig, ClaspGateway, ClaspRefusal, ClaspWorkspace
+    from pocket_music.clasp_schemas import (
+        SchemaValidationError,
+        build_provider_registry,
+        validate_provider_arguments,
+    )
+
+    reg = build_provider_registry()
+    for tool_name in ("scan_grid_phase_continuity", "resolve_cue_downbeat_zoom_out", "certify_recording_phrase_grid"):
+        assert reg[tool_name].input_schema["properties"]["source"] == {"type": "string"}
+        with pytest.raises(SchemaValidationError):
+            validate_provider_arguments(reg[tool_name], {"source": [0.1, 0.2], "native_bpm": 128.0})
+    with pytest.raises(SchemaValidationError):
+        validate_provider_arguments(
+            reg["certify_recording_phrase_grid"],
+            {"source": str(wav), "nominal_bpm": 128.0, "candidate_bar_steps": [True]},
+        )
+
+    ws_dir = tmp_path / "clasp_ws"
+    outside_dir = tmp_path / "clasp_outside"
+    ws_dir.mkdir()
+    outside_dir.mkdir()
+    outside_wav = _write_synth_groove_wav(outside_dir / "escape.wav", n_bars=4)
+    gw = ClaspGateway(
+        ClaspConfig(workspaces=(ClaspWorkspace("default", ws_dir.resolve()),), include_builtin_apps=False)
+    )
+    for tool_name, escape_args in (
+        ("resolve_tonal_context_zoom_out", {"audio_path": str(outside_wav)}),
+        ("scan_grid_phase_continuity", {"source": "../clasp_outside/escape.wav", "native_bpm": 128.0}),
+        (
+            "resolve_cue_downbeat_zoom_out",
+            {"source": str(outside_wav), "native_bpm": 128.0, "cue_start_sec": 0.0},
+        ),
+        ("certify_recording_phrase_grid", {"source": "../clasp_outside/escape.wav", "nominal_bpm": 128.0}),
+    ):
+        with pytest.raises(ClaspRefusal) as exc_info:
+            gw.invoke(tool_name, {"arguments": escape_args})
+        assert exc_info.value.status == 403

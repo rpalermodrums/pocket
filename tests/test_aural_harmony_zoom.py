@@ -189,6 +189,35 @@ def test_resolver_rejects_missing_file(tmp_path: Path) -> None:
         resolve_tonal_context_zoom_out(str(tmp_path / "nope.wav"))
 
 
+def test_resolver_rejects_booleans_nan_out_of_bounds_and_corrupt_files(tmp_path: Path) -> None:
+    from pocket_music.errors import PocketError
+
+    wav = _write(tmp_path / "valid.wav", _f_major_pad(16.0))
+    bad_file = tmp_path / "corrupt.wav"
+    bad_file.write_text("not a wav file", encoding="utf-8")
+
+    with pytest.raises(PocketError, match="Cannot decode"):
+        resolve_tonal_context_zoom_out(str(bad_file))
+    with pytest.raises(PocketError, match="Cannot decode"):
+        compute_audio_span_chroma(str(bad_file))
+
+    for kwargs in (
+        {"start_sec": True},
+        {"start_sec": -1.0},
+        {"start_sec": float("nan")},
+        {"start_sec": 20.0},
+        {"start_sec": 4.0, "end_sec": 2.0},
+        {"end_sec": True},
+        {"bpm": True},
+        {"bpm": -120.0},
+        {"origin_sec": True},
+        {"origin_sec": -5.0},
+        {"origin_sec": 20.0},
+    ):
+        with pytest.raises(PocketError):
+            resolve_tonal_context_zoom_out(wav, **kwargs)  # type: ignore[arg-type]
+
+
 # ---------------------------------------------------------------- split-third / color-tone clashes
 
 # Shapes modelled on a solo cello in F minor that also bends to A natural, over a shared F+C drone.

@@ -3323,6 +3323,10 @@ def _load_mono_audio_slice(
         or float(duration_sec) <= 0.0
     ):
         raise PocketError("duration_sec must be a positive finite number")
+    if sample_rate is not None and (
+        isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0
+    ):
+        raise PocketError("sample_rate must be a positive integer")
 
     if isinstance(source, (str, Path)):
         p = Path(source).expanduser().resolve()
@@ -5297,9 +5301,51 @@ def resolve_cue_downbeat_zoom_out(
     if phase_scan is None:
         scan, kf = _scan_core(mono, sr, bpm0, window_bars, hop_bars, beats_per_bar)
     else:
-        scan = phase_scan
-        if abs(float(scan.get("native_bpm", bpm0)) - bpm0) > 1e-3:
+        if not isinstance(phase_scan, dict):
+            raise PocketError("phase_scan must be a dict produced by scan_grid_phase_continuity")
+        scan_schema = phase_scan.get("schema")
+        if scan_schema is not None and scan_schema != PHASE_CONTINUITY_SCHEMA:
+            raise PocketError(f"phase_scan schema must be {PHASE_CONTINUITY_SCHEMA}")
+        raw_scan_bpm = phase_scan.get("native_bpm", bpm0)
+        if isinstance(raw_scan_bpm, bool) or not isinstance(raw_scan_bpm, (int, float)) or not math.isfinite(raw_scan_bpm):
+            raise PocketError("phase_scan native_bpm must be a finite number")
+        if abs(float(raw_scan_bpm) - bpm0) > 1e-3:
             raise PocketError("phase_scan native_bpm does not match native_bpm")
+        raw_scan_bpb = phase_scan.get("beats_per_bar")
+        if raw_scan_bpb is not None and (isinstance(raw_scan_bpb, bool) or raw_scan_bpb != beats_per_bar):
+            raise PocketError("phase_scan beats_per_bar does not match beats_per_bar")
+        if not isinstance(phase_scan.get("phase_segments"), list) or not isinstance(
+            phase_scan.get("turnaround_events"), list
+        ):
+            raise PocketError("phase_scan must contain phase_segments and turnaround_events lists")
+        for seg_item in phase_scan["phase_segments"]:
+            if not isinstance(seg_item, dict) or not all(
+                k in seg_item
+                and not isinstance(seg_item[k], bool)
+                and isinstance(seg_item[k], (int, float))
+                and math.isfinite(seg_item[k])
+                for k in ("start_sec", "end_sec")
+            ):
+                raise PocketError("phase_scan phase_segments entries require finite numeric start_sec and end_sec")
+            lat_p = seg_item.get("lattice_phase_sec")
+            if lat_p is not None and (
+                isinstance(lat_p, bool) or not isinstance(lat_p, (int, float)) or not math.isfinite(lat_p)
+            ):
+                raise PocketError("phase_scan lattice_phase_sec must be null or a finite number")
+        for ev_item in phase_scan["turnaround_events"]:
+            rw = ev_item.get("reset_window_sec") if isinstance(ev_item, dict) else None
+            t_ev = ev_item.get("time_sec") if isinstance(ev_item, dict) else None
+            if (
+                not isinstance(ev_item, dict)
+                or isinstance(t_ev, bool)
+                or not isinstance(t_ev, (int, float))
+                or not math.isfinite(t_ev)
+                or not isinstance(rw, (list, tuple))
+                or len(rw) != 2
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in rw)
+            ):
+                raise PocketError("phase_scan turnaround_events entries require finite time_sec and reset_window_sec")
+        scan = phase_scan
     segments = scan["phase_segments"]
     events = scan["turnaround_events"]
     cue_end0 = min(cue_start + float(cue_duration_beats) * period0, dur)
@@ -5347,7 +5393,11 @@ def resolve_cue_downbeat_zoom_out(
         p_lo = max(seg_lo, min(p_lo, p_hi - 8 * bar_sec))
         p_hi = min(max(seg_hi, p_hi), p_lo + 8 * bar_sec)
     lat = _lattice_phase(kf, period, p_lo, p_hi)
-    phi = float(lat["phase_sec"]) if lat else float(seg["lattice_phase_sec"]) if seg else 0.0
+    phi = (
+        float(lat["phase_sec"])
+        if lat
+        else (float(seg["lattice_phase_sec"]) if (seg and seg.get("lattice_phase_sec") is not None) else 0.0)
+    )
     lattice_strength = float(lat["strength"]) if lat else 0.0
 
     sh_local = _step_class_shares(kf, period, phi, p_lo, p_hi)
@@ -5461,6 +5511,8 @@ def resolve_cue_downbeat_zoom_out(
     rec = anchor + shift_beats * period
     if rec < 0.0:
         rec += bar_sec
+    while rec >= dur and rec - bar_sec >= 0.0:
+        rec -= bar_sec
 
     # --- the legacy single-peak verifier measures kick latency differently from the flux used here; when it
     # agrees on step 0, absorb its (sub-40 ms) residual so auditors using it see |offset| ~ 0 ---
@@ -5470,7 +5522,7 @@ def resolve_cue_downbeat_zoom_out(
         if (
             pre["locked_step"] == 0
             and abs(float(pre["kick_offset_ms"])) <= 40.0
-            and rec + pre["kick_offset_ms"] / 1000.0 >= 0.0
+            and 0.0 <= rec + pre["kick_offset_ms"] / 1000.0 < dur
         ):
             legacy_refine_ms = float(pre["kick_offset_ms"])
             rec += legacy_refine_ms / 1000.0
@@ -5570,6 +5622,8 @@ def resolve_cue_downbeat_zoom_out(
     phrase_rec = rec + p_shift_bars * bar_sec
     if phrase_rec < 0.0:
         phrase_rec += phrase_bars * bar_sec
+    while phrase_rec >= dur and phrase_rec - phrase_bars * bar_sec >= 0.0:
+        phrase_rec -= phrase_bars * bar_sec
 
     return {
         "schema": CUE_ZOOM_SCHEMA,
@@ -5662,19 +5716,34 @@ def certify_recording_phrase_grid(
     2-step/half-time backbeat balance, and <1-step silent-to-loud structural drop entrances.
     Preserves competing bar-cycle and phrase-origin hypotheses rather than mutating audio.
     """
-    if isinstance(nominal_bpm, bool) or not isinstance(nominal_bpm, (int, float)) or not math.isfinite(nominal_bpm) or nominal_bpm <= 0:
-        raise PocketError("nominal_bpm must be a finite positive number")
+    bpm0 = _validate_bpm_value(nominal_bpm, "nominal_bpm")
     if isinstance(phrase_bars, bool) or not isinstance(phrase_bars, int) or phrase_bars < 1 or phrase_bars > 16:
         raise PocketError("phrase_bars must be an integer in [1, 16]")
-    if isinstance(fine_bpm_radius, bool) or not isinstance(fine_bpm_radius, (int, float)) or not math.isfinite(fine_bpm_radius) or fine_bpm_radius < 0:
-        raise PocketError("fine_bpm_radius must be a finite number >= 0")
+    if (
+        isinstance(fine_bpm_radius, bool)
+        or not isinstance(fine_bpm_radius, (int, float))
+        or not math.isfinite(fine_bpm_radius)
+        or fine_bpm_radius < 0.0
+        or fine_bpm_radius > 10.0
+    ):
+        raise PocketError("fine_bpm_radius must be a finite number in [0.0, 10.0]")
     if isinstance(fine_bpm_step, bool) or not isinstance(fine_bpm_step, (int, float)) or not math.isfinite(fine_bpm_step) or fine_bpm_step <= 0:
         raise PocketError("fine_bpm_step must be a finite number > 0")
+    if fine_bpm_radius > 0.0 and fine_bpm_radius / float(fine_bpm_step) > 2000.0:
+        raise PocketError("fine_bpm_radius / fine_bpm_step must not exceed 2000 sweep steps")
     if isinstance(active_start_sec, bool) or not isinstance(active_start_sec, (int, float)) or not math.isfinite(active_start_sec) or active_start_sec < 0:
         raise PocketError("active_start_sec must be a finite number >= 0")
-    steps_list = [int(s) for s in candidate_bar_steps]
-    if not steps_list or any(s not in _VALID_BAR_STEPS for s in steps_list):
-        raise PocketError(f"candidate_bar_steps must be non-empty and drawn from {_VALID_BAR_STEPS}")
+    if (
+        isinstance(candidate_bar_steps, (str, bytes))
+        or not isinstance(candidate_bar_steps, (list, tuple))
+        or not candidate_bar_steps
+        or any(
+            isinstance(s, bool) or not isinstance(s, int) or s not in _VALID_BAR_STEPS
+            for s in candidate_bar_steps
+        )
+    ):
+        raise PocketError(f"candidate_bar_steps must be a non-empty list/tuple of integers from {_VALID_BAR_STEPS}")
+    steps_list = list(dict.fromkeys(int(s) for s in candidate_bar_steps))
 
     mono, sr_i = _load_mono_audio_slice(source, sample_rate=sample_rate)
     if len(mono) < max(64, int(sr_i * 1.0)):
@@ -5684,6 +5753,8 @@ def certify_recording_phrase_grid(
     x = mono[::ds].astype(np.float64, copy=False)
     sr_d = float(sr_i) / float(ds)
     dur = len(x) / sr_d
+    if float(active_start_sec) >= dur:
+        raise PocketError("active_start_sec is at or beyond the end of the audio")
     hop = max(1, round(0.002 * sr_d))
     dt = hop / sr_d
     nf = len(x) // hop
@@ -5717,9 +5788,10 @@ def certify_recording_phrase_grid(
         + 0.40 * f_hat / (float(np.mean(f_hat)) + 1e-9)
     )
     e_tot = e_sub + e_pun + e_sna
-    act = (e_tot > float(np.percentile(e_tot, 25))) & (t_grid >= float(active_start_sec))
+    after_start = t_grid >= float(active_start_sec)
+    act = (e_tot > float(np.percentile(e_tot, 25))) & after_start
     if int(np.count_nonzero(act)) < 16:
-        act = np.ones_like(t_grid, dtype=bool)
+        act = after_start if int(np.count_nonzero(after_start)) >= 16 else np.ones_like(t_grid, dtype=bool)
     t_act, w_act = t_grid[act], f_all[act]
     w_sum = float(np.sum(w_act)) + 1e-9
 
@@ -5739,34 +5811,37 @@ def certify_recording_phrase_grid(
         ib = np.clip(np.round(tb / dt).astype(np.int64), 0, len(cs_sq) - 1)
         return 10.0 * np.log10(np.maximum((cs_sq[np.maximum(ia, ib)] - cs_sq[ia]) / np.maximum(1, ib - ia), 1e-16))
 
-    bpm0 = float(nominal_bpm)
     if fine_bpm_radius > 0.0:
         n_steps = max(1, round(fine_bpm_radius / fine_bpm_step))
-        bpm_grid = [bpm0 + k * fine_bpm_step for k in range(-n_steps, n_steps + 1) if bpm0 + k * fine_bpm_step > 20.0]
+        bpm_grid = [
+            bpm0 + k * fine_bpm_step
+            for k in range(-n_steps, n_steps + 1)
+            if 20.0 <= bpm0 + k * fine_bpm_step <= 400.0
+        ] or [bpm0]
     else:
         bpm_grid = [bpm0]
 
-    cycle_hypotheses: list[dict] = []
-    for n_sub in dict.fromkeys(steps_list):
-        # Fine-sweep BPM to maximize atomic subdivision lattice coherence R
-        best_bpm = bpm0
-        best_r = -1.0
-        best_phi = 0.0
-        for cand_bpm in bpm_grid:
-            bar_cand = (4.0 * 60.0 / cand_bpm) * (float(n_sub) / 16.0)
-            p_cand = bar_cand / float(n_sub)
-            ang = (2.0 * math.pi / p_cand) * t_act
-            cx = float(np.dot(w_act, np.cos(ang)))
-            sy = float(np.dot(w_act, np.sin(ang)))
-            r_val = math.hypot(cx, sy) / w_sum
-            if r_val > best_r:
-                best_r = r_val
-                best_bpm = cand_bpm
-                best_phi = ((math.atan2(sy, cx) % (2.0 * math.pi)) / (2.0 * math.pi)) * p_cand
+    # Atomic 16th-subdivision period p_cand = (60 / cand_bpm) / 4 is shared across 16/14/12-step bar cycles;
+    # evaluate the full-recording complex lattice coherence sweep once rather than repeating per n_sub.
+    best_bpm = bpm0
+    best_r = -1.0
+    best_phi = 0.0
+    for cand_bpm in bpm_grid:
+        p_cand = (60.0 / cand_bpm) / 4.0
+        ang = (2.0 * math.pi / p_cand) * t_act
+        cx = float(np.dot(w_act, np.cos(ang)))
+        sy = float(np.dot(w_act, np.sin(ang)))
+        r_val = math.hypot(cx, sy) / w_sum
+        if r_val > best_r:
+            best_r = r_val
+            best_bpm = cand_bpm
+            best_phi = ((math.atan2(sy, cx) % (2.0 * math.pi)) / (2.0 * math.pi)) * p_cand
+    p_sub = (60.0 / best_bpm) / 4.0
 
+    cycle_hypotheses: list[dict] = []
+    for n_sub in steps_list:
         # Bar duration: 16 steps = standard 4/4 bar at best_bpm; 14 steps = 7/8 bar (14 sixteenths);
         # 12 steps = 6/8 or 12/8 compound bar (12 sixteenths).
-        p_sub = (60.0 / best_bpm) / 4.0
         bar_s = float(n_sub) * p_sub
         equiv_4beat_bpm = (4.0 * 60.0) / bar_s
 
@@ -5915,7 +5990,10 @@ def certify_recording_phrase_grid(
     cycle_hypotheses.sort(key=lambda h: (-h["cycle_score"], 0 if h["bar_steps"] == 16 else 1))
     top = cycle_hypotheses[0]
     runner_up = cycle_hypotheses[1] if len(cycle_hypotheses) > 1 else None
-    meter_ambiguous = bool(runner_up is not None and (top["cycle_score"] - runner_up["cycle_score"]) < 0.02)
+    meter_ambiguous = bool(
+        runner_up is not None
+        and ((top["cycle_score"] - runner_up["cycle_score"]) < 0.02 or top["bar_pattern_self_similarity"] <= 0.0)
+    )
 
     return {
         "schema": PHRASE_GRID_CERT_SCHEMA,

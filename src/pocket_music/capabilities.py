@@ -601,11 +601,15 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
             profile = 'portable-aural-sqlite/v1'
             prerequisites = ['Existing AURAL edition (compute_beat_locked_warps) or local audio with nominal_bpm; read-only warp/phase measurement']
         elif name in ('aural_groove_feel', 'analyze_groove_feel_and_brightness', 'check_tempo_fold_sanity',
-                      'detect_tempo_fold_autocorr', 'score_bar1_beat1_parity', 'verify_kick_step0_lock',
-                      'scan_grid_phase_continuity', 'resolve_cue_downbeat_zoom_out',
-                      'certify_recording_phrase_grid', 'resolve_tonal_context_zoom_out'):
+                      'detect_tempo_fold_autocorr', 'score_bar1_beat1_parity', 'verify_kick_step0_lock'):
             profile = 'portable-aural-sqlite/v1'
             prerequisites = ['Local audio or AURAL edition; pure read-only groove-feel, tempo-fold, or Bar-1 Beat-1 parity measurement']
+        elif name in ('scan_grid_phase_continuity', 'resolve_cue_downbeat_zoom_out', 'certify_recording_phrase_grid'):
+            profile = 'portable-aural-sqlite/v1'
+            prerequisites = ['Local audio file; read-only segmented phase continuity, cue downbeat zoom-out, or multi-meter phrase-grid hypothesis certification without mutating audio']
+        elif name == 'resolve_tonal_context_zoom_out':
+            profile = 'portable-aural-sqlite/v1'
+            prerequisites = ['Local audio file; read-only local vs zoomed-out tonal context, diatonic candidate intersection, and modulation hypothesis resolution without mutating audio']
         elif name == 'aural_layer_audit':
             profile = 'aural-handoff-alignment/v1'
             prerequisites = ['Matching-sample-rate local host and layer audio files; measures phase lock, chroma clash, mid crowding and sub floor without audio edits']

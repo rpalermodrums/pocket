@@ -333,3 +333,62 @@ def test_certify_recording_phrase_grid_detects_14step_7_8_odd_meter_and_111_orig
     err_s = ((cert["bar_111_origin_sec"] - origin + 0.5 * bar14) % bar14) - 0.5 * bar14
     assert abs(err_s) < 0.035
     assert {h["bar_steps"] for h in cert["cycle_hypotheses"]} == {12, 14, 16}
+
+    # Fine BPM sweep recovers true BPM when nominal_bpm is slightly off
+    cert_swept = certify_recording_phrase_grid(
+        pcm, nominal_bpm=bpm - 0.06, sample_rate=SR, fine_bpm_radius=0.10, fine_bpm_step=0.02
+    )
+    assert abs(cert_swept["recommended_sixteenth_bpm"] - bpm) <= 0.021
+    assert cert_swept["recommended_bar_steps"] == 14
+
+
+def test_certify_and_zoom_edge_cases_and_strict_validation():
+    from pocket_music.aural_drum_grid import certify_recording_phrase_grid
+
+    pcm = _render(12.0, accent=True, clap=True)
+    # Reject booleans, floats, strings, and empty sequences in candidate_bar_steps
+    for bad_steps in ([True], [False, 16], [16.0], "16", (), [15]):
+        with pytest.raises(PocketError):
+            certify_recording_phrase_grid(pcm, nominal_bpm=BPM, sample_rate=SR, candidate_bar_steps=bad_steps)  # type: ignore[arg-type]
+
+    # Reject active_start_sec >= dur instead of silently falling back to 0.0
+    with pytest.raises(PocketError, match="active_start_sec"):
+        certify_recording_phrase_grid(pcm, nominal_bpm=BPM, sample_rate=SR, active_start_sec=12.0)
+    with pytest.raises(PocketError, match="active_start_sec"):
+        certify_recording_phrase_grid(pcm, nominal_bpm=BPM, sample_rate=SR, active_start_sec=50.0)
+
+    # Reject out-of-range/bool nominal_bpm, sample_rate=True, and unbounded fine BPM sweep step counts
+    for bad_bpm in (True, 10.0, 450.0, float("nan")):
+        with pytest.raises(PocketError):
+            certify_recording_phrase_grid(pcm, nominal_bpm=bad_bpm, sample_rate=SR)  # type: ignore[arg-type]
+    with pytest.raises(PocketError, match="sample_rate"):
+        scan_grid_phase_continuity(pcm, native_bpm=BPM, sample_rate=True)  # type: ignore[arg-type]
+    with pytest.raises(PocketError):
+        certify_recording_phrase_grid(
+            pcm, nominal_bpm=BPM, sample_rate=SR, fine_bpm_radius=5.0, fine_bpm_step=0.0001
+        )
+
+    # Short recording (< 1 full bar: n_tot_sub < n_sub) returns valid hypothesis and flags meter_ambiguous
+    short_pcm = _render(1.4, accent=True)
+    short_cert = certify_recording_phrase_grid(short_pcm, nominal_bpm=60.0, sample_rate=SR, fine_bpm_radius=0.0)
+    assert short_cert["schema"] == "pocket.phrase-grid-certification/v1"
+    assert short_cert["meter_ambiguous"] is True
+    assert short_cert["automatic_edit_authorized"] is False
+
+    # Malformed phase_scan raises PocketError (never KeyError) and end-of-file cues stay < dur
+    for bad_scan in (
+        {"native_bpm": BPM},
+        {"schema": "wrong/v1", "phase_segments": [], "turnaround_events": []},
+        {"native_bpm": BPM, "beats_per_bar": 3, "phase_segments": [], "turnaround_events": []},
+        {"native_bpm": BPM, "phase_segments": [{"start_sec": 0.0}], "turnaround_events": []},
+    ):
+        with pytest.raises(PocketError):
+            resolve_cue_downbeat_zoom_out(
+                pcm, native_bpm=BPM, cue_start_sec=1.0, cue_duration_beats=8.0, sample_rate=SR, phase_scan=bad_scan
+            )
+
+    near_end = resolve_cue_downbeat_zoom_out(
+        pcm, native_bpm=BPM, cue_start_sec=11.9, cue_duration_beats=8.0, sample_rate=SR
+    )
+    assert 0.0 <= near_end["recommended_cue_start_sec"] < 12.0
+    assert 0.0 <= near_end["recommended_phrase_bar1_sec"] < 12.0
