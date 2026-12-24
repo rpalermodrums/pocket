@@ -83,6 +83,7 @@ _PATH_SUFFIXES = ("_path", "_paths", "_dir", "_dirs", "_root", "_roots", "_file"
 _WRITE_DEST_KEYS = frozenset({
     "output_dir",
     "output_path",
+    "json_out_path",
     "promotion_dir",
     "bridge_dir",
     "runtime_dir",
@@ -559,6 +560,13 @@ class ClaspGateway:
                 hint="Supply paths strictly inside an authorized Clasp workspace root.",
             )
         if is_write_dest:
+            if self.config.read_only:
+                raise ClaspRefusal(
+                    403,
+                    "unsupported_profile",
+                    f"Gateway is running in read-only mode; cannot write '{field_name}'",
+                    hint="Omit optional write output paths or restart Clasp without --read-only.",
+                )
             ro_matches = [ws for ws in containing if ws.read_only]
             if ro_matches:
                 raise ClaspRefusal(

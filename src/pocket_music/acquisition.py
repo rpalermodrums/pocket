@@ -290,10 +290,11 @@ def _probe(path: Path, executable: str) -> dict:
 
 
 def _scan(path: Path) -> dict:
-    frames = nonfinite = nonzero = overs = 0
+    frames = nonfinite = nonzero = overs = sustained_clip_runs = 0
     peak = squared = 0.0
     with sf.SoundFile(path) as source:
         channels, rate = source.channels, source.samplerate
+        tail_clip_len = [0] * channels
         for block in source.blocks(blocksize=65536, dtype="float64", always_2d=True):
             frames += len(block)
             finite = np.isfinite(block)
@@ -303,7 +304,29 @@ def _scan(path: Path) -> dict:
             overs += int(np.count_nonzero(np.abs(values) >= 1))
             peak = max(peak, float(np.max(np.abs(values), initial=0)))
             squared += float(np.dot(values, values))
+            with np.errstate(invalid="ignore"):
+                clipped = finite & (np.abs(block) >= 1.0)
+            for ch in range(channels):
+                c = clipped[:, ch]
+                prev_k = tail_clip_len[ch]
+                if not np.any(c):
+                    tail_clip_len[ch] = 0
+                    continue
+                if prev_k >= 3:
+                    if np.all(c):
+                        continue
+                    c = c[int(np.argmin(c)) :]
+                elif prev_k > 0:
+                    c = np.concatenate((np.ones(prev_k, dtype=bool), c))
+                # Count runs of >= 3 consecutive full-scale samples (sustained hard clipping)
+                padded = np.concatenate(([False], c, [False]))
+                diffs = np.diff(padded.astype(np.int8))
+                starts = np.where(diffs == 1)[0]
+                ends = np.where(diffs == -1)[0]
+                sustained_clip_runs += int(np.sum((ends - starts) >= 3))
+                tail_clip_len[ch] = int(ends[-1] - starts[-1]) if c[-1] else 0
     rms = math.sqrt(squared / max(1, frames * channels))
+    inter_sample_only = bool(overs > 0 and sustained_clip_runs == 0)
     reasons = []
     if frames == 0 or nonfinite:
         reasons.append("empty_or_nonfinite")
@@ -313,8 +336,12 @@ def _scan(path: Path) -> dict:
         reasons.append("near_silence_rms_at_or_below_minus_60_dbfs")
     if overs:
         reasons.append("samples_at_or_above_full_scale")
+    if sustained_clip_runs:
+        reasons.append("sustained_hard_clipping")
     return {"frames": frames, "sample_rate": rate, "channels": channels,
             "nonfinite_samples": nonfinite, "nonzero_samples": nonzero, "full_scale_samples": overs,
+            "sustained_clip_runs": sustained_clip_runs,
+            "inter_sample_overshoot_only": inter_sample_only,
             "sample_peak_dbfs": 20 * math.log10(peak) if peak else None,
             "rms_dbfs": 20 * math.log10(rms) if rms else None,
             "status": "usable" if not reasons else "needs_review", "reasons": reasons,
@@ -598,7 +625,7 @@ def audit_crate_candidates(
                 sr = int(info.samplerate)
                 ch = int(info.channels)
                 dur_s = float(info.frames) / float(sr) if sr > 0 else None
-            except Exception:
+            except (OSError, sf.SoundFileError, ValueError):
                 ffprobe = discover_external_tools()["tools"]["ffprobe"]["path"]
                 if ffprobe:
                     proc = subprocess.run(

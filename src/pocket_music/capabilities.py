@@ -78,6 +78,9 @@ PUBLIC_CAPABILITIES = (
     ('scan_grid_phase_continuity', 'aural_drum_grid', 'audio', 'scan_grid_phase_continuity', True, 'Scan rolling bar-grid phase continuity and detect internal discrete beat/turnaround phase resets.'),
     ('resolve_cue_downbeat_zoom_out', 'aural_drum_grid', 'audio', 'resolve_cue_downbeat_zoom_out', True, 'Resolve cue-local Bar-1 Beat-1 and step-0 phase by zooming out across contiguous phase segments when local parity confidence is low.'),
     ('certify_recording_phrase_grid', 'aural_drum_grid', 'audio', 'certify_recording_phrase_grid', True, 'Certify full-recording Bar-1 Beat-1 (1.1.1), multi-bar phrase origin, and 16/14/12-step bar cycle hypotheses without mutating audio.'),
+    ('estimate_phase_histogram_bpm', 'aural_drum_grid', 'audio', 'estimate_phase_histogram_bpm', True, 'Estimate exact BPM to 0.005 BPM via a 48-bin kick-flux phase histogram within explicit bpm_min/bpm_max bounds.'),
+    ('lock_kick_and_clap_grid', 'aural_drum_grid', 'audio', 'lock_kick_and_clap_grid', True, 'Solve beat-1 start time and 2-endpoint linear warp markers via 80-260 Hz kick-punch and 900-4500 Hz beat-2/4 clap parity.'),
+    ('compute_drift_tracked_warps', 'aural_drum_grid', 'audio', 'compute_drift_tracked_warps', True, 'Compute segmented multi-point warp markers tracking gradual vinyl/analog BPM drift every N bars.'),
     ('aural_layer_audit', 'aural_handoff', 'audio', 'aural_layer_audit', True, 'Audit host vs layer audio for sub-sixteenth phase lock, chroma clash, 300-3500 Hz crowding, and sub floor continuity.'),
     ('analyze_grid_stability', 'aural_handoff', 'audio', 'analyze_grid_stability', True, 'Measure genre-agnostic phrase-by-phrase onset phase stability, linear BPM drift, outro breakdowns, and macro Bar-1 hints.'),
     ('measure_overlap_flams', 'aural_handoff', 'audio', 'measure_overlap_flams', True, 'Measure direct Track-A-outro vs Track-B-intro beat-folded cross-correlation, Beat-1/Beat-3 swap risk, and mid-range snare collisions.'),
@@ -107,6 +110,7 @@ PUBLIC_CAPABILITIES = (
     ('prepare_pitch_locked_slot_media', 'set_build_als', 'set', 'prepare_pitch_locked_slot_media', False, 'Prepare pre-warped pitch-locked slot media with beat-quantized pre-roll and preserved Beat-1 warp markers.'),
     ('set_audition_plan', 'set_audition', 'set', 'audition_plan', False, 'Extract transition audition windows from a build_manifest.json and emit a handoff batch manifest for Live exports or opt-in rough previews.'),
     ('set_audition_review', 'set_audition', 'set', 'audition_review', False, 'Run single-hash multi-cue physical transition diagnostics and optional branch diffs while keeping human verdicts strictly separate.'),
+    ('set_render_audit', 'set_render_audit', 'set', 'render_audit', True, 'Run 5-axis post-render DJ set audit (half-beats, beat-1 claps, phrasing, weaves, mix levels) with rhythm-profile-aware grading and reviewable trim proposals.'),
     ('validate_als_integrity', 'thread', 'set', 'validate_als_integrity', True, 'Validate Live 12 .als XML structural integrity gates (non-leaf Value, unique IDs, Pointee headroom, media, overlaps & solo-body filter drift).'),
     ('verify_render_delivery', 'set_audition', 'set', 'verify_render_delivery', True, 'Verify delivery-grade rendered audio start-to-EOF for peak headroom, silence gaps, 32-bit 2 GiB FLAC safety, and optional CoreAudio tail-seek.'),
     ('audit_transition_structure', 'set_audition', 'set', 'audit_transition_structure', True, 'Preflight per-bar transition source energy for delayed incoming drops, outgoing late-overlap surges, and upper-register (>5 kHz) hat competition.'),
@@ -230,6 +234,9 @@ _HANDLE_FAMILIES = {
     'scan_grid_phase_continuity': ((), ()),
     'resolve_cue_downbeat_zoom_out': ((), ()),
     'certify_recording_phrase_grid': ((), ()),
+    'estimate_phase_histogram_bpm': ((), ()),
+    'lock_kick_and_clap_grid': ((), ()),
+    'compute_drift_tracked_warps': ((), ()),
     'aural_layer_audit': ((), ()),
     'analyze_grid_stability': ((), ()),
     'measure_overlap_flams': ((), ()),
@@ -259,6 +266,7 @@ _HANDLE_FAMILIES = {
     'prepare_pitch_locked_slot_media': ((), ()),
     'set_audition_plan': ((), ('pocket.set-audition-plan/v1',)),
     'set_audition_review': ((), ('pocket.set-audition-review/v1',)),
+    'set_render_audit': ((), ('pocket.set-render-audit/v1',)),
     'validate_als_integrity': ((), ()),
     'verify_render_delivery': ((), ()),
     'audit_transition_structure': ((), ()),
@@ -561,6 +569,9 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
         if name == 'set_audition_review':
             profile = 'pocket.set-audition-plan/v1'
             prerequisites = ['Existing audition_plan.json (pocket.set-audition-plan/v1) with bound renders, master_only render, or rough preview and fresh output_dir; physical diagnostics never certify musical quality']
+        if name == 'set_render_audit':
+            profile = 'five-axis-set-render-audit/v1'
+            prerequisites = ['Existing build_dir (build_manifest.json), audition_dir (audition_plan.json), and rendered full_set_render.wav; read-only physical audit and reviewable trim proposals (optional fresh json_out_path never overwrites)']
         if name == 'validate_als_integrity':
             profile = 'live-12-als-integrity/v1'
             prerequisites = ['Existing saved Ableton Live .als file; read-only verification of Gates 1-4 (XML containers, unique list IDs, Pointee headroom, media & overlaps)']
@@ -626,9 +637,10 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
             profile = 'portable-aural-sqlite/v1'
             prerequisites = ['Existing AURAL edition (compute_beat_locked_warps) or local audio with nominal_bpm; read-only warp/phase measurement']
         elif name in ('aural_groove_feel', 'analyze_groove_feel_and_brightness', 'check_tempo_fold_sanity',
-                      'detect_tempo_fold_autocorr', 'score_bar1_beat1_parity', 'verify_kick_step0_lock'):
+                      'detect_tempo_fold_autocorr', 'score_bar1_beat1_parity', 'verify_kick_step0_lock',
+                      'estimate_phase_histogram_bpm', 'lock_kick_and_clap_grid', 'compute_drift_tracked_warps'):
             profile = 'portable-aural-sqlite/v1'
-            prerequisites = ['Local audio or AURAL edition; pure read-only groove-feel, tempo-fold, or Bar-1 Beat-1 parity measurement']
+            prerequisites = ['Local audio or AURAL edition; pure read-only groove-feel, tempo-fold, Bar-1 Beat-1 parity, or drift-warp measurement']
         elif name in ('scan_grid_phase_continuity', 'resolve_cue_downbeat_zoom_out', 'certify_recording_phrase_grid'):
             profile = 'portable-aural-sqlite/v1'
             prerequisites = ['Local audio file; read-only segmented phase continuity, cue downbeat zoom-out, or multi-meter phrase-grid hypothesis certification without mutating audio']
@@ -682,6 +694,7 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
                                        'midi_timing_query': 'pocket.midi-timing-query/v1',
                                        'set_build_als': 'pocket.set-build/v1',
                                        'set_audition_plan': 'pocket.set-audition-plan/v1',
+                                       'set_render_audit': 'pocket.set-render-audit/v1',
                                        'measure_perceptual_slot_loudness': 'pocket.perceptual-slot-loudness/v1',
                                        'set_audition_review': 'pocket.set-audition-review/v1',
                                        'validate_als_integrity': 'pocket.als-integrity/v1',
@@ -709,6 +722,9 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
                                        'resolve_cue_downbeat_zoom_out': 'pocket.cue-downbeat-zoom/v1',
                                        'certify_recording_phrase_grid': 'pocket.phrase-grid-certification/v1',
                                        'resolve_tonal_context_zoom_out': 'pocket.tonal-context-zoom/v1',
+                                       'estimate_phase_histogram_bpm': 'pocket.phase-hist-bpm/v1',
+                                       'lock_kick_and_clap_grid': 'pocket.kick-clap-grid-lock/v1',
+                                       'compute_drift_tracked_warps': 'pocket.drift-tracked-warps/v1',
                                        'inspect_dsp_capabilities': 'pocket.dsp-capabilities/v1',
                                        'discover_dsp_adapters': 'pocket.dsp-capabilities/v1',
                                        'resample_audio': 'pocket.dsp-resample/v1',
