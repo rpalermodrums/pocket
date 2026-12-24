@@ -19,6 +19,7 @@ from .errors import PocketError
 CHROMA_LAYER = "harmony.chroma"
 CHROMA_PROFILE_PRODUCER = "pocket.harmony.chroma-profile/v1"
 COMPATIBILITY_SCHEMA = "pocket.aural-harmonic-compatibility/v1"
+TONAL_ZOOM_SCHEMA = "pocket.tonal-context-zoom/v1"
 
 PITCH_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 _PITCH_TO_PC = {
@@ -47,8 +48,12 @@ _PITCH_TO_PC = {
 
 # Balanced major/minor tonal hierarchy templates (exact permutation across 3rd/6th/7th so mean,
 # variance, and root/2nd/4th/5th weights are identical; mode is decided strictly by 3rd, 6th, 7th).
-_MAJ_PROF = np.array([6.35, 2.20, 3.50, 2.30, 4.65, 3.90, 2.40, 5.05, 2.40, 3.85, 2.45, 3.15], dtype=np.float64)
-_MIN_PROF = np.array([6.35, 2.20, 3.50, 4.65, 2.30, 3.90, 2.40, 5.05, 3.85, 2.40, 3.15, 2.45], dtype=np.float64)
+_MAJ_PROF = np.array(
+    [6.35, 2.20, 3.50, 2.30, 4.65, 3.90, 2.40, 5.05, 2.40, 3.85, 2.45, 3.15], dtype=np.float64
+)
+_MIN_PROF = np.array(
+    [6.35, 2.20, 3.50, 4.65, 2.30, 3.90, 2.40, 5.05, 3.85, 2.40, 3.15, 2.45], dtype=np.float64
+)
 _MAJ_SCALE_MASK = np.array([1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1], dtype=np.float64)
 _TRIAD_MAJ = np.array([1.0, 0.0, 0.0, 0.0, 0.85, 0.0, 0.0, 0.90, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
 _TRIAD_MIN = np.array([1.0, 0.0, 0.0, 0.85, 0.0, 0.0, 0.0, 0.90, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
@@ -56,7 +61,9 @@ _TRIAD_MIN = np.array([1.0, 0.0, 0.0, 0.85, 0.0, 0.0, 0.0, 0.90, 0.0, 0.0, 0.0, 
 _COF_MAJ_POS = {0: 0, 7: 1, 2: 2, 9: 3, 4: 4, 11: 5, 6: 6, 1: -5, 8: -4, 3: -3, 10: -2, 5: -1}
 
 
-def _decimate_anti_aliased(mono: np.ndarray, rate: int, target_sr: float = 16000.0) -> tuple[np.ndarray, float]:
+def _decimate_anti_aliased(
+    mono: np.ndarray, rate: int, target_sr: float = 16000.0
+) -> tuple[np.ndarray, float]:
     """Lowpass-filter and decimate mono PCM toward target_sr without high-frequency foldback aliasing."""
     stride = max(1, round(rate / target_sr))
     ds_sr = rate / float(stride)
@@ -250,10 +257,71 @@ def estimate_tonal_hypotheses(chroma: np.ndarray, top_k: int = 3) -> list[dict]:
                 }
             )
     scored.sort(key=lambda item: -item["correlation"])
+    specificity = _tonal_specificity_metrics(chroma, scored)
     out = []
     for rank, item in enumerate(scored[:top_k], start=1):
-        out.append({"rank": rank, **item})
+        out.append({"rank": rank, **item, **specificity})
     return out
+
+
+# Tonal-specificity thresholds: a key estimate is "low specificity" (sparse, monophonic, drone-like
+# or modally ambiguous material) when any of these hold. They describe how well the evidence
+# separates hypotheses; they never turn a hypothesis into an edit.
+_LOW_SPECIFICITY_MARGIN = 0.055
+_LOW_SPECIFICITY_MODE_CERTAINTY = 0.22
+_LOW_SPECIFICITY_CONFIDENCE = 0.52
+_ACTIVE_PEAK_FRACTION = 0.12
+_SPARSE_ACTIVE_PITCH_CLASSES = 3
+
+
+def _mode_certainty(p: np.ndarray, root: int) -> float:
+    """How strongly 3rd/6th/7th pitch classes (not bare root+5th) separate major from minor at ``root``."""
+    major = p[(root + 4) % 12] + 0.5 * p[(root + 9) % 12] + 0.5 * p[(root + 11) % 12]
+    minor = p[(root + 3) % 12] + 0.5 * p[(root + 8) % 12] + 0.5 * p[(root + 10) % 12]
+    mass = float(major + minor)
+    if mass <= 1e-12:
+        return 0.0
+    # A tiny amount of modal evidence is not certainty: saturate once ~15% of L1 mass is modal color.
+    return float(abs(major - minor) / mass * min(1.0, mass / 0.15))
+
+
+def _tonal_specificity_metrics(chroma: np.ndarray, ranked: list[dict]) -> dict:
+    """Specificity of a ranked tonal-hypothesis list: margin, modal certainty, active pitch-class count."""
+    p = np.maximum(0.0, np.asarray(chroma, dtype=np.float64))
+    total = float(np.sum(p))
+    if total <= 1e-12 or not ranked:
+        return {
+            "hypothesis_margin": 0.0,
+            "mode_certainty": 0.0,
+            "active_pitch_cardinality": 0,
+            "effective_pitch_cardinality": 0.0,
+            "low_tonal_specificity": True,
+        }
+    p = p / total
+    margin = (
+        round(float(ranked[0]["correlation"]) - float(ranked[1]["correlation"]), 4)
+        if len(ranked) >= 2
+        else 0.0
+    )
+    mode_cert = round(_mode_certainty(p, int(ranked[0]["root_pitch_class"])), 4)
+    nz = p[p > 1e-12]
+    effective = float(math.exp(-float(np.sum(nz * np.log(nz)))))
+    active = int(np.count_nonzero(p >= _ACTIVE_PEAK_FRACTION * float(np.max(p))))
+    conf = float(ranked[0]["correlation"])
+    return {
+        "hypothesis_margin": margin,
+        "mode_certainty": mode_cert,
+        "active_pitch_cardinality": active,
+        "effective_pitch_cardinality": round(effective, 3),
+        "low_tonal_specificity": bool(
+            margin < _LOW_SPECIFICITY_MARGIN
+            or mode_cert < _LOW_SPECIFICITY_MODE_CERTAINTY
+            or conf < _LOW_SPECIFICITY_CONFIDENCE
+            # Sparse/monophonic: <= 3 active pitch classes fit many diatonic collections at once
+            # (F-A-C reads as F maj, A min, C maj, Bb maj...), however sharp one correlation looks.
+            or active <= _SPARSE_ACTIVE_PITCH_CLASSES
+        ),
+    }
 
 
 def compute_harmonic_timeline(
@@ -343,7 +411,9 @@ def compute_harmonic_timeline(
     # Check if two distinct key-signature regions each hold >= 25% of section votes.
     total_vote = sum(sig_votes.values())
     distinct_strong = [
-        cof for cof, v in sorted(sig_votes.items(), key=lambda x: -x[1]) if total_vote > 0 and v / total_vote >= 0.25
+        cof
+        for cof, v in sorted(sig_votes.items(), key=lambda x: -x[1])
+        if total_vote > 0 and v / total_vote >= 0.25
     ]
     modulation_detected = any(
         min(abs(ca - cb) % 12, 12 - (abs(ca - cb) % 12)) >= 2
@@ -511,6 +581,116 @@ def _shift_chroma_continuous(vec: np.ndarray, shift_cents: float) -> np.ndarray:
     return (1.0 - frac) * v0 + frac * v1
 
 
+# Color-tone / split-third detection. Shared root+fifth drones soak up ~half of an L1 chroma
+# distribution and a solo melodist's *sequential* chromatic steps are not a simultaneous clash, so
+# the plain peak/excess-roughness tests miss decks that share F+C but disagree on 3rd/6th color.
+_SPLIT_TONIC_MIN = 0.16
+_SPLIT_TONIC_RANKED_MIN = 0.12
+_SPLIT_WEAK_MIN = 0.05
+_SPLIT_STRONG_MIN = 0.07
+_SPLIT_STRONG_RATIO = 1.8
+_SPLIT_WEAK_RATIO = 0.5
+_COLOR_PEAK_FRACTION = 0.22
+_COLOR_CLASH_MIN = 0.012
+_COLOR_CLASH_STRONG = 0.04
+_COLOR_DIATONIC_MAX = 0.86
+_COLOR_MAX_EFFECTIVE_CARDINALITY = 10.0
+
+
+def _effective_cardinality(p: np.ndarray) -> float:
+    nz = p[p > 1e-12]
+    if len(nz) == 0:
+        return 0.0
+    return float(math.exp(-float(np.sum(nz * np.log(nz)))))
+
+
+def _is_tonic_candidate(p: np.ndarray, r: int) -> bool:
+    if p[r] >= _SPLIT_TONIC_MIN:
+        return True
+    top2 = np.argsort(-p)[:2]
+    return bool(r in top2 and p[r] >= _SPLIT_TONIC_RANKED_MIN)
+
+
+def _asserts(p: np.ndarray, strong: int, weak: int) -> bool:
+    """``p`` asserts the ``strong`` pitch class over the contradicting ``weak`` one."""
+    return bool(p[strong] >= _SPLIT_STRONG_MIN and p[strong] >= _SPLIT_STRONG_RATIO * p[weak])
+
+
+def _present(p: np.ndarray, pc: int, other: int) -> bool:
+    """``p`` carries pitch class ``pc`` audibly, even if ``other`` is also played (melodic inflection)."""
+    return bool(p[pc] >= _SPLIT_WEAK_MIN and p[pc] >= _SPLIT_WEAK_RATIO * p[other])
+
+
+def _split_third_conflict(pa: np.ndarray, pb: np.ndarray) -> dict:
+    """Cross-deck split 3rd (maj vs min over a shared tonic) or b2/M2, b6/M6 contradiction."""
+    found: list[dict] = []
+    for r in range(12):
+        if not (_is_tonic_candidate(pa, r) and _is_tonic_candidate(pb, r)):
+            continue
+        # b2/M2 and b6/M6 are only contradictory when r is the shared *dominant* tonic of both decks;
+        # a fifth that merely happens to be strong (D min vs G min) is a diatonic neighbor, not a clash.
+        shared_peak = bool(int(np.argmax(pa)) == r and int(np.argmax(pb)) == r)
+        for label, lo_i, hi_i in (("third", 3, 4), ("second", 1, 2), ("sixth", 8, 9)):
+            if label != "third" and not shared_peak:
+                continue
+            lo, hi = (r + lo_i) % 12, (r + hi_i) % 12
+            for x, y, xn, yn in ((pa, pb, "a", "b"), (pb, pa, "b", "a")):
+                # One deck asserts a degree; the other deck audibly plays the contradicting degree.
+                # Both polarities: x plays flat / y asserts natural, and x plays natural / y asserts flat.
+                for played, asserted in (
+                    (lo, hi),
+                    (hi, lo),
+                ):
+                    if _present(x, played, asserted) and _asserts(y, asserted, played):
+                        found.append(
+                            {
+                                "tonic": PITCH_NAMES[r],
+                                "degree": label,
+                                "playing_deck": xn,
+                                "asserting_deck": yn,
+                                "played_pitch_class": PITCH_NAMES[played],
+                                "asserted_pitch_class": PITCH_NAMES[asserted],
+                                "strength": round(float(min(x[played], y[asserted])), 4),
+                            }
+                        )
+    return {"conflict": bool(found), "details": found}
+
+
+def _shared_drone_pc_pair(pa: np.ndarray, pb: np.ndarray) -> tuple[int, int] | None:
+    best: tuple[float, int] | None = None
+    for r in range(12):
+        f = (r + 7) % 12
+        mn = min(pa[r], pa[f], pb[r], pb[f])
+        if mn >= 0.07 and (best is None or mn > best[0]):
+            best = (mn, r)
+    if best is None:
+        return None
+    return best[1], (best[1] + 7) % 12
+
+
+def _color_tone_semitone_clash(pa: np.ndarray, pb: np.ndarray) -> float:
+    """Simultaneous cross-deck minor-2nd energy between *exclusive* color tones.
+
+    Strips the shared root+fifth drone, keeps only residual peaks (>= 22% of the strongest residual
+    bin), and cancels pitch classes both decks play so shared scale tones are not counted. No
+    self-roughness is subtracted: a melody's sequential chromatic steps never cancel a simultaneous
+    clash with the other deck.
+    """
+    drone = _shared_drone_pc_pair(pa, pb)
+    ra, rb = pa.copy(), pb.copy()
+    if drone is not None:
+        for pc in drone:
+            ra[pc] = 0.0
+            rb[pc] = 0.0
+    for v in (ra, rb):
+        peak = float(np.max(v))
+        if peak > 1e-12:
+            v[v < _COLOR_PEAK_FRACTION * peak] = 0.0
+    ea = np.maximum(0.0, ra - rb)
+    eb = np.maximum(0.0, rb - ra)
+    return float(sum(ea[k] * (eb[(k - 1) % 12] + eb[(k + 1) % 12]) for k in range(12)))
+
+
 def assess_chroma_dissonance(
     pcp_a: list[float] | np.ndarray,
     pcp_b: list[float] | np.ndarray,
@@ -537,6 +717,9 @@ def assess_chroma_dissonance(
             "peak_semitone_clash": 0.0,
             "relative_detune_cents": 0.0,
             "microtonal_detune_clash": False,
+            "split_third_conflict": False,
+            "split_third_details": [],
+            "color_tone_semitone_clash": 0.0,
             "acoustic_clash": False,
         }
     pa = _shift_chroma_continuous(va / sa, shift_cents_a)
@@ -570,11 +753,27 @@ def assess_chroma_dissonance(
     # 2. Prominent minor-2nd pitch-class collisions with positive excess roughness (catches
     #    rich melodic semitone clashes like E maj vs Eb min without false-firing on broadband percussion), OR
     # 3. Microtonal varispeed detuning (>= 18 cents modulo 100c) between overlapping tonal decks.
+    # 4. Split-third / b2-M2 / b6-M6 contradiction over a shared tonic, or simultaneous semitone
+    #    clash between exclusive color tones once the shared root+fifth drone is removed. Both are
+    #    skipped for near-flat (noise-like) distributions.
+    tonal_enough = (
+        _effective_cardinality(pa) <= _COLOR_MAX_EFFECTIVE_CARDINALITY
+        and _effective_cardinality(pb) <= _COLOR_MAX_EFFECTIVE_CARDINALITY
+    )
+    split = _split_third_conflict(pa, pb) if tonal_enough else {"conflict": False, "details": []}
+    split_third_conflict = bool(split["conflict"])
+    color_clash = _color_tone_semitone_clash(pa, pb) if tonal_enough else 0.0
+    color_clash_fires = bool(
+        color_clash >= _COLOR_CLASH_STRONG
+        or (color_clash >= _COLOR_CLASH_MIN and best_diatonic < _COLOR_DIATONIC_MAX)
+    )
     acoustic_clash = bool(
         (best_diatonic < 0.78 and excess_r > 0.035)
         or (excess_r > 0.12 and best_diatonic < 0.90)
         or (peak_semitone_clash >= 0.085 and excess_r >= 0.012 and best_diatonic < 0.86)
         or microtonal_detune_clash
+        or split_third_conflict
+        or color_clash_fires
     )
     return {
         "shared_diatonic_fit": round(best_diatonic, 4),
@@ -583,6 +782,9 @@ def assess_chroma_dissonance(
         "peak_semitone_clash": round(peak_semitone_clash, 4),
         "relative_detune_cents": round(relative_detune_cents, 2),
         "microtonal_detune_clash": microtonal_detune_clash,
+        "split_third_conflict": split_third_conflict,
+        "split_third_details": split["details"],
+        "color_tone_semitone_clash": round(color_clash, 4),
         "acoustic_clash": acoustic_clash,
     }
 
@@ -887,27 +1089,45 @@ def compute_audio_span_chroma(
     end_sec: float | None = None,
 ) -> dict:
     """Measure HPSS harmonic pitch-class chroma, top tonal hypotheses, and 55-2400 Hz tonal salience."""
+    if not isinstance(audio_path, (str, Path)) or not str(audio_path).strip():
+        raise PocketError("audio_path must be a non-empty file path")
+    if isinstance(start_sec, bool) or not isinstance(start_sec, (int, float)) or not math.isfinite(start_sec) or start_sec < 0.0:
+        raise PocketError("start_sec must be a finite number >= 0.0")
+    if end_sec is not None and (
+        isinstance(end_sec, bool) or not isinstance(end_sec, (int, float)) or not math.isfinite(end_sec) or end_sec < 0.0
+    ):
+        raise PocketError("end_sec must be a finite number >= 0.0")
     p = Path(audio_path).expanduser().resolve()
     if not p.is_file():
         raise PocketError(f"Audio path does not exist: {audio_path}")
-    with sf.SoundFile(str(p)) as af:
-        sr = int(af.samplerate)
-        total_frames = int(af.frames)
-        f0 = max(0, min(total_frames, round(max(0.0, float(start_sec)) * sr)))
-        f1 = total_frames if end_sec is None else max(f0, min(total_frames, round(float(end_sec) * sr)))
-        if f1 - f0 < 256:
-            return {
-                "start_sec": round(f0 / float(sr), 4),
-                "end_sec": round(f1 / float(sr), 4),
-                "top_key": None,
-                "tonal_confidence": 0.0,
-                "tonal_rms_dbfs": -120.0,
-                "tonal_salient": False,
-                "pitch_class_profile": [0.0] * 12,
-                "tonal_hypotheses": [],
-            }
-        af.seek(f0)
-        pcm = af.read(f1 - f0, dtype="float64", always_2d=True)
+    try:
+        with sf.SoundFile(str(p)) as af:
+            sr = int(af.samplerate)
+            total_frames = int(af.frames)
+            f0 = max(0, min(total_frames, round(max(0.0, float(start_sec)) * sr)))
+            f1 = total_frames if end_sec is None else max(f0, min(total_frames, round(float(end_sec) * sr)))
+            if f1 - f0 < 256:
+                return {
+                    "start_sec": round(f0 / float(sr), 4),
+                    "end_sec": round(f1 / float(sr), 4),
+                    "top_key": None,
+                    "tonal_confidence": 0.0,
+                    "tonal_rms_dbfs": -120.0,
+                    "tonal_salient": False,
+                    "pitch_class_profile": [0.0] * 12,
+                    "tonal_hypotheses": [],
+                    "hypothesis_margin": 0.0,
+                    "mode_certainty": 0.0,
+                    "active_pitch_cardinality": 0,
+                    "effective_pitch_cardinality": 0.0,
+                    "low_tonal_specificity": True,
+                }
+            af.seek(f0)
+            pcm = af.read(f1 - f0, dtype="float64", always_2d=True)
+    except (OSError, RuntimeError) as exc:
+        raise PocketError(f"Cannot decode audio file {audio_path}: {exc}") from exc
+    if not np.all(np.isfinite(pcm)):
+        raise PocketError("Audio contains non-finite samples")
 
     mono = np.mean(pcm, axis=1)
     ds, ds_sr = _decimate_anti_aliased(mono, sr, target_sr=12000.0)
@@ -925,6 +1145,7 @@ def compute_audio_span_chroma(
     top = hyps[0] if hyps else None
     conf = float(top["correlation"]) if top else 0.0
     salient = bool(top is not None and conf >= 0.38 and tonal_dbfs >= -45.0)
+    spec = _tonal_specificity_metrics(chroma, hyps)
     return {
         "start_sec": round(f0 / float(sr), 4),
         "end_sec": round(f1 / float(sr), 4),
@@ -934,6 +1155,254 @@ def compute_audio_span_chroma(
         "tonal_salient": salient,
         "pitch_class_profile": [round(float(v), 6) for v in chroma],
         "tonal_hypotheses": hyps,
+        "hypothesis_margin": spec["hypothesis_margin"],
+        "mode_certainty": spec["mode_certainty"],
+        "active_pitch_cardinality": spec["active_pitch_cardinality"],
+        "effective_pitch_cardinality": spec["effective_pitch_cardinality"],
+        "low_tonal_specificity": spec["low_tonal_specificity"],
+    }
+
+
+_ZOOM_SHORT_SPAN_SEC = 12.0
+_ZOOM_NEIGHBORHOOD_BARS = 16
+_ZOOM_NEIGHBORHOOD_SEC = 32.0
+_SCALE_COVERAGE_MIN = 0.85
+
+
+def _scale_root(label: str) -> int:
+    """Pitch class of the relative-major root, i.e. the diatonic collection a key label lives in."""
+    pc, mode = _parse_key(label)
+    return (pc + 3) % 12 if mode == "min" else pc
+
+
+def _diatonic_candidate_keys(chroma: np.ndarray, min_coverage: float = _SCALE_COVERAGE_MIN) -> list[dict]:
+    """Every diatonic collection (as maj + relative min labels) holding >= ``min_coverage`` of active pitch-class energy.
+
+    Sparse melodies (2-4 pitch classes) are compatible with many keys; this keeps all of them
+    instead of letting one noisy Krumhansl correlation pick for them.
+    """
+    p = np.maximum(0.0, np.asarray(chroma, dtype=np.float64))
+    if len(p) != 12 or float(np.sum(p)) <= 1e-12:
+        return []
+    active = np.where(p >= _ACTIVE_PEAK_FRACTION * float(np.max(p)), p, 0.0)
+    active = active / float(np.sum(active))
+    out: list[dict] = []
+    for r in range(12):
+        cov = float(np.dot(active, np.roll(_MAJ_SCALE_MASK, r)))
+        if cov >= min_coverage:
+            for key in (f"{PITCH_NAMES[r]} maj", f"{PITCH_NAMES[(r + 9) % 12]} min"):
+                out.append({"key": key, "scale_coverage": round(cov, 4), "scale_root_pitch_class": r})
+    out.sort(key=lambda item: -item["scale_coverage"])
+    return out
+
+
+def _sections_in_seconds(timeline: dict, origin_sec: float) -> list[dict]:
+    bar_sec = float(timeline.get("bar_duration_sec") or 2.0)
+    out = []
+    for sec in timeline.get("section_keys", []):
+        out.append(
+            {
+                **sec,
+                "start_sec": round(origin_sec + int(sec["start_bar"]) * bar_sec, 4),
+                "end_sec": round(origin_sec + int(sec["end_bar"]) * bar_sec, 4),
+            }
+        )
+    return out
+
+
+def _overlapping_sections(sections: list[dict], t0: float, t1: float) -> list[dict]:
+    hit = [s for s in sections if s["end_sec"] > t0 and s["start_sec"] < t1]
+    if hit or not sections:
+        return hit
+    mid = 0.5 * (t0 + t1)
+    return [min(sections, key=lambda s: abs(0.5 * (s["start_sec"] + s["end_sec"]) - mid))]
+
+
+def _distinct_key_signatures(sections: list[dict]) -> bool:
+    cofs = sorted({_key_signature_cof(*_parse_key(s["key"])) for s in sections})
+    return any(
+        min(abs(a - b) % 12, 12 - (abs(a - b) % 12)) >= 2 for i, a in enumerate(cofs) for b in cofs[i + 1 :]
+    )
+
+
+def resolve_tonal_context_zoom_out(
+    audio_path: str,
+    start_sec: float = 0.0,
+    end_sec: float | None = None,
+    *,
+    bpm: float | None = None,
+    origin_sec: float = 0.0,
+) -> dict:
+    """Resolve a span's tonal context, zooming out when the local span is too sparse to name a key.
+
+    A short or monophonic span (a solo melody on 2-4 pitch classes, a bare root+fifth drone) cannot
+    separate major from minor, so a lone local Krumhansl pick is a weak hypothesis. When local
+    specificity is low (or the span is under 12 s) this widens to a +/-16-bar (or +/-32 s without a
+    BPM) neighborhood and to the whole-track harmonic timeline, keeps every diatonic collection that
+    contains >= 85% of the local active pitch-class energy, and intersects those with the zoomed-out
+    section keys. Result is a hypothesis only; it never authorizes an edit.
+    """
+    if not isinstance(audio_path, (str, Path)) or not str(audio_path).strip():
+        raise PocketError("audio_path must be a non-empty file path")
+    if isinstance(start_sec, bool) or not isinstance(start_sec, (int, float)) or not math.isfinite(start_sec) or start_sec < 0.0:
+        raise PocketError("start_sec must be a finite number >= 0.0")
+    if end_sec is not None and (
+        isinstance(end_sec, bool)
+        or not isinstance(end_sec, (int, float))
+        or not math.isfinite(end_sec)
+        or float(end_sec) <= float(start_sec)
+    ):
+        raise PocketError("end_sec must be a finite number > start_sec")
+    if bpm is not None and (
+        isinstance(bpm, bool) or not isinstance(bpm, (int, float)) or not math.isfinite(bpm) or not 20.0 <= float(bpm) <= 400.0
+    ):
+        raise PocketError("bpm must be null or a finite number in [20, 400]")
+    if isinstance(origin_sec, bool) or not isinstance(origin_sec, (int, float)) or not math.isfinite(origin_sec) or origin_sec < 0.0:
+        raise PocketError("origin_sec must be a finite number >= 0.0")
+
+    p = Path(audio_path).expanduser().resolve()
+    if not p.is_file():
+        raise PocketError(f"Audio path does not exist: {audio_path}")
+    try:
+        info = sf.info(str(p))
+    except (OSError, RuntimeError) as exc:
+        raise PocketError(f"Cannot decode audio file {audio_path}: {exc}") from exc
+    if info.samplerate <= 0 or info.frames <= 0:
+        raise PocketError(f"Audio file is empty: {audio_path}")
+    duration = float(info.frames) / float(info.samplerate)
+    if float(start_sec) >= duration:
+        raise PocketError("start_sec is at or beyond the end of the audio")
+    if float(origin_sec) >= duration:
+        raise PocketError("origin_sec is at or beyond the end of the audio")
+    t0 = float(start_sec)
+    t1 = duration if end_sec is None else max(t0, min(duration, float(end_sec)))
+
+    local = compute_audio_span_chroma(str(p), t0, t1)
+    needs_zoom = bool(local["low_tonal_specificity"] or (t1 - t0) < _ZOOM_SHORT_SPAN_SEC)
+    local_chroma = np.array(local["pitch_class_profile"], dtype=np.float64)
+    candidates = _diatonic_candidate_keys(local_chroma)
+
+    zoom_level = "local"
+    zoom_chroma = local_chroma
+    neighborhood: dict | None = None
+    timeline: dict | None = None
+    sections: list[dict] = []
+    governing: dict | None = None
+    spans_modulation = False
+    intersection_empty = False
+    neighborhood_span = None
+
+    if needs_zoom:
+        pad = (
+            _ZOOM_NEIGHBORHOOD_BARS * 4.0 * 60.0 / float(bpm)
+            if (bpm is not None and 40.0 <= float(bpm) <= 240.0)
+            else _ZOOM_NEIGHBORHOOD_SEC
+        )
+        n0, n1 = max(0.0, t0 - pad), min(duration, t1 + pad)
+        neighborhood_span = [round(n0, 4), round(n1, 4)]
+        neighborhood = compute_audio_span_chroma(str(p), n0, n1)
+        try:
+            pcm, rate = sf.read(str(p), dtype="float32", always_2d=True)
+        except (OSError, RuntimeError) as exc:
+            raise PocketError(f"Cannot decode audio file {audio_path}: {exc}") from exc
+        if not np.all(np.isfinite(pcm)):
+            raise PocketError("Audio contains non-finite samples")
+        timeline = compute_harmonic_timeline(pcm, int(rate), bpm=bpm, origin_sec=origin_sec)
+        del pcm
+        sections = _sections_in_seconds(timeline, origin_sec)
+
+        nb_chroma = np.array(neighborhood["pitch_class_profile"], dtype=np.float64)
+        if not neighborhood["low_tonal_specificity"]:
+            zoom_level, zoom_chroma = "neighborhood", nb_chroma
+        else:
+            zoom_level = "full_timeline"
+            consensus = np.array(timeline.get("consensus_chroma") or [0.0] * 12, dtype=np.float64)
+            zoom_chroma = consensus if float(np.sum(consensus)) > 1e-12 else nb_chroma
+
+        local_sections = _overlapping_sections(sections, t0, t1)
+        if local_sections:
+            governing = max(
+                local_sections,
+                key=lambda s: (min(s["end_sec"], t1) - max(s["start_sec"], t0), s["correlation"]),
+            )
+            spans_modulation = bool(len(local_sections) >= 2 and _distinct_key_signatures(local_sections))
+
+        # Intersect sparse-note-compatible diatonic collections with the zoomed-out section keys:
+        # prefer sections near the span; fall back to every section only if none of those match.
+        near = _overlapping_sections(sections, neighborhood_span[0], neighborhood_span[1])
+        for ctx in (near, sections):
+            ctx_roots = {_scale_root(s["key"]) for s in ctx}
+            if candidates and ctx_roots:
+                kept = [c for c in candidates if c["scale_root_pitch_class"] in ctx_roots]
+                if kept:
+                    candidates = kept
+                    intersection_empty = False
+                    break
+                intersection_empty = True
+
+    zoom_hyps = estimate_tonal_hypotheses(zoom_chroma, top_k=24)
+    by_key = {h["key"]: h for h in zoom_hyps}
+    nb_by_key: dict[str, dict] = {}
+    if zoom_level == "full_timeline" and neighborhood is not None:
+        # The whole-track consensus can sit far from a modulating span; also weigh the neighborhood.
+        nb_by_key = {
+            h["key"]: h
+            for h in estimate_tonal_hypotheses(
+                np.array(neighborhood["pitch_class_profile"], dtype=np.float64), top_k=24
+            )
+        }
+
+    def _score(key: str) -> float:
+        z = float(by_key[key]["correlation"])
+        return 0.5 * (z + float(nb_by_key[key]["correlation"])) if key in nb_by_key else z
+
+    resolved_top: str | None = None
+    resolved_conf = 0.0
+    basis = "none"
+    scored_candidates = [c for c in candidates if c["key"] in by_key]
+    if scored_candidates:
+        resolved_top = max(scored_candidates, key=lambda c: _score(c["key"]))["key"]
+        resolved_conf = _score(resolved_top)
+        basis = "diatonic_candidates_intersected_with_sections" if needs_zoom else "diatonic_candidates_local"
+    elif governing is not None:
+        # Dense/chromatic local material fits no single diatonic collection: defer to the section key.
+        resolved_top = governing["key"]
+        resolved_conf = float(governing["correlation"])
+        basis = "governing_section_key"
+    elif zoom_hyps:
+        resolved_top = zoom_hyps[0]["key"]
+        resolved_conf = float(zoom_hyps[0]["correlation"])
+        basis = "zoom_hypothesis"
+    resolved_conf = max(0.0, resolved_conf)
+    low_final = bool(zoom_hyps[0]["low_tonal_specificity"]) if zoom_hyps else True
+
+    return {
+        "schema": TONAL_ZOOM_SCHEMA,
+        "audio_path": str(p),
+        "start_sec": round(t0, 4),
+        "end_sec": round(t1, 4),
+        "local_chroma": local,
+        "neighborhood_span_sec": neighborhood_span,
+        "neighborhood_chroma": neighborhood,
+        "zoom_level_used": zoom_level,
+        "resolved_top_key": resolved_top,
+        "resolved_confidence": round(resolved_conf, 4),
+        "resolution_basis": basis,
+        "candidate_keys": [
+            {**c, "zoom_correlation": by_key[c["key"]]["correlation"] if c["key"] in by_key else None}
+            for c in candidates
+        ],
+        "candidate_intersection_empty": intersection_empty,
+        "governing_section_key": governing["key"] if governing else None,
+        "governing_section": governing,
+        "spans_internal_modulation": spans_modulation,
+        "timeline_modulation_detected": bool(timeline["modulation_detected"]) if timeline else None,
+        "timeline_consensus_hypotheses": list(timeline["consensus_hypotheses"]) if timeline else [],
+        "zoom_hypotheses": zoom_hyps[:3],
+        "low_tonal_specificity": bool(local["low_tonal_specificity"]),
+        "low_tonal_specificity_after_zoom": low_final,
+        "evidence_status": "hypothesis",
+        "automatic_edit_authorized": False,
     }
 
 
@@ -944,7 +1413,9 @@ def aural_harmonic_compatibility(*, aural_path_a: str, aural_path_b: str) -> dic
     prof_a = read_chroma_profile(p_a)
     prof_b = read_chroma_profile(p_b)
     if prof_a is None or prof_b is None:
-        raise PocketError("Both AURAL files require a pocket.harmony.chroma-profile/v1 record (use profile='dj_prep')")
+        raise PocketError(
+            "Both AURAL files require a pocket.harmony.chroma-profile/v1 record (use profile='dj_prep')"
+        )
     vec_a = np.array(prof_a["pitch_class_profile"], dtype=np.float64)
     vec_b = np.array(prof_b["pitch_class_profile"], dtype=np.float64)
     denom = float(np.linalg.norm(vec_a) * np.linalg.norm(vec_b))

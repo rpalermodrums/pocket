@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
+
 import sqlite3
 import threading
 import time
@@ -9,8 +10,8 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from pocket_music.errors import PocketError
 from pocket_music import shuttle
+from pocket_music.errors import PocketError
 from pocket_music.shuttle_host import Runtime, _clock, _match, validate_action
 
 
@@ -176,6 +177,7 @@ def test_load_never_replaces_playing_deck(tmp_path):
 
 def test_load_forgets_previous_record_trim_before_dispatch(tmp_path, monkeypatch):
     from pathlib import Path
+
     from pocket_music import shuttle_host
 
     r = runtime(tmp_path)
@@ -186,7 +188,11 @@ def test_load_forgets_previous_record_trim_before_dispatch(tmp_path, monkeypatch
     r.verified_pcm = {}
     r.binding = {"left": "old"}
     r.build = tmp_path
-    r.observe = lambda _: {"decks": {"left": {"playing": False, "track_id": "a"}}}
+    def fresh_observe(_):
+        r.audio["at_ns"] = time.monotonic_ns()
+        return {"decks": {"left": {"playing": False, "track_id": "a"}}}
+
+    r.observe = fresh_observe
     log = tmp_path / "DJ.INFO"
     log.write_text("")
     monkeypatch.setattr(shuttle_host.subprocess, "run", lambda *args, **kwargs: None)
@@ -198,7 +204,9 @@ def test_load_forgets_previous_record_trim_before_dispatch(tmp_path, monkeypatch
         log.write_text("[View] The cache `" + str(source) + "` was requested\n")
 
     r._pulse = pulse
+    r.audio["at_ns"] = time.monotonic_ns()
     assert r._execute("s", {"kind": "load", "deck": "left", "track_id": "a"}, "lease")["status"] == "verified"
+    r.audio["at_ns"] = time.monotonic_ns()
     with pytest.raises(PocketError, match="initial native gain is unknown"):
         r._execute("s", {"kind": "gain", "deck": "left", "value": 0, "duration_seconds": 1}, "lease")
 
@@ -302,7 +310,7 @@ def test_shuttle_cli_and_stdio_publish_the_same_bounded_contract(tmp_path):
     spec.write_text(json.dumps(arguments))
     cli = subprocess.run(
         [sys.executable, "-m", "pocket_music.cli", "shuttle", "observe", "--spec", str(spec)],
-        text=True, capture_output=True, timeout=15,
+        check=False, text=True, capture_output=True, timeout=15,
         env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
     )
     assert cli.returncode == 2

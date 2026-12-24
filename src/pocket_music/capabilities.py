@@ -75,11 +75,15 @@ PUBLIC_CAPABILITIES = (
     ('detect_tempo_fold_autocorr', 'aural_drum_grid', 'audio', 'detect_tempo_fold_autocorr', True, 'Evaluate percussive autocorrelation across 0.75x, 1.0x, 1.333x, 1.5x, and 5:8 tempo fold ratios.'),
     ('score_bar1_beat1_parity', 'aural_drum_grid', 'audio', 'score_bar1_beat1_parity', True, 'Score quarter-note rotations q in {0..3} and sub-sixteenth kick step-0 alignment.'),
     ('verify_kick_step0_lock', 'aural_drum_grid', 'audio', 'verify_kick_step0_lock', True, 'Verify low-band (<=140 Hz) kick onset alignment at step 0 relative to Bar-1 Beat-1.'),
+    ('scan_grid_phase_continuity', 'aural_drum_grid', 'audio', 'scan_grid_phase_continuity', True, 'Scan rolling bar-grid phase continuity and detect internal discrete beat/turnaround phase resets.'),
+    ('resolve_cue_downbeat_zoom_out', 'aural_drum_grid', 'audio', 'resolve_cue_downbeat_zoom_out', True, 'Resolve cue-local Bar-1 Beat-1 and step-0 phase by zooming out across contiguous phase segments when local parity confidence is low.'),
+    ('certify_recording_phrase_grid', 'aural_drum_grid', 'audio', 'certify_recording_phrase_grid', True, 'Certify full-recording Bar-1 Beat-1 (1.1.1), multi-bar phrase origin, and 16/14/12-step bar cycle hypotheses without mutating audio.'),
     ('aural_layer_audit', 'aural_handoff', 'audio', 'aural_layer_audit', True, 'Audit host vs layer audio for sub-sixteenth phase lock, chroma clash, 300-3500 Hz crowding, and sub floor continuity.'),
     ('analyze_grid_stability', 'aural_handoff', 'audio', 'analyze_grid_stability', True, 'Measure genre-agnostic phrase-by-phrase onset phase stability, linear BPM drift, outro breakdowns, and macro Bar-1 hints.'),
     ('measure_overlap_flams', 'aural_handoff', 'audio', 'measure_overlap_flams', True, 'Measure direct Track-A-outro vs Track-B-intro beat-folded cross-correlation, Beat-1/Beat-3 swap risk, and mid-range snare collisions.'),
     ('aural_harmonic_compatibility', 'aural_harmony', 'audio', 'aural_harmonic_compatibility', True, 'Compare chroma pitch-class profiles and classify universal tonal-center relations between two AURAL editions.'),
     ('recommend_harmonic_pitch_shift', 'aural_harmony', 'audio', 'recommend_harmonic_pitch_shift', True, 'Rank integer semitone pitch-lock shifts for a layer chroma against a host chroma with small-shift naturalness bias.'),
+    ('resolve_tonal_context_zoom_out', 'aural_harmony', 'audio', 'resolve_tonal_context_zoom_out', True, 'Resolve local vs multi-scale zoomed-out tonal context, candidate diatonic collections, and internal modulations when local tonal specificity is low.'),
     ('aural_compare_editions', 'aural_compare', 'audio', 'aural_compare_editions', True, 'Time-aligned bar/slice comparison of two sibling AURAL editions across chord symbols, split-register chroma, spectral bands and optional melody masking.'),
     ('aural_to_material', 'aural_bridge', 'audio', 'aural_to_material', False, 'Project verified AURAL score or layer evidence into immutable Pocket Core material, time-map, harmony progression and structure artifacts.'),
     ('material_to_aural_score', 'aural_bridge', 'audio', 'material_to_aural_score', False, 'Attach a Pocket Core material, time-map and optional harmony progression to an unscored AURAL edition as a validated polyphonic score.'),
@@ -218,11 +222,15 @@ _HANDLE_FAMILIES = {
     'detect_tempo_fold_autocorr': ((), ()),
     'score_bar1_beat1_parity': ((), ()),
     'verify_kick_step0_lock': ((), ()),
+    'scan_grid_phase_continuity': ((), ()),
+    'resolve_cue_downbeat_zoom_out': ((), ()),
+    'certify_recording_phrase_grid': ((), ()),
     'aural_layer_audit': ((), ()),
     'analyze_grid_stability': ((), ()),
     'measure_overlap_flams': ((), ()),
     'aural_harmonic_compatibility': ((), ()),
     'recommend_harmonic_pitch_shift': ((), ()),
+    'resolve_tonal_context_zoom_out': ((), ()),
     'aural_compare_editions': (('pocket.aural/v1',), ()),
     'aural_to_material': (('pocket.time-map/v1',), ('pocket.material/v1', 'pocket.time-map/v1', 'pocket.harmony-progression/v1', 'pocket.material-structure/v1')),
     'material_to_aural_score': (('pocket.material/v1', 'pocket.time-map/v1', 'pocket.harmony-progression/v1', 'pocket.material-structure/v1'), ()),
@@ -596,6 +604,12 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
                       'detect_tempo_fold_autocorr', 'score_bar1_beat1_parity', 'verify_kick_step0_lock'):
             profile = 'portable-aural-sqlite/v1'
             prerequisites = ['Local audio or AURAL edition; pure read-only groove-feel, tempo-fold, or Bar-1 Beat-1 parity measurement']
+        elif name in ('scan_grid_phase_continuity', 'resolve_cue_downbeat_zoom_out', 'certify_recording_phrase_grid'):
+            profile = 'portable-aural-sqlite/v1'
+            prerequisites = ['Local audio file; read-only segmented phase continuity, cue downbeat zoom-out, or multi-meter phrase-grid hypothesis certification without mutating audio']
+        elif name == 'resolve_tonal_context_zoom_out':
+            profile = 'portable-aural-sqlite/v1'
+            prerequisites = ['Local audio file; read-only local vs zoomed-out tonal context, diatonic candidate intersection, and modulation hypothesis resolution without mutating audio']
         elif name == 'aural_layer_audit':
             profile = 'aural-handoff-alignment/v1'
             prerequisites = ['Matching-sample-rate local host and layer audio files; measures phase lock, chroma clash, mid crowding and sub floor without audio edits']
@@ -661,6 +675,10 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
                                        'detect_tempo_fold_autocorr': 'pocket.tempo-fold-check/v1',
                                        'score_bar1_beat1_parity': 'pocket.bar1-parity/v1',
                                        'verify_kick_step0_lock': 'pocket.kick-step0-lock/v1',
+                                       'scan_grid_phase_continuity': 'pocket.grid-phase-continuity/v1',
+                                       'resolve_cue_downbeat_zoom_out': 'pocket.cue-downbeat-zoom/v1',
+                                       'certify_recording_phrase_grid': 'pocket.phrase-grid-certification/v1',
+                                       'resolve_tonal_context_zoom_out': 'pocket.tonal-context-zoom/v1',
                                        'inspect_dsp_capabilities': 'pocket.dsp-capabilities/v1',
                                        'discover_dsp_adapters': 'pocket.dsp-capabilities/v1',
                                        'resample_audio': 'pocket.dsp-resample/v1',

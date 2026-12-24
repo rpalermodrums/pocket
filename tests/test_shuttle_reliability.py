@@ -15,11 +15,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import soundfile as sf
+from test_shuttle import runtime
 
 from pocket_music import shuttle, shuttle_host
 from pocket_music.errors import PocketError
 from pocket_music.shuttle_host import _master_stream_header
-from test_shuttle import runtime
 
 
 def wav_stream(samples, *, channels=2, rate=48000):
@@ -143,6 +143,7 @@ def test_loop_cannot_verify_a_new_toggle_with_old_feedback(tmp_path):
 def test_loop_requires_post_dispatch_feedback_and_preserves_noop_scope(tmp_path):
     r = loop_runtime(tmp_path)
     r._pulse = lambda _, **kwargs: pytest.fail("unchanged state must not toggle")
+    r.audio["at_ns"] = time.monotonic_ns()
     unchanged = r._execute("s", {"kind": "loop", "deck": "left", "beats": 8}, "lease")
     assert unchanged["status"] == "unchanged" and "cached" in unchanged["verification"]
 
@@ -152,6 +153,7 @@ def test_loop_requires_post_dispatch_feedback_and_preserves_noop_scope(tmp_path)
         r.feedback_ns[(144, 30)] = time.monotonic_ns()
 
     r._pulse = pulse
+    r.audio["at_ns"] = time.monotonic_ns()
     assert r._execute("s", {"kind": "loop", "deck": "left", "beats": None}, "lease")["status"] == "verified"
 
 
@@ -251,7 +253,11 @@ def test_replacing_same_size_same_mtime_source_invalidates_pcm_cache(tmp_path, m
     target = {"track_id": "a", "native_path": str(source), "pcm": shuttle._pcm_identity(source), "index": 0}
     r.sessions = {"s": {"assets": [target]}}
     r.verified_pcm = {}
-    r.observe = lambda _: {"decks": {"left": {"playing": False, "track_id": "a"}}}
+    def fresh_observe(_):
+        r.audio["at_ns"] = time.monotonic_ns()
+        return {"decks": {"left": {"playing": False, "track_id": "a"}}}
+
+    r.observe = fresh_observe
     log = tmp_path / "DJ.INFO"
     log.write_text("")
     from pathlib import Path
@@ -259,6 +265,7 @@ def test_replacing_same_size_same_mtime_source_invalidates_pcm_cache(tmp_path, m
     monkeypatch.setattr(Path, "expanduser", lambda p: log if str(p).endswith("/Logs/DJ.INFO") else original_expand(p))
     monkeypatch.setattr(shuttle_host.subprocess, "run", lambda *args, **kwargs: None)
     r._pulse = lambda _, **kwargs: log.write_text(log.read_text() + "[View] The cache `" + str(source) + "` was requested\n")
+    r.audio["at_ns"] = time.monotonic_ns()
     assert r._execute("s", {"kind": "load", "deck": "left", "track_id": "a"}, "lease")["status"] == "verified"
     replacement = tmp_path / "replacement.wav"
     sf.write(replacement, np.ones(480) / 5, 48000, subtype="PCM_24")
@@ -266,6 +273,7 @@ def test_replacing_same_size_same_mtime_source_invalidates_pcm_cache(tmp_path, m
     os.utime(source, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
     assert source.stat().st_size == original_stat.st_size
     r._pulse = lambda _, **kwargs: pytest.fail("changed source cannot load")
+    r.audio["at_ns"] = time.monotonic_ns()
     with pytest.raises(PocketError, match="Native source audio differs"):
         r._execute("s", {"kind": "load", "deck": "left", "track_id": "a"}, "lease")
 
@@ -302,6 +310,7 @@ def test_revocation_between_action_guard_and_dispatch_cannot_write_or_restore_ga
             pass
 
     r.send_lock = RevokeBeforeAdmission()
+    r.audio["at_ns"] = time.monotonic_ns()
     with pytest.raises(PocketError, match="yielded"):
         r._execute("s", {"kind": "gain", "deck": "left", "value": 20}, "lease")
     assert r.writes == [] and r.gains["left"] is None
@@ -326,6 +335,7 @@ def test_ack_wait_allows_release_and_cannot_restore_a_revoked_gain(tmp_path):
         worker.start()
 
     r.midi.stdin.flush = flush
+    r.audio["at_ns"] = time.monotonic_ns()
     with pytest.raises(PocketError, match="yielded"):
         r._execute("s", {"kind": "gain", "deck": "left", "value": 20}, "lease")
     worker.join(1)
@@ -335,6 +345,7 @@ def test_ack_wait_allows_release_and_cannot_restore_a_revoked_gain(tmp_path):
 
 def test_pulse_submits_note_off_with_admitted_note_on(tmp_path):
     r = send_runtime(tmp_path)
+    r.audio["at_ns"] = time.monotonic_ns()
     r._pulse(20, session_id="s", lease="lease")
     assert [v["send"] for v in r.writes] == [[144, 20, 127], [128, 20, 0]]
     r.binding = {"left": "source-a"}
@@ -404,7 +415,11 @@ def test_source_change_during_load_preparation_or_confirmation_cannot_bind(tmp_p
     target = {"track_id": "a", "native_path": str(source), "pcm": shuttle._pcm_identity(source), "index": 0}
     r.sessions = {"s": {"assets": [target]}}
     r.verified_pcm = {}
-    r.observe = lambda _: {"decks": {"left": {"playing": False, "track_id": "a"}}}
+    def fresh_observe(_):
+        r.audio["at_ns"] = time.monotonic_ns()
+        return {"decks": {"left": {"playing": False, "track_id": "a"}}}
+
+    r.observe = fresh_observe
     log = tmp_path / "DJ.INFO"
     log.write_text("")
     original_expand = Path.expanduser
@@ -425,6 +440,7 @@ def test_source_change_during_load_preparation_or_confirmation_cannot_bind(tmp_p
 
     monkeypatch.setattr(shuttle_host.subprocess, "run", navigate)
     r._pulse = pulse
+    r.audio["at_ns"] = time.monotonic_ns()
     with pytest.raises(PocketError, match="Native source audio differs"):
         r._execute("s", {"kind": "load", "deck": "left", "track_id": "a"}, "lease")
     assert not r.binding

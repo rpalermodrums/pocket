@@ -118,6 +118,9 @@ _STRICT_INPUT_OVERRIDES = {
     "detect_tempo_fold_autocorr": {"source": str, "ratios": list[float]},
     "score_bar1_beat1_parity": {"source": str},
     "verify_kick_step0_lock": {"source": str},
+    "scan_grid_phase_continuity": {"source": str},
+    "resolve_cue_downbeat_zoom_out": {"source": str, "phase_scan": dict | None},
+    "certify_recording_phrase_grid": {"source": str, "candidate_bar_steps": list[int]},
     "compute_zero_phase_grid_lock": {"quantize_spans_sec": list[list[float]] | None},
     "build_continuous_tempo_curve": {
         "metric_mod_indices": list[int] | None,
