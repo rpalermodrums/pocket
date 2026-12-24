@@ -47,6 +47,9 @@ _MIN_PITCH_RATIO = 0.25
 _MAX_PITCH_RATIO = 4.0
 _VALID_TRANSIENTS = ("crisp", "mixed", "smooth")
 _VALID_FORMANTS = ("shifted", "preserved")
+_VALID_WINDOWS = ("standard", "short", "long")
+_VALID_DETECTORS = ("compound", "percussive", "soft")
+_VALID_PITCHQ = ("speed", "quality", "consistency")
 
 
 def _tool_search_dirs() -> tuple[Path, ...]:
@@ -392,8 +395,11 @@ def time_stretch_pcm_profile(
     tempo_ratio: float,
     pitch_ratio: float = 1.0,
     profile: str = PROFILE_LIBRUBBERBAND_MIXED_FORMANT,
-    transients: str = "mixed",
+    transients: str = "crisp",
     formant: str = "preserved",
+    window: str = "standard",
+    detector: str = "compound",
+    pitchq: str = "quality",
 ) -> np.ndarray:
     """Explicitly time-stretch PCM using a versioned phase-vocoder DSP profile."""
     if profile not in _WARP_PROFILES:
@@ -421,6 +427,12 @@ def time_stretch_pcm_profile(
         raise PocketError(f"transients must be one of {_VALID_TRANSIENTS}")
     if formant not in _VALID_FORMANTS:
         raise PocketError(f"formant must be one of {_VALID_FORMANTS}")
+    if window not in _VALID_WINDOWS:
+        raise PocketError(f"window must be one of {_VALID_WINDOWS}")
+    if detector not in _VALID_DETECTORS:
+        raise PocketError(f"detector must be one of {_VALID_DETECTORS}")
+    if pitchq not in _VALID_PITCHQ:
+        raise PocketError(f"pitchq must be one of {_VALID_PITCHQ}")
 
     ffmpeg_path = discover_external_tools().get("ffmpeg")
     if not ffmpeg_path:
@@ -434,7 +446,8 @@ def time_stretch_pcm_profile(
     else:
         af = (
             f"rubberband=tempo={t_ratio:.8f}:pitch={p_ratio:.8f}:"
-            f"transients={transients}:pitchq=consistency:formant={formant}:channels=together"
+            f"transients={transients}:detector={detector}:window={window}:"
+            f"pitchq={pitchq}:formant={formant}:channels=together"
         )
         out_2d, _ = _run_ffmpeg_filter_pcm(ffmpeg_path, pcm_2d, sr_i, af)
 
