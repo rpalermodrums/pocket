@@ -786,3 +786,166 @@ def test_cli_clasp_parser_options(tmp_path: Path):
     assert parsed.read_only is True
     assert parsed.allow_domains == ["audio"]
     assert parsed.actor_kind_policy == "human_only"
+
+
+def test_clasp_blocks_executable_overrides_and_manifest_workspace_escapes(clasp_env):
+    server, ws_main, _, ws_outside = clasp_env
+    _write_sine_wav(ws_main / "full_set_render.wav", duration_s=10.0)
+    (ws_main / "evil.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    bm_ok = ws_main / "bm_ok.json"
+    bm_ok.write_text(
+        json.dumps({
+            "slots": [
+                {"label": "S1", "native_bpm": 128.0, "arr_start_beat": 0.0, "arr_end_beat": 16.0, "collected_file": "tone.wav"},
+            ],
+            "aux_clips": [],
+        }),
+        encoding="utf-8",
+    )
+    ap_ok = ws_main / "ap_ok.json"
+    ap_ok.write_text(
+        json.dumps({"full_set_render_path": "full_set_render.wav", "transitions": []}),
+        encoding="utf-8",
+    )
+
+    # 1. Host binary override (/bin/sh) on ffmpeg_executable is refused (403)
+    status, body, _ = _call(
+        server,
+        "/clasp/v1/providers/set_export_deliverables",
+        data={
+            "arguments": {
+                "build_manifest_path": "bm_ok.json",
+                "audition_plan_path": "ap_ok.json",
+                "output_dir": "deliv_blocked_1",
+                "title": "Blocked",
+                "ffmpeg_executable": "/bin/sh",
+            }
+        },
+    )
+    assert status == 403
+    _assert_valid_v3_error(body)
+
+    # 2. Workspace-local script override (evil.sh) on ffmpeg_executable is also refused (403)
+    status, body, _ = _call(
+        server,
+        "/clasp/v1/providers/set_export_deliverables",
+        data={
+            "arguments": {
+                "build_manifest_path": "bm_ok.json",
+                "audition_plan_path": "ap_ok.json",
+                "output_dir": "deliv_blocked_2",
+                "title": "Blocked",
+                "ffmpeg_executable": "evil.sh",
+            }
+        },
+    )
+    assert status == 403
+    _assert_valid_v3_error(body)
+
+    # 3. Default ffmpeg_executable ("ffmpeg") is allowed through Clasp
+    status, body, _ = _call(
+        server,
+        "/clasp/v1/providers/set_export_deliverables",
+        data={
+            "arguments": {
+                "build_manifest_path": "bm_ok.json",
+                "audition_plan_path": "ap_ok.json",
+                "output_dir": "deliv_ok",
+                "title": "Allowed",
+                "ffmpeg_executable": "ffmpeg",
+            }
+        },
+    )
+    assert status == 200, body
+    assert body["result"]["schema"] == "pocket.set-deliverables/v1"
+
+    # 4. Re-exporting over existing deliverables is refused cleanly with valid v3 error (no silent overwrite)
+    status, body, _ = _call(
+        server,
+        "/clasp/v1/providers/set_export_deliverables",
+        data={
+            "arguments": {
+                "build_manifest_path": "bm_ok.json",
+                "audition_plan_path": "ap_ok.json",
+                "output_dir": "deliv_ok",
+                "title": "Allowed",
+            }
+        },
+    )
+    assert status == 400
+    _assert_valid_v3_error(body)
+    assert body["code"] == "io_error"
+
+    # 5. audition_plan.json referencing full_set_render_path outside Clasp workspace is refused (403)
+    ap_escape = ws_main / "ap_escape.json"
+    ap_escape.write_text(
+        json.dumps({"full_set_render_path": str(ws_outside / "secret.wav"), "transitions": []}),
+        encoding="utf-8",
+    )
+    status, body, _ = _call(
+        server,
+        "/clasp/v1/providers/set_export_deliverables",
+        data={
+            "arguments": {
+                "build_manifest_path": "bm_ok.json",
+                "audition_plan_path": "ap_escape.json",
+                "output_dir": "deliv_escape",
+                "title": "Escape",
+            }
+        },
+    )
+    assert status == 403
+    _assert_valid_v3_error(body)
+    assert str(ws_outside) not in json.dumps(body)
+
+    # 6. audit_complex_set_execution refuses manifest collected_file / source_path escaping workspace (403)
+    for bad_clip in (
+        {"label": "EscapeCF", "native_bpm": 128.0, "arr_start_beat": 0.0, "arr_end_beat": 16.0, "collected_file": "../outside/secret.wav"},
+        {"label": "EscapeSP", "native_bpm": 128.0, "arr_start_beat": 0.0, "arr_end_beat": 16.0, "source_path": str(ws_outside / "secret.wav")},
+    ):
+        bm_escape = ws_main / "bm_escape.json"
+        bm_escape.write_text(json.dumps({"slots": [bad_clip, bad_clip], "aux_clips": []}), encoding="utf-8")
+        status, body, _ = _call(
+            server,
+            "/clasp/v1/providers/audit_complex_set_execution",
+            data={"arguments": {"build_manifest_path": "bm_escape.json"}},
+        )
+        assert status == 403
+        _assert_valid_v3_error(body)
+        assert str(ws_outside) not in json.dumps(body)
+
+    # 7. check_seam_energy scopes nested slots/aux_clips source_path and emits valid v3 error on empty slots
+    status, body, _ = _call(
+        server,
+        "/clasp/v1/providers/check_seam_energy",
+        data={
+            "arguments": {
+                "slots": [{"source_path": str(ws_outside / "secret.wav"), "native_bpm": 120.0, "duration_beats": 16.0}],
+            }
+        },
+    )
+    assert status == 403
+    _assert_valid_v3_error(body)
+
+    status, body, _ = _call(
+        server,
+        "/clasp/v1/providers/check_seam_energy",
+        data={
+            "arguments": {
+                "slots": [{"source_path": "tone.wav", "native_bpm": 120.0, "duration_beats": 16.0}],
+                "aux_clips": [{"source_path": "../outside/secret.wav", "arr_start_beat": 0.0, "duration_beats": 8.0}],
+            }
+        },
+    )
+    assert status == 403
+    _assert_valid_v3_error(body)
+
+    status, body, _ = _call(
+        server,
+        "/clasp/v1/providers/check_seam_energy",
+        data={"arguments": {"slots": []}},
+    )
+    assert status == 400
+    _assert_valid_v3_error(body)
+    assert body["code"] == "invalid_arguments"

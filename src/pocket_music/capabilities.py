@@ -101,6 +101,7 @@ PUBLIC_CAPABILITIES = (
     ('warp_slice_with_quantized_preroll', 'dsp_adapters', 'dsp', 'warp_slice_with_quantized_preroll', False, 'Pre-warp an audio slice to a fresh path with integer-bar pre-roll and dense explicit warp markers.'),
     ('set_build_als', 'set_build_als', 'set', 'build_als', False, 'Build an offline Ableton Live .als set from a declarative spec with validated parent-anchored automation, EQ8 handoffs and breakdown-collision checks.'),
     ('build_continuous_tempo_curve', 'set_build_als', 'set', 'build_continuous_tempo_curve', True, 'Build a piecewise-linear tempo curve with constant-BPM overlap plateaus and optional metric modulations.'),
+    ('build_portal_speed_invariant_warps', 'set_build_als', 'set', 'build_portal_speed_invariant_warps', True, 'Build 3-endpoint piecewise WarpMarkers keeping physical deck speed constant across an instant metric-modulation tempo portal.'),
     ('solve_all_overlap_phases', 'set_build_als', 'set', 'solve_all_overlap_phases', True, 'Solve two-endpoint overlap phase and affine slope alignment across consecutive set slots.'),
     ('verify_bar1_beat1_parity', 'set_build_als', 'set', 'verify_bar1_beat1_parity', True, 'Score Bar-1 Beat-1 quarter-note parity and step-0 kick lock for a set slot audio source.'),
     ('prepare_pitch_locked_slot_media', 'set_build_als', 'set', 'prepare_pitch_locked_slot_media', False, 'Prepare pre-warped pitch-locked slot media with beat-quantized pre-roll and preserved Beat-1 warp markers.'),
@@ -110,6 +111,9 @@ PUBLIC_CAPABILITIES = (
     ('verify_render_delivery', 'set_audition', 'set', 'verify_render_delivery', True, 'Verify delivery-grade rendered audio start-to-EOF for peak headroom, silence gaps, 32-bit 2 GiB FLAC safety, and optional CoreAudio tail-seek.'),
     ('audit_transition_structure', 'set_audition', 'set', 'audit_transition_structure', True, 'Preflight per-bar transition source energy for delayed incoming drops, outgoing late-overlap surges, and upper-register (>5 kHz) hat competition.'),
     ('measure_perceptual_slot_loudness', 'set_audition', 'set', 'measure_perceptual_slot_loudness', True, 'Measure K-weighted + stationary-bed perceptual slot loudness and <110 Hz excess-sub balance without mutating audio.'),
+    ('audit_complex_set_execution', 'set_audition', 'set', 'audit_complex_set_execution', True, 'Audit multi-slice overlap chroma, 3rd/4th-deck slice consonance, cross-transition bridges, and deck playback speed lurches.'),
+    ('check_seam_energy', 'set_delivery', 'set', 'check_seam_energy', True, 'Preflight source RMS energy across planned transition seams and aux weave host windows to catch quiet intros or breakdowns before rendering.'),
+    ('set_export_deliverables', 'set_delivery', 'set', 'export_deliverables', False, 'Package post-render DJ set deliverables (.cue, _TRACKLIST.md, per-slot body RMS summary, and optional FLAC/320k MP3 encoding).'),
     ('stem_extract_eq', 'stem_isolation', 'audio', 'stem_extract_eq', False, 'Carve a clean stem via deterministic Mid/Side focus and Butterworth EQ with sealed acoustic receipts (zero-artifact default).'),
     ('stem_model_inspect', 'stem_isolation', 'audio', 'stem_model_inspect', True, 'Inspect a local SAM Audio (strongly recommended) or custom stem-separation runtime and checkpoint offline.'),
     ('stem_separate_sam', 'stem_isolation', 'audio', 'stem_separate_sam', False, 'Separate target and residual stems using Meta SAM Audio (recommended) or a custom local adapter with reconstruction auditing.'),
@@ -249,6 +253,7 @@ _HANDLE_FAMILIES = {
     'warp_slice_with_quantized_preroll': ((), ()),
     'set_build_als': ((), ('pocket.set-build/v1',)),
     'build_continuous_tempo_curve': ((), ()),
+    'build_portal_speed_invariant_warps': ((), ()),
     'solve_all_overlap_phases': ((), ()),
     'verify_bar1_beat1_parity': ((), ()),
     'prepare_pitch_locked_slot_media': ((), ()),
@@ -258,6 +263,9 @@ _HANDLE_FAMILIES = {
     'verify_render_delivery': ((), ()),
     'audit_transition_structure': ((), ()),
     'measure_perceptual_slot_loudness': ((), ()),
+    'audit_complex_set_execution': ((), ()),
+    'check_seam_energy': ((), ('pocket.seam-energy-check/v1',)),
+    'set_export_deliverables': ((), ('pocket.set-deliverables/v1',)),
     'stem_extract_eq': ((), ('pocket.stem-extract/v1',)),
     'stem_model_inspect': ((), ()),
     'stem_separate_sam': ((), ('pocket.stem-separation/v1',)),
@@ -565,6 +573,18 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
         if name == 'measure_perceptual_slot_loudness':
             profile = 'perceptual-slot-loudness/v1'
             prerequisites = ['Slot specs pointing to local audio files; read-only K-weighted + stationary-bed loudness and <110 Hz sub-to-mid balance measurement']
+        if name == 'audit_complex_set_execution':
+            profile = 'complex-set-execution-audit/v1'
+            prerequisites = ['Existing build_manifest.json and referenced audio files; optional rendered WAV for post-swap sub checks; read-only multi-slice chroma and deck-speed audit']
+        if name == 'build_portal_speed_invariant_warps':
+            profile = 'portal-speed-invariant-warps/v1'
+            prerequisites = ['Declared source timing, native_bpm, pivot_rel_beat, bpm_pre, and bpm_post; pure coordinate calculation']
+        if name == 'check_seam_energy':
+            profile = 'seam-energy-preflight/v1'
+            prerequisites = ['Slot and optional aux_clips specs pointing to local audio files; read-only RMS check before rendering']
+        if name == 'set_export_deliverables':
+            profile = 'set-deliverables-packaging/v1'
+            prerequisites = ['Existing build_manifest.json, audition_plan.json, rendered full_set_render.wav, and output_dir; optional ffmpeg for FLAC/MP3']
         if name == 'aural_build':
             profile = 'portable-aural-sqlite/v1'
             prerequisites = ['Local audio source and fresh output_path; optional Peek JSONs, annotations, or pocket.audio-note-hypotheses/v1 handle; no downloads or DAW']
@@ -667,6 +687,10 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
                                        'validate_als_integrity': 'pocket.als-integrity/v1',
                                        'verify_render_delivery': 'pocket.render-delivery/v1',
                                        'audit_transition_structure': 'pocket.transition-structure/v1',
+                                       'audit_complex_set_execution': 'pocket.complex-set-execution-audit/v1',
+                                       'build_portal_speed_invariant_warps': 'pocket.portal-speed-invariant-warps/v1',
+                                       'check_seam_energy': 'pocket.seam-energy-check/v1',
+                                       'set_export_deliverables': 'pocket.set-deliverables/v1',
                                        'analyze_grid_stability': 'pocket.grid-stability/v1',
                                        'measure_overlap_flams': 'pocket.overlap-flams/v1',
                                        'audit_crate_candidates': 'pocket.crate-audit/v1',
