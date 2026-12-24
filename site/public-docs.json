@@ -138,6 +138,10 @@
       "target": "docs/releases/0.5.0.md"
     },
     {
+      "source": "docs/releases/0.6.0.md",
+      "target": "docs/releases/0.6.0.md"
+    },
+    {
       "source": "docs/selection-interfaces.md",
       "target": "docs/selection-interfaces.md"
     },
@@ -469,6 +473,9 @@
         },
         {
           "Changelog": "CHANGELOG.md"
+        },
+        {
+          "Release notes 0.6": "docs/releases/0.6.0.md"
         },
         {
           "Release notes 0.5": "docs/releases/0.5.0.md"

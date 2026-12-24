@@ -4,6 +4,25 @@ Notable changes to Pocket, newest first. Package versions and the versions of se
 
 ## Unreleased
 
+## 0.6.0: Multi-Scale Zoom-Out, Portal Warps, Five-Axis Render Audit & Jazz Crossover
+
+Tagged `v0.6.0` ([0.6 release notes](docs/releases/0.6.0.md)). Expands Pocket to **176 strict public capabilities** across **23 domains** and **236 registered `pocket-mcp` tools** (`100%` parity across Python, `pocket` CLI, `pocket-mcp`, and `pocket clasp`), while preserving all existing compatibility aliases and `v1`/`v2`/`v3` serialized schemas.
+
+### Added
+
+- **Multi-scale tonal & downbeat/phrase zoom-out (`scan_grid_phase_continuity`, `resolve_cue_downbeat_zoom_out`, `certify_recording_phrase_grid`, `resolve_tonal_context_zoom_out`):** Rolling bar-grid phase continuity scanning for internal discrete turnarounds, cue-local zoom-out across contiguous phase segments (with `broken_2step` and half-time backbeat guards), full-recording `1.1.1` + multi-meter (`16`/`14`/`12`-step) phrase-grid certification, multi-scale tonal zoom-out for sparse/drone passages, and split-third / exclusive color-tone clash detection in `assess_chroma_dissonance` (#44).
+- **Phase-histogram BPM, kick/clap grid lock & drift-tracked warps (`estimate_phase_histogram_bpm`, `lock_kick_and_clap_grid`, `compute_drift_tracked_warps`):** `0.005` BPM 48-bin low-band phase-histogram estimation with explicit `bpm_min`/`bpm_max` bounds, dual-band (`80–260 Hz` kick / `900–4500 Hz` clap) Beat-1 grid locking, and segmented multi-point warp markers tracking gradual analog/vinyl tempo drift (#47).
+- **Five-axis rhythm-profile post-render audit (`set_render_audit`):** Reads `build_manifest.json`, `audition_plan.json`, and rendered audio (with optional non-overwriting `json_out_path` gated by Clasp read-only/workspace policy) to audit 16-step kick/hat grid phase, Beat-1 vs Beat-2/4 clap parity, mod-16 hypermeter, overlap cohesion, and master RMS/crest/dBTP/sustained clipping under `four_on_floor`, `auto`, `broken_2step`, `halftime_beat3`, `amen_jungle`, and `ambient_beatless` profiles (#47).
+- **Speed-invariant portal warps, multi-slice execution audit & deliverables (`build_portal_speed_invariant_warps`, `audit_complex_set_execution`, `check_seam_energy`, `set_export_deliverables`):** Three-endpoint piecewise `WarpMarkers` eliminating playback speed lurches across instant metric-modulation portals, 3rd/4th-deck `aux_clips` auto-lane allocation and multi-slice overlap/bridge auditing, pre-render seam RMS preflight, and non-overwriting `.cue` / `_TRACKLIST.md` / FLAC / 320k MP3 deliverable packaging (#46).
+- **Perceptual slot loudness & open-master warping (`measure_perceptual_slot_loudness`):** Single-pass formant-preserved warping (`librubberband_mixed_formant/v1`), zero-phase main-deck mid-carve under `aux_clips`, and ITU-R BS.1770 K-weighted + stationary-bed (`p15`) loudness and `< 110 Hz` excess-sub balance measurement (#45).
+- **Jazz crossover DSP, weight-free polyphony, unpulsed abstention & scratch WAV ingest (`workspace_ingest_scratch_wav`):** Multi-source jazz/ambient crossover DSP hardening, weight-free polyphonic decomposition, explicit abstention on unpulsed recordings, extended voicing spellings, and append-only in-memory WAV ingest over Clasp (#43).
+
+### Changed & Fixed
+
+- **Sustained clipping vs. transient overs in acquisition (`acquisition.py`):** Distinguishes sustained mastering brickwalling from isolated transient overs during crate/acquisition hygiene checks (#47).
+- **Clasp path & write-gating hardening (`clasp.py`):** Scoped manifest `collected_file`/`source_path`/`audition_plan_path` reads, blocked non-default `_executable` overrides (`403`), and gated optional `json_out_path` writes behind `--read-only` / `:ro` workspace checks (#46, #47).
+- **Public docs & ecosystem count sync:** Updated [AURAL analysis](docs/aural-analysis.md), [set builder](docs/set-builder.md), [status](docs/status.md), [agent skill](skills/pocket/SKILL.md), and the [Ecosystem & interactive map](docs/ecosystem.md) for `176` capabilities / `236` MCP tools and `8` `pocket-apps` workbenches (#48).
+
 ## 0.5.0: AURAL, Chalk, Clasp and first AGPL-3.0 release
 
 Tagged `v0.5.0` ([0.5 release notes](docs/releases/0.5.0.md)). Pocket hasn't been published to a package index; install from a checkout or release archive.

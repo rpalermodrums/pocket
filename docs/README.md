@@ -157,8 +157,8 @@ Each of these needs its own setup and is never used unless you ask for it.
 ## Project
 
 - [Status and direction](status.md), [changelog](../CHANGELOG.md) and release
-  notes for [0.5](releases/0.5.0.md), [0.4](releases/0.4.0.md) and
-  [0.2](releases/0.2.0.md).
+  notes for [0.6](releases/0.6.0.md), [0.5](releases/0.5.0.md),
+  [0.4](releases/0.4.0.md) and [0.2](releases/0.2.0.md).
 - [Contributing](../CONTRIBUTING.md), [code of conduct](../CODE_OF_CONDUCT.md)
   and [security](../SECURITY.md).
 - [Licensing](../LICENSING.md): Pocket is free to use, including commercially,
