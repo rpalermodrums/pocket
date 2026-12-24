@@ -1,13 +1,17 @@
 # Offline Live set builder and audition
 
 > **In brief.** Build a complete Ableton Live `.als` set offline from a
-> declarative slot spec (`set_build_als`), with tempo terraces, two-endpoint
-> overlap phase checks, Bar-1 Beat-1 parity verification, four-band DJ-deck
-> register handoffs and native EQ8/Warp/BassMono tuning. Then stage fast
-> transition-window audition plans (`set_audition_plan`) and run single-hash
-> physical transition audits (`set_audition_review`). Saved sets describe
-> control intent, renders establish physical output, and human listening stays
-> a separate attributed record.
+> declarative slot spec (`set_build_als`), with tempo terraces, speed-invariant
+> metric-modulation portal warps, two-endpoint overlap phase checks, Bar-1
+> Beat-1 parity verification, four-band DJ-deck register handoffs and native
+> EQ8/Warp/BassMono tuning. Preflight seam energy and K-weighted perceptual slot
+> loudness before rendering, stage transition-window and open-headroom full-set
+> audition plans (`set_audition_plan`), run multi-cue (`set_audition_review`),
+> multi-slice (`audit_complex_set_execution`) and five-axis post-render
+> (`set_render_audit`) physical audits, and package `.cue` / `_TRACKLIST.md`
+> deliverables (`set_export_deliverables`). Saved sets describe control intent,
+> renders establish physical output, and human listening stays a separate
+> attributed record.
 >
 > **Reach for it when** you want to assemble or revise a multi-track Ableton
 > Live arrangement reproducibly and inspect every transition before opening
@@ -46,11 +50,14 @@ Key capabilities and safety guards built into `set_build_als`:
   280 Hz mud cuts) and send-FX returns (`return_fx`) whose delay/echo timing
   tracks local arrangement tempo. Supports zero-copy hardlink media staging
   (`staging_mode="hardlink"`, falling back safely across volumes) or spliced
-  window renders, breath/fermata pauses (`gap_before_beats > 0`) before a slot,
-  third-deck auxiliary clips (`aux_clips`) with full offline render parity
-  (`unwarped=True` free-time bridges across tempo jumps, `lpf_hz` / `lpf_cuts` /
-  `hpf_cuts`, `reverb_throw` / `delay_throw` send throws and `duck_main_mids_db`
-  main-deck midrange ducking), optional `loudness_mode="headroom_contour"` /
+  window renders, sub-beat fine phase nudges (`phase_trim_sec`), explicit
+  piecewise `warp_markers`, breath/fermata pauses (`gap_before_beats > 0`)
+  before a slot, third- and fourth-deck auxiliary clips (`aux_clips`,
+  auto-allocating `Deck C` and `Deck D` when concurrent layers overlap) with
+  full offline render parity (`unwarped=True` free-time bridges across tempo
+  jumps, `lpf_hz` / `lpf_cuts` / `hpf_cuts`, `reverb_throw` / `delay_throw`
+  send throws and zero-phase `duck_main_mids_db` main-deck midrange ducking),
+  optional `loudness_mode="headroom_contour"` /
   `target_lufs_curve` (staging clip gain from interior played-span active-body
   RMS within Ableton Live's `[0.15, 2.0]` `SampleVolume` ceiling while
   protecting full-span `p9995` peaks), sparse-intro-aware overlap exit holds
@@ -75,14 +82,15 @@ Key capabilities and safety guards built into `set_build_als`:
   optional tempo-fold sanity gates (`strict_tempo_fold_check`), and automatic
   four-gate Live 12 XML verification ([`validate_als_integrity`](thread.md#offline-live-12-xml-integrity-check-validate_als_integrity)).
 
-## Tempo terraces, phase lock, parity and pre-warped media
+## Tempo terraces, portal warps, phase lock, parity and pre-warped media
 
-Four standalone helpers back `set_build_als` and are independently callable
-from Python, CLI and MCP:
+Five standalone helpers back `set_build_als` and are independently callable
+from Python, CLI, MCP and [Clasp](clasp.md):
 
 | Provider | Read only | What it does |
 |---|---|---|
 | `build_continuous_tempo_curve` | yes | Builds a piecewise-linear master tempo curve with multi-track tempo terraces, pre-overlap solo glides, constant-BPM overlap plateaus and optional `metric_mod_indices` |
+| `build_portal_speed_invariant_warps` | yes | Builds three-endpoint piecewise `WarpMarkers` (`pocket.portal-speed-invariant-warps/v1`) across an instant metric-modulation tempo portal (`pivot_rel_beat`, `bpm_pre`, `bpm_post`) so physical deck playback speed stays continuous without a mid-clip speed lurch |
 | `solve_all_overlap_phases` | yes | Solves two-endpoint overlap phase and affine tempo-slope alignment across consecutive slots (`max_lag_ms=15.0`, dense `step_beats=4.0` markers) so beats stay locked across both halves of an overlap |
 | `verify_bar1_beat1_parity` | yes | Scores quarter-note Bar-1 Beat-1 parity and low-band step-0 kick lock for a slot source before placement |
 | `prepare_pitch_locked_slot_media` | no | Pre-warps a slot slice with beat-quantized integer-bar pre-roll (`quantized_pre_roll_beats`) and dense preserved Beat-1 warp markers (see [DSP adapters](dsp-adapters.md)) |
@@ -120,9 +128,10 @@ review = set_audition_review(
   master/deck exports (`master_render_path`, `deck_render_paths`), master-only
   bounces (`master_only=True` when individual deck stems weren't exported), or
   opt-in offline rough transition previews (`render_rough_preview=True`) and
-  full-set audition renders (`render_full_set=True`, supporting open
-  crest-preserving headroom at `-18.0 dBFS` RMS / `-1.50 dBFS` ceiling and an
-  explicit `dsp_profile`). Pass `reconcile_als=True` after saving human tweaks
+  full-set audition renders (`render_full_set=True`, supporting single-pass
+  formant-preserved warping under `librubberband_mixed_formant/v1` and open
+  crest-preserving headroom via `staging_mode="open_master"` at `-18.0 dBFS`
+  RMS / `-1.50 dBFS` ceiling). Pass `reconcile_als=True` after saving human tweaks
   inside Ableton Live to parse updated `AudioTrack` clip `CurrentStart` /
   `CurrentEnd` bounds and `MainTrack` / `MasterTrack` tempo manual & automation
   points directly from the edited `.als` XML (refusing XML entity declarations,
@@ -151,6 +160,46 @@ review = set_audition_review(
   (`outgoing_late_surge_flag`), and simultaneous `> 5 kHz` upper-register
   percussion competition (`upper_register_competition_flag`), without
   authorizing automatic edits.
+- **`measure_perceptual_slot_loudness`** (`pocket.perceptual-slot-loudness/v1`):
+  Measures read-only ITU-R BS.1770 K-weighted plus stationary-bed (`p15`)
+  perceptual loudness and `< 110 Hz` sub-over-body balance across planned slot
+  spans — surfacing `uncalibrated_k_spread_db`, `excess_sub_flag`,
+  `suggested_sub_shelf_db` and `suggested_gain_db` before rendering so heavy
+  sub-bass tracks do not fool broadband RMS staging into muffling midrange and
+  vocals (`automatic_edit_authorized: False`).
+- **`check_seam_energy`** (`pocket.seam-energy-check/v1`): Runs a read-only
+  source RMS preflight across planned transition exit/entry windows and
+  `aux_clips` host spans (`low_rms_threshold_db`, `dip_below_body_db`) to catch
+  beatless intros, quiet tails or mid-track breakdowns at transition seams
+  before committing to a full render.
+- **`audit_complex_set_execution`** (`pocket.complex-set-execution-audit/v1`):
+  Audits `build_manifest.json` (plus an optional `rendered_wav_path` for
+  post-swap sub-bass continuity) across four complex-arrangement axes:
+  multi-slice (`overlap_slice_beats`) overlap chroma dissonance (catching
+  mid-overlap chord clashes masked by single-vector averages), slice-by-slice
+  third- and fourth-deck `aux_clips` consonance and cross-transition bridge
+  coverage, mod-16 swap hypermeter alignment, and 4-beat physical deck-speed
+  continuity across metric modulations (`speed_lurch_threshold_pct`).
+- **`set_render_audit`** (`pocket.set-render-audit/v1`): Runs a read-only
+  five-axis post-render physical DJ set audit over `build_dir`, `audition_dir`
+  and the rendered WAV (with optional non-overwriting `json_out_path` report
+  export): (1) 16-step `80–240 Hz` kick-punch and `5–14 kHz` hi-hat grid phase
+  to detect half-beat (`8/16`) and sixteenth-note (`±1/16`) offsets, (2) Beat-1
+  versus Beat-2/Beat-4 `1–4.5 kHz` backbeat parity, (3) mod-16 transition
+  hypermeter and mid-slot discrete phase flips, (4) overlap tempo cohesion,
+  beat-folded kick/percussive flam lag and mid-seam energy dips, and (5)
+  rendered master RMS, crest factor, 4x oversampled true peak (`dBTP`) and
+  isolated transient overs versus sustained mastering clipping. Supports
+  rhythm-profile-aware grading (`four_on_floor`, `auto`, `broken_2step`,
+  `halftime_beat3`, `amen_jungle`, `ambient_beatless` and per-slot
+  `slot_rhythm_profiles`) and emits reviewable `phase_trim_ms` / `beat_shift`
+  proposals without mutating audio.
+- **`set_export_deliverables`** (`pocket.set-deliverables/v1`): Packages
+  non-overwriting post-render deliverables from `build_manifest.json` and
+  `audition_plan.json` into a fresh `output_dir` — writing a sample-aligned
+  `.cue` sheet, `_TRACKLIST.md` with transition timestamps and per-slot body RMS
+  summary, and optional `ffmpeg` FLAC (`encode_flac=True`) and 320 kbps MP3
+  (`encode_mp3=True`) encodes.
 
 ## Keeping evidence honest
 

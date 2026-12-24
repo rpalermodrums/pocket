@@ -5,7 +5,7 @@
 > **ever-evolving, genre-agnostic suite of tools that gives music makers
 > superpowers — leveling you up to produce incredible music on a computer while
 > staying in flow.** Explore all eight drillable pan/zoom schematics, three
-> playable Web Audio studio labs, the 73-component tool/crate/app atlas and the
+> playable Web Audio studio labs, the 76-component tool/crate/app atlas and the
 > seven-pillar technical matrix below.
 
 Read the prose deep dive across **Pocket-Apps**, **Amadeus**, **Barry**,
@@ -68,7 +68,7 @@ download the printable
           2. Playable Studio Labs (3)
         </button>
         <button type="button" role="tab" id="tab-atlas" aria-selected="false" aria-controls="panel-atlas" data-tab="atlas" class="nav-tab eco-tab">
-          3. Tool, Crate &amp; App Atlas (73)
+          3. Tool, Crate &amp; App Atlas (76)
         </button>
         <button type="button" role="tab" id="tab-matrix" aria-selected="false" aria-controls="panel-matrix" data-tab="matrix" class="nav-tab eco-tab">
           4. Architecture &amp; License Matrix
@@ -77,7 +77,7 @@ download the printable
       <div class="eco-metrics-strip eco-tabular">
         <span><strong>7</strong>&nbsp;Pillars</span>
         <span>·</span>
-        <span><strong>253</strong>&nbsp;MCP Tools</span>
+        <span><strong>267</strong>&nbsp;MCP Tools</span>
         <span>·</span>
         <span><strong>28</strong>&nbsp;Rust Crates</span>
         <span>·</span>
@@ -381,19 +381,19 @@ download the printable
           <h3 class="eco-card-title">Complete Tool, Crate, Micro-App &amp; Engine Atlas</h3>
           <p class="eco-card-desc">Every named Pocket provider suite, AURAL module, Clasp micro-app, Amadeus/Barry Rust crate &amp; web studio, Kiln synthesis engine and DSP-Lab target.</p>
         </div>
-        <div id="atlas-count" class="eco-mono eco-tabular eco-muted-label">73 of 73 items</div>
+        <div id="atlas-count" class="eco-mono eco-tabular eco-muted-label">76 of 76 items</div>
       </div>
 
       <div class="eco-atlas-filters">
         <div class="eco-atlas-search-col">
           <label for="atlas-search" class="visually-hidden">Search Tools, Crates, Apps, and Schemas</label>
           <input id="atlas-search" name="atlas-search" type="search" autocomplete="off" spellcheck="false"
-            placeholder="Search 73 tools, crates, apps, schemas, or CLI commands (press /)…" class="eco-input eco-w-full" />
+            placeholder="Search 76 tools, crates, apps, schemas, or CLI commands (press /)…" class="eco-input eco-w-full" />
         </div>
         <div>
           <label for="atlas-repo" class="visually-hidden">Filter by Repository</label>
           <select id="atlas-repo" name="atlas-repo" class="eco-select eco-w-full">
-            <option value="all">All 7 Pillars (73)</option>
+            <option value="all">All 7 Pillars (76)</option>
             <option value="aural">AURAL · Layer 1 SQLite</option>
             <option value="pocket">pocket · Layer 2 Toolkit</option>
             <option value="pocket-apps">pocket-apps &amp; Clasp · L3/L4</option>
@@ -449,21 +449,21 @@ download the printable
               <td class="eco-text-emerald" translate="no"><strong>AURAL</strong></td>
               <td>Half-open integer frames <code>[start_frame, end_frame)</code> pinned to file SHA-256</td>
               <td>Read-only 5-band FFT, BS.1770-4 LUFS, split-register CQT jazz chroma, grid stability, overlap flams &amp; Chalk clocks</td>
-              <td>SQLite (<code>.aural</code>), <strong>35+ providers</strong>, <code>aural_contrast</code>, <code>aural-lens</code> v0.2</td>
+              <td>SQLite (<code>.aural</code>), <strong>40+ providers</strong>, <code>aural_contrast</code>, <code>aural-lens</code> v0.2</td>
               <td class="eco-mono">AGPL-3.0 + Apache-2.0</td>
             </tr>
             <tr>
               <td class="eco-text-orange" translate="no"><strong>pocket</strong></td>
               <td>Explicit multi-clock: frames, seconds, rational <code>arrangement_qn {n,d}</code>, onset/pulse/bar_one</td>
-              <td>Zero implicit DSP; <strong>Chalk</strong> multi-stem VQT/ONNX transcription; 4-gate ALS &amp; render delivery checks; DOUBLE Rhodes WAV</td>
-              <td>Python, CLI, <code>pocket-mcp</code> (<strong>222 tools</strong> / 162 caps), <code>pocket clasp</code>, Live 12 &amp; Serato</td>
+              <td>Zero implicit DSP; <strong>Chalk</strong> multi-stem VQT/ONNX transcription; 4-gate ALS, 5-axis render &amp; delivery checks; DOUBLE Rhodes WAV</td>
+              <td>Python, CLI, <code>pocket-mcp</code> (<strong>236 tools</strong> / 176 caps), <code>pocket clasp</code>, Live 12 &amp; Serato</td>
               <td class="eco-mono">AGPL-3.0 + Apache-2.0 (your music exempt)</td>
             </tr>
             <tr>
               <td class="eco-text-sky" translate="no"><strong>pocket-apps</strong></td>
               <td>Zoomable multi-lane integer frames &amp; rational QN sequencers in 2D canvas workbenches</td>
               <td>HTTP <code>206</code> synced A/B Web Audio decks, real-time FFT overlays &amp; 16 choke-group pads</td>
-              <td>6 zero-build ES Module studio workbenches over <code>127.0.0.1</code> <code>pocket clasp</code></td>
+              <td>8 zero-build ES Module studio workbenches over <code>127.0.0.1</code> <code>pocket clasp</code></td>
               <td class="eco-mono">MIT (loopback boundary only)</td>
             </tr>
             <tr>

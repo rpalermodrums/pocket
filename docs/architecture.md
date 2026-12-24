@@ -176,10 +176,11 @@ synthesis, DSP and music-theory suites across open, zero-coupling file seams
 (Standard MIDI, MIDI 2.0, MPE, MusicXML 4.0, ABC notation, rational-time chord
 progressions, PCM WAV stems, `.sfz` v2 kits and `.aural` SQLite editions):
 
-- **[Pocket-Apps](ecosystem-companions.md#pocket-apps-six-focused-browser-workbenches-over-clasp):**
-  Six focused zero-build browser micro-applications (`aural-lens`,
-  `harmony-bench`, `stem-bench`, `pad-kit`, `explorer` and `audio-check`)
-  mounted on `127.0.0.1` via `pocket clasp --apps-dir` (`MIT`).
+- **[Pocket-Apps](ecosystem-companions.md#pocket-apps-eight-focused-browser-workbenches-over-clasp):**
+  Eight focused zero-build browser micro-applications (`aural-lens`,
+  `harmony-bench`, `jazz-ear`, `stem-bench`, `pad-kit`, `set-audit`, `explorer`
+  and `audio-check`) mounted on `127.0.0.1` via `pocket clasp --apps-dir`
+  (`MIT`).
 - **[Amadeus](ecosystem-companions.md#amadeus-algebraic-music-theory-and-four-century-score-engine):**
   Exact `SL₂(ℤ)` algebraic pitch, harmony, counterpoint, xenharmonics and
   four-century score intelligence across Rust, WebAssembly, Python and DAW
