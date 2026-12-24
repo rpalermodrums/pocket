@@ -10,7 +10,7 @@
 
 For an interactive, zoomable signal schematic across all seven repositories —
 complete with drill-down sub-charts, playable Web Audio labs and a searchable
-73-component atlas — open the **[Ecosystem & interactive map](ecosystem.md)**
+76-component atlas — open the **[Ecosystem & interactive map](ecosystem.md)**
 or download the
 **[8-sheet Landscape Architecture Atlas PDF](../assets/musical-ecosystem-architecture-atlas.pdf)**.
 
@@ -47,15 +47,15 @@ entangling any other tool.
 
 | Pillar | Layer / role | Core coordinates & model | Primary surfaces | License |
 |---|---|---|---|---|
-| **[AURAL](aural.md)** | Layer 1 portable recording evidence backbone (`pocket.aural/v1`) | Complete-file SHA-256 identity, half-open integer `[start_frame, end_frame)` intervals and four separated evidence kinds (`measurement`, `hypothesis`, `authored`, `listener`) | Portable `.aural` SQLite editions and 35+ query, enrichment, score, diff and handoff providers | AGPL-3.0-only + Apache-2.0 |
-| **Pocket** | Layer 2 composable toolkit for recordings, [Chalk](chalk.md) transcription, MIDI, Ableton Live 12 and crates | Explicit multi-clock conversions (`frames`, `seconds`, rational `arrangement_qn`, onset/pulse/bar one) over immutable artifact stores | Python, `pocket` CLI, `pocket-mcp` (222 MCP registrations across 162 capabilities) and `pocket clasp` | AGPL-3.0-only + Apache-2.0 *(your music is exempt)* |
-| **[Clasp](clasp.md) & Pocket-Apps** | Layer 3 loopback gateway (`127.0.0.1`) + Layer 4 zero-build browser workbenches | Draft 2020-12 strict JSON validation, workspace path guards, CSRF/CSP protection and HTTP `206` byte-range audio streaming | `pocket clasp --apps-dir` mounting 6 vanilla ES-module workbenches (`aural-lens`, `harmony-bench`, `stem-bench`, `pad-kit`, `explorer`, `audio-check`) | Clasp: AGPL-3.0 · Pocket-Apps: MIT |
+| **[AURAL](aural.md)** | Layer 1 portable recording evidence backbone (`pocket.aural/v1`) | Complete-file SHA-256 identity, half-open integer `[start_frame, end_frame)` intervals and four separated evidence kinds (`measurement`, `hypothesis`, `authored`, `listener`) | Portable `.aural` SQLite editions and 40+ query, zoom-out, drift-warp, enrichment, score, diff and handoff providers | AGPL-3.0-only + Apache-2.0 |
+| **Pocket** | Layer 2 composable toolkit for recordings, [Chalk](chalk.md) transcription, MIDI, Ableton Live 12 and crates | Explicit multi-clock conversions (`frames`, `seconds`, rational `arrangement_qn`, onset/pulse/bar one) over immutable artifact stores | Python, `pocket` CLI, `pocket-mcp` (236 MCP registrations across 176 capabilities) and `pocket clasp` | AGPL-3.0-only + Apache-2.0 *(your music is exempt)* |
+| **[Clasp](clasp.md) & Pocket-Apps** | Layer 3 loopback gateway (`127.0.0.1`) + Layer 4 zero-build browser workbenches | Draft 2020-12 strict JSON validation, workspace path guards, CSRF/CSP protection and HTTP `206` byte-range audio streaming | `pocket clasp --apps-dir` mounting 8 vanilla ES-module workbenches (`aural-lens`, `harmony-bench`, `jazz-ear`, `stem-bench`, `pad-kit`, `set-audit`, `explorer`, `audio-check`) | Clasp: AGPL-3.0 · Pocket-Apps: MIT |
 | **Amadeus (`v1.0.0`)** | Algebraic music theory, four-century corpus, xenharmonics, score I/O, ML and DAW MIDI-FX | 4-byte `SL₂(ℤ)` `(fifths, octaves)` spelled pitch lattice, `i128` rational time, `5..128`-EDO MOS/CPS tunings and hierarchical `Score` v2 DOM | 16 Rust crates, CLI, `amadeus_py` (`PyO3`), `@amadeus-music/sdk` (WASM/TS), 6-bus `AudioWorklet`, 60 fps CLAP/VST3 + MTS-ESP and 10 `amadeus-mcp` tools | MIT OR Apache-2.0 |
 | **Barry (`v1.0.0`)** | Formalized Barry Harris sixth-diminished & `Q₄` harmonic superset and live improvisation studios | `SL₂(ℤ)` + 48-vertex `Q₄` diminished hypercube, Bipolar `{-1, 0, +1}⁴` Monk borrows, Scales of Chords and rhythmic-parity bebop grammar | 12 Rust crates (`barry` → `amadeus`), CLI, `barry_py`, `@barry-music/sdk`, 16 offline-PWA studios (incl. WebRTC MIDI 2.0 Jam Room), `@barry-jazz/strudel`, CLAP/VST3, Tauri v2 and 10 `barry-mcp` tools | MIT OR Apache-2.0 |
 | **Kiln (`v0.5.0`)** | Zero-sample physical, waveguide, modal and formant sound-design lab and patch optimizer | 48 kHz physical exciters/resonators, normalized `PatchSpec [0, 1]ᴰ` unit vectors and Multi-Resolution STFT acoustic evaluation | 11 synthesis engines, `kiln` CLI, CMA-ES `kiln match`, Vital 1.5.5 ↔ Serum 2 translator, `.sfz` v2 sample baker, native Rust `KilnSynth.clap/.vst3`, `<3 ms` `AudioWorklet` and `kiln-mcp` | MIT *(optional VST host isolated)* |
 | **DSP-Lab (Waves 1–7)** | Twin C++20 & Rust real-time audio engine, offline Kaiser/phase-vocoder kernels and DAW qualification fixtures | Dual-clock `hardware_frames` + integer rational `arrangement_milli_qn` transport, wait-free SPSC rings and `< 1e-7` C++20/Rust sample parity | Zero-allocation MPE `PolySynth`, 8×8 FDN stereo FX, 16-zone choke sampler, CoreAudio/`cpal`/JUCE 8/CLAP/VST3, 28-bit Kaiser sinc & phase vocoder, BS.1770-4 AURAL kernels and Gates `E3`–`E9` | Clean-room zero-dep cores |
 
-## Pocket-Apps: six focused browser workbenches over Clasp
+## Pocket-Apps: eight focused browser workbenches over Clasp
 
 **[Pocket-Apps](https://github.com/rpalermodrums/pocket-apps)** (`MIT`) is the
 reference Layer-4 micro-application suite for [Clasp](clasp.md). Every app uses
@@ -75,6 +75,9 @@ pocket clasp --workspace ./my-music --apps-dir ../pocket-apps/apps --open
   Pocket's four deterministic profiles (`no_addition`, `shell_3_7`,
   `drop2_closed`, `rootless_type_a_b`), keeping `winner_selected: false` until
   you audition reference renders and record an attributed human listening report.
+- **`jazz-ear`:** Eight-module progressive jazz ear-training studio with SM-2
+  spaced-repetition review, 40-skill functional and sixth-diminished drill
+  catalog, Grand Staff SVG notation and Clasp reference synthesis audition.
 - **`stem-bench` (`v0.2`):** Frame-accurate synchronized A/B Web Audio audition
   deck with live Mid/Side and Butterworth EQ curve overlays, FFT spectrum
   comparison, `libsoxr_28bit/v1` resampling, quantized pre-roll `librubberband`
@@ -83,6 +86,10 @@ pocket clasp --workspace ./my-music --apps-dir ../pocket-apps/apps --open
   with deterministic `audio_hypotheses` transient proposals, choke groups,
   16th-note and triplet step sequencing with MPC/hard swing, immutable revision
   history and playable SMF + WAV kit export (`playable_export`).
+- **`set-audit` (`v0.2`):** Five-axis post-render DJ set triage and seam
+  workbench (`set_render_audit` + `check_seam_energy`) with rhythm-profile-aware
+  16-step kick/hat phase polar views, Beat-1 clap parity, synced seam-window
+  Clasp audition and reviewable `phase_trim_ms` / `beat_shift` JSON export.
 - **`explorer`:** Live schema-driven runner for every registered Pocket provider
   discovered from `GET /clasp/v1/capabilities`.
 - **`audio-check`:** Minimal ~50-line MIT starter showing community developers

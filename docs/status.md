@@ -22,7 +22,14 @@ project.
 **AURAL evidence backbone (no DAW needed).** Portable `.aural` SQLite editions
 (`pocket.aural/v1`) store whole-recording signal bands, ITU-R BS.1770-4
 loudness, drum/onset grids, tempo-fold and phrase grid-stability checks
-(`analyze_grid_stability`), groove feel, split-register chord hypotheses and
+(`analyze_grid_stability`), rolling phase-continuity scans, cue downbeat
+zoom-out and multi-meter (`16`/`14`/`12`-step) phrase-grid certification
+(`scan_grid_phase_continuity`, `resolve_cue_downbeat_zoom_out`,
+`certify_recording_phrase_grid`), 48-bin phase-histogram BPM, kick/clap grid
+lock and segmented analog/vinyl drift-tracked warp markers
+(`estimate_phase_histogram_bpm`, `lock_kick_and_clap_grid`,
+`compute_drift_tracked_warps`), groove feel, split-register chord hypotheses,
+multi-scale tonal context zoom-out (`resolve_tonal_context_zoom_out`) and
 integer semitone pitch-shift rankings (`recommend_harmonic_pitch_shift`),
 bar-by-bar sibling edition comparisons, authored polyphonic scores (with MIDI,
 ABC and MusicXML 4.0 export), timed lyrics/annotations, multi-source
@@ -84,8 +91,10 @@ is implemented vs. natively qualified on your environment.
 `audit_crate_candidates` byte-SHA hygiene checks),
 [Weave](weave.md), [Whisker](whisker.md), the local [workspace](workspace.md),
 the [offline Live set builder and audition review](set-builder.md)
-(`set_build_als`, `set_audition_plan`, `set_audition_review`,
-`verify_render_delivery`) and experimental
+(`set_build_als`, `build_portal_speed_invariant_warps`,
+`measure_perceptual_slot_loudness`, `check_seam_energy`, `set_audition_plan`,
+`set_audition_review`, `audit_complex_set_execution`, `set_render_audit`,
+`verify_render_delivery`, `set_export_deliverables`) and experimental
 [Shuttle](shuttle.md) support crate planning, DJ-set construction and live
 selection, alongside optional [recording acquisition](acquisition.md),
 [Spotify](spotify-bridge.md) and [music embeddings](music-embeddings.md)
