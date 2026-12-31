@@ -137,7 +137,7 @@ def test_build_audition_lab_url_stations_modes_and_validation() -> None:
         station="c",
         transition="T03",
     )
-    assert url.startswith("http://127.0.0.1:43210/apps/audition-lab/?")
+    assert url.startswith("http://127.0.0.1:43210/apps/set-audit/?")
     assert "audition_plan=audition%2Faudition_plan.json" in url
     assert "station=C" in url
     assert "mode=abx" in url

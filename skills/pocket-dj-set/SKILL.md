@@ -47,7 +47,7 @@ Pocket measures; the music maker decides. These habits keep a set clean and keep
 Before a creative reharmonization or transition experiment goes into a build, render two to four labelled options as separate files (stations `A`-`D`) and let the music maker choose.
 
 1. Write each option to its own fresh directory; keep an unmodified baseline as one station.
-2. Build a link per station with `build_audition_lab_url(origin, audition_plan, station="A", mode="abx")`. Use `mode="abx"` for a blind compare and `mode="ab"` when the music maker wants to know which option is which. The link needs an audition app mounted in the running Studio session (check `apps` in `~/.pocket/studio.json`); if none is, fall back to `set-audit`.
+2. Build a link per station with `build_audition_lab_url(origin, audition_plan, station="A", mode="abx")`. Use `mode="abx"` for a blind compare and `mode="ab"` when the music maker wants to know which option is which. The link opens the A/B/C/D Audition Lab inside the `set-audit` app, which must be mounted in the running Studio session (check `apps` in `~/.pocket/studio.json`).
 3. Capture the decision as a structured listener record: the chosen station, a short reason, the exact audition plan identity, and who decided. Record it with `basis: "listener"`, kept separate from your measurements and hypotheses.
 4. Only then rebuild. A tie or "none of these" is a valid answer; offer a new round rather than picking for them.
 

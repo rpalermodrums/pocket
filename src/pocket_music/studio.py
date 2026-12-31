@@ -172,7 +172,7 @@ def build_studio_deep_link(
 
 AUDITION_STATIONS = ("A", "B", "C", "D")
 AUDITION_MODES = ("abx", "ab")
-AUDITION_LAB_APP_ID = "audition-lab"
+AUDITION_LAB_APP_ID = "set-audit"
 
 
 def build_audition_lab_url(
