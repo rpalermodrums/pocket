@@ -131,13 +131,25 @@ def _lufs(x: np.ndarray, fs: int) -> float:
     return -0.691 + 10.0 * math.log10(float(np.mean(keep)))
 
 
-def _true_peak_env(x: np.ndarray) -> np.ndarray:
-    """Per-sample 4x-oversampled peak magnitude over [n, n+1), max across channels."""
-    up = resample_poly(x, 4, 1, axis=0)
-    mag = np.max(np.abs(up), axis=1)
+def _true_peak_env(x: np.ndarray, chunk_frames: int = 2_160_000, pad: int = 512) -> np.ndarray:
+    """Per-sample 4x-oversampled peak magnitude over [n, n+1), max across channels (chunked for low RAM on full sets)."""
     n = x.shape[0]
-    mag = mag[: 4 * n]
-    return np.max(mag.reshape(n, 4), axis=1)
+    if n <= chunk_frames:
+        up = resample_poly(x, 4, 1, axis=0)
+        mag = np.max(np.abs(up), axis=1)[: 4 * n]
+        return np.max(mag.reshape(n, 4), axis=1)
+    env = np.empty(n, dtype=np.float64)
+    for i0 in range(0, n, chunk_frames):
+        i1 = min(n, i0 + chunk_frames)
+        p0 = max(0, i0 - pad)
+        p1 = min(n, i1 + pad)
+        seg = x[p0:p1]
+        up = resample_poly(seg, 4, 1, axis=0)
+        mag = np.max(np.abs(up), axis=1)[: 4 * len(seg)]
+        pk = np.max(mag.reshape(len(seg), 4), axis=1)
+        s0 = i0 - p0
+        env[i0:i1] = pk[s0 : s0 + (i1 - i0)]
+    return env
 
 
 def _db(v: float) -> float:
