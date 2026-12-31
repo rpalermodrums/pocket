@@ -14,16 +14,21 @@ from pathlib import Path
 import numpy as np
 import pytest
 import soundfile as sf
+from scipy.signal import butter, sosfiltfilt
 
 from pocket_music.aural_build import aural_build
 from pocket_music.errors import PocketError
 from pocket_music.set_build_als import set_build_als
 from pocket_music.stem_isolation import (
     EXTRACT_SCHEMA,
+    FISSION_SCHEMA,
     INSPECT_SCHEMA,
+    SCULPT_SCHEMA,
     SEPARATION_SCHEMA,
     stem_extract_eq,
     stem_model_inspect,
+    stem_sculpt_windows,
+    stem_separate_fission,
     stem_separate_sam,
 )
 
@@ -850,3 +855,521 @@ def test_stem_sam_runner_auto_preserves_metal_sigtrap_when_cpu_fallback_exits_no
     cpu_payload = json.loads(resp_cpu.read_text(encoding="utf-8"))
     assert cpu_payload["failure_kind"] == "preflight_error"
     assert "cpu array eval failed" in cpu_payload["error"]
+
+
+def _write_fake_fission_multistem_runner(path: Path) -> Path:
+    """Offline stdlib-only runner mimicking stem_fission_v1 multi-stem and target/residual modes."""
+    path.write_text(
+        "import json, sys, wave\n"
+        "from pathlib import Path\n"
+        "req = json.loads(Path(sys.argv[1]).read_text())\n"
+        "mode = req['mode']\n"
+        "if mode in ('inspect', 'preflight'):\n"
+        "    out = {'status': 'ok', 'backend': 'stem_fission_fake', 'device_used': 'cpu', 'profile': {'backend': 'stem_fission_fake', 'device_used': 'cpu'}}\n"
+        "elif mode == 'separate_multistem':\n"
+        "    with wave.open(req['input_wav_path'], 'rb') as wf:\n"
+        "        nch, sw, sr, nf = wf.getnchannels(), wf.getsampwidth(), wf.getframerate(), wf.getnframes()\n"
+        "        raw = wf.readframes(nf)\n"
+        "    step = nch * sw\n"
+        "    # Exact 4-way split whose sample sum == input (zeros on drums/bass, mid->vocals, side->other)\n"
+        "    bufs = {k: bytearray() for k in ('vocals', 'drums', 'bass', 'other')}\n"
+        "    zero_s = (0).to_bytes(sw, 'little', signed=True)\n"
+        "    for i in range(0, len(raw), step):\n"
+        "        l = int.from_bytes(raw[i:i+sw], 'little', signed=True)\n"
+        "        r = int.from_bytes(raw[i+sw:i+2*sw], 'little', signed=True)\n"
+        "        m = (l + r) // 2\n"
+        "        s_l = l - m\n"
+        "        s_r = r - m\n"
+        "        bufs['vocals'] += m.to_bytes(sw, 'little', signed=True) * 2\n"
+        "        bufs['other'] += s_l.to_bytes(sw, 'little', signed=True) + s_r.to_bytes(sw, 'little', signed=True)\n"
+        "        bufs['drums'] += zero_s * 2\n"
+        "        bufs['bass'] += zero_s * 2\n"
+        "    out_dir = Path(req['output_stems_dir'])\n"
+        "    out_dir.mkdir(parents=True, exist_ok=True)\n"
+        "    stems_req = req.get('stems') or ['vocals', 'drums', 'bass', 'other']\n"
+        "    emitted = {}\n"
+        "    for k in stems_req:\n"
+        "        p = out_dir / f'{k}.wav'\n"
+        "        with wave.open(str(p), 'wb') as wf:\n"
+        "            wf.setnchannels(2); wf.setsampwidth(sw); wf.setframerate(sr); wf.writeframes(bufs[k])\n"
+        "        emitted[k] = str(p)\n"
+        "    out = {'status': 'ok', 'backend': 'stem_fission_fake', 'device_used': 'cpu', 'dtype_used': 'float32', 'model_name': req.get('model_name', 'v1-Small'), 'quality': req.get('quality') or 'medium', 'stems': emitted, 'output_sample_rate': sr}\n"
+        "else:\n"
+        "    out = {'status': 'error', 'error': f'unsupported mode {mode}'}\n"
+        "Path(sys.argv[2]).write_text(json.dumps(out))\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_stem_fission_v1_inspect_and_separate_refuse_cleanly_when_missing(tmp_path: Path):
+    src = tmp_path / "mix.wav"
+    _write_synthetic_mix(src, dur_sec=1.5)
+    ckpt = tmp_path / "fission_weights"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text("{}", encoding="utf-8")
+
+    insp = stem_model_inspect(
+        executable_path=sys.executable,
+        checkpoint_path=str(ckpt),
+        adapter="stem_fission_v1",
+    )
+    assert insp["schema"] == INSPECT_SCHEMA
+    assert insp["adapter"] == "stem_fission_v1"
+    assert insp["available"] is False
+    assert insp["status"] == "requires_optional_setup"
+    assert "stem_fission" in insp["error"]
+
+    out_dir = tmp_path / "fission_refused"
+    refusal = stem_separate_fission(
+        source_path=str(src),
+        output_dir=str(out_dir),
+        executable_path=sys.executable,
+        checkpoint_path=str(ckpt),
+        model_name="v1-Small",
+    )
+    assert refusal["schema"] == FISSION_SCHEMA
+    assert refusal["kind"] == "capability_refusal"
+    assert refusal["available"] is False
+    assert refusal["status"] == "requires_optional_setup"
+    assert not out_dir.exists()
+
+
+def test_stem_separate_fission_validation_and_multistem_audit(tmp_path: Path):
+    src = tmp_path / "mix.wav"
+    _write_synthetic_mix(src, dur_sec=1.5)
+    ckpt = tmp_path / "fission_weights"
+    ckpt.mkdir()
+    (ckpt / "v1-small.pt").write_bytes(b"synthetic-weights")
+    runner = _write_fake_fission_multistem_runner(tmp_path / "fake_fission_runner.py")
+
+    with pytest.raises(PocketError, match="Unsupported model_name"):
+        stem_separate_fission(
+            source_path=str(src),
+            output_dir=str(tmp_path / "bad_model"),
+            executable_path=sys.executable,
+            checkpoint_path=str(ckpt),
+            model_name="v99-Unknown",
+            custom_runner_path=str(runner),
+        )
+    with pytest.raises(PocketError, match="Unsupported stem"):
+        stem_separate_fission(
+            source_path=str(src),
+            output_dir=str(tmp_path / "bad_stem"),
+            executable_path=sys.executable,
+            checkpoint_path=str(ckpt),
+            model_name="dereverb-v1-Large",
+            stems=["drums"],
+            custom_runner_path=str(runner),
+        )
+
+    out_dir = tmp_path / "fission_ok"
+    res = stem_separate_fission(
+        source_path=str(src),
+        output_dir=str(out_dir),
+        executable_path=sys.executable,
+        checkpoint_path=str(ckpt),
+        model_name="v1-Small",
+        custom_runner_path=str(runner),
+    )
+    assert res["schema"] == FISSION_SCHEMA
+    assert res["available"] is True
+    assert res["status"] == "ok"
+    assert sorted(res["outputs"].keys()) == ["bass", "drums", "other", "vocals"]
+    assert res["leakage_audit"]["zero_lag_correlation"] > 0.999
+    assert res["leakage_audit"]["reconstruction_rms_error"] < 1e-4
+    assert (out_dir / "separation_manifest.json").is_file()
+
+
+def test_chalk_separate_fission_mode_single_pass_and_refusal(tmp_path: Path):
+    from pocket_music.chalk_separation import chalk_separate
+
+    src = tmp_path / "mix.wav"
+    _write_synthetic_mix(src, dur_sec=1.5)
+    ckpt = tmp_path / "fission_weights"
+    ckpt.mkdir()
+    (ckpt / "v1-small.pt").write_bytes(b"synthetic-weights")
+
+    ref_dir = tmp_path / "chalk_fission_refused"
+    ref = chalk_separate(
+        source_path=str(src),
+        output_dir=str(ref_dir),
+        mode="fission",
+        executable_path=sys.executable,
+        checkpoint_path=str(ckpt),
+    )
+    assert ref["available"] is False
+    assert ref["kind"] == "capability_refusal"
+    assert not ref_dir.exists()
+
+    runner = _write_fake_fission_multistem_runner(tmp_path / "fake_fission_runner.py")
+    ok_dir = tmp_path / "chalk_fission_ok"
+    res = chalk_separate(
+        source_path=str(src),
+        output_dir=str(ok_dir),
+        mode="fission",
+        executable_path=sys.executable,
+        checkpoint_path=str(ckpt),
+        custom_runner_path=str(runner),
+        gate_hallucinations=False,
+    )
+    assert res["available"] is True
+    assert res["mode"] == "fission"
+    assert res["strategy"] == "single_pass"
+    assert {s["id"] for s in res["stems"]} == {"vocals", "drums", "bass", "other"}
+    assert Path(res["stems_manifest_path"]).is_file()
+
+
+# ---------------------------------------------------------------------------
+# Chunked overlap-add (Stem Fission runner) and phrase/sub-band sculpting
+# ---------------------------------------------------------------------------
+
+
+def _load_fission_runner():
+    import importlib
+
+    return importlib.import_module("pocket_music.stem_fission_runner")
+
+
+def test_overlap_add_separate_is_seamless_and_preserves_exact_length():
+    runner = _load_fission_runner()
+    rate = 1000
+    rng = np.random.default_rng(7)
+    audio = rng.standard_normal((2, 23_456)).astype(np.float32)
+
+    def split(piece):  # position-wise (hence perfectly consistent) two-way split
+        return {"half": piece * 0.5, "rest": piece * 0.5}
+
+    stems, info = runner.overlap_add_separate(
+        audio, rate, split, chunk_seconds=6.0, overlap_seconds=1.5
+    )
+    assert info["enabled"] is True
+    assert info["chunks"] > 3
+    assert info["frames"] == audio.shape[1]
+    for name in ("half", "rest"):
+        assert stems[name].shape == audio.shape
+        assert np.max(np.abs(stems[name] - audio.astype(np.float64) * 0.5)) < 1e-6
+    # Reconstruction across every seam: stems still sum to the input.
+    assert np.max(np.abs(stems["half"] + stems["rest"] - audio)) < 1e-6
+
+
+def test_overlap_add_separate_short_clip_takes_single_pass_and_pads_length_drift():
+    runner = _load_fission_runner()
+    calls = []
+
+    def drifting(piece):
+        calls.append(piece.shape)
+        return {"a": piece[:, :-3]}  # model returns 3 frames short
+
+    audio = np.ones((1, 2000), dtype=np.float32)
+    stems, info = runner.overlap_add_separate(audio, 1000, drifting, chunk_seconds=30.0)
+    assert info["enabled"] is False and info["chunks"] == 1
+    assert calls == [(1, 2000)]
+    assert stems["a"].shape == (1, 2000)
+
+    _, disabled = runner.overlap_add_separate(audio, 100, lambda p: {"a": p}, chunk_seconds=None)
+    assert disabled["enabled"] is False
+
+
+def test_overlap_add_separate_crossfade_weights_are_complementary_and_validated():
+    runner = _load_fission_runner()
+    audio = np.ones((1, 10_000), dtype=np.float32)
+    # Constant input + identity "separator": any weight error would show as a ripple.
+    stems, info = runner.overlap_add_separate(
+        audio, 1000, lambda p: {"x": p}, chunk_seconds=4.0, overlap_seconds=1.0
+    )
+    assert info["crossfade"].startswith("raised_cosine")
+    assert np.max(np.abs(stems["x"] - 1.0)) < 1e-12
+    for chunk, overlap in ((2.0, 0.5), (8.0, 4.0), (8.0, 0.01), (float("nan"), 1.0)):
+        with pytest.raises(ValueError):
+            runner.overlap_add_separate(audio, 1000, lambda p: {"x": p}, chunk_seconds=chunk, overlap_seconds=overlap)
+
+
+def test_stem_separate_fission_validates_chunking_and_reports_it(tmp_path: Path):
+    src = tmp_path / "mix.wav"
+    _write_synthetic_mix(src, dur_sec=1.5)
+    ckpt = tmp_path / "fission_weights"
+    ckpt.mkdir()
+    (ckpt / "v1-small.pt").write_bytes(b"synthetic-weights")
+    runner = _write_fake_fission_multistem_runner(tmp_path / "fake_fission_runner.py")
+    common = {
+        "source_path": str(src),
+        "executable_path": sys.executable,
+        "checkpoint_path": str(ckpt),
+        "custom_runner_path": str(runner),
+    }
+    with pytest.raises(PocketError, match="chunk_seconds"):
+        stem_separate_fission(output_dir=str(tmp_path / "c1"), chunk_seconds=1.0, **common)
+    with pytest.raises(PocketError, match="overlap_seconds"):
+        stem_separate_fission(output_dir=str(tmp_path / "c2"), chunk_seconds=10.0, overlap_seconds=9.0, **common)
+    ok = stem_separate_fission(output_dir=str(tmp_path / "c3"), chunk_seconds=10.0, overlap_seconds=1.0, **common)
+    assert ok["chunking"]["enabled"] is False
+    assert ok["chunking"]["chunk_seconds"] == 10.0
+    assert ok["chunking"]["overlap_seconds"] == 1.0
+
+
+def test_isolated_runner_sets_mps_fallback_without_overriding_caller(tmp_path: Path, monkeypatch):
+    from pocket_music.stem_isolation import _run_isolated_subprocess
+
+    probe = tmp_path / "env_probe.py"
+    probe.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "Path(sys.argv[2]).write_text(json.dumps({'status': 'ok', 'fallback': os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK')}))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("PYTORCH_ENABLE_MPS_FALLBACK", raising=False)
+    assert _run_isolated_subprocess(Path(sys.executable), probe, {})["fallback"] == "1"
+    monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", "0")
+    assert _run_isolated_subprocess(Path(sys.executable), probe, {})["fallback"] == "0"
+
+
+def _write_vocal_in_hats_stem(stem: Path, mix: Path, sr: int = 48000, dur_sec: float = 4.0) -> None:
+    """Stem = >6 kHz 'hats' always on + 700 Hz 'vocal chop' bursts; mix adds a 60 Hz bass."""
+    n = int(sr * dur_sec)
+    t = np.arange(n, dtype=np.float64) / sr
+    hats = 0.15 * np.sin(2 * np.pi * 9000.0 * t)
+    chop = 0.2 * np.sin(2 * np.pi * 700.0 * t) * ((t > 1.0) & (t < 3.0))
+    body = hats + chop
+    sf.write(str(stem), np.column_stack([body, body]), sr, subtype="PCM_24")
+    bass = 0.25 * np.sin(2 * np.pi * 60.0 * t)
+    full = body + bass
+    sf.write(str(mix), np.column_stack([full, full]), sr, subtype="PCM_24")
+
+
+def test_stem_sculpt_windows_gates_low_band_only_and_leaves_outside_bit_identical(tmp_path: Path):
+    stem, mix = tmp_path / "hats.wav", tmp_path / "mix.wav"
+    _write_vocal_in_hats_stem(stem, mix)
+    out = tmp_path / "sculpted.wav"
+    receipt = stem_sculpt_windows(
+        source_path=str(mix),
+        stem_path=str(stem),
+        output_path=str(out),
+        windows=[{"start_sec": 1.5, "end_sec": 2.5, "attenuation": 1.0, "fade_sec": 0.05}],
+        band_hz=(0.0, 3200.0),
+    )
+    assert receipt["schema"] == SCULPT_SCHEMA == "pocket.stem-sculpt/v1"
+    assert receipt["outside_window_max_abs_diff"] == 0.0
+    assert receipt["window_rms_delta_db"] < -3.0
+    assert len(receipt["receipt_sha256"]) == 64
+
+    sr = 48000
+    before, _ = sf.read(str(stem), dtype="float64", always_2d=True)
+    after, _ = sf.read(str(out), dtype="float64", always_2d=True)
+    assert after.shape == before.shape
+    # Bit-identical outside the window, including the un-sculpted chop at 1.0-1.5 s and 2.5-3.0 s.
+    outside = np.ones(len(before), dtype=bool)
+    outside[int(1.5 * sr): int(2.5 * sr)] = False
+    assert np.array_equal(after[outside], before[outside])
+    # Inside the plateau the <3.2 kHz chop is gone but the 9 kHz hat keeps its exact phase.
+    mid = slice(int(1.7 * sr), int(2.3 * sr))
+    spec_b = np.abs(np.fft.rfft(before[mid, 0]))
+    spec_a = np.abs(np.fft.rfft(after[mid, 0]))
+    freqs = np.fft.rfftfreq(len(before[mid, 0]), 1 / sr)
+    low, hat = np.argmin(np.abs(freqs - 700.0)), np.argmin(np.abs(freqs - 9000.0))
+    assert spec_a[low] < 0.02 * spec_b[low]
+    assert spec_a[hat] == pytest.approx(spec_b[hat], rel=0.02)
+    hat_before = sosfiltfilt(butter(4, 6000.0, btype="highpass", fs=sr, output="sos"), before[mid, 0])
+    hat_after = sosfiltfilt(butter(4, 6000.0, btype="highpass", fs=sr, output="sos"), after[mid, 0])
+    assert np.max(np.abs(hat_after - hat_before)) < 0.01
+
+    win = receipt["continuity"]["windows"][0]
+    assert win["edge_residual_abs"] == {"start": 0.0, "end": 0.0}
+    assert int(1.5 * sr) < win["modified_start_frame"] < int(1.6 * sr)
+    assert int(2.4 * sr) < win["modified_end_frame"] < int(2.5 * sr)
+    assert win["band_rms_after_db"] < win["band_rms_before_db"] - 10.0
+    assert receipt["modified_frame_span"]["start_frame"] == win["modified_start_frame"]
+
+
+def test_stem_sculpt_windows_full_band_beats_gain_and_dub_throw(tmp_path: Path):
+    stem, mix = tmp_path / "stem.wav", tmp_path / "mix.wav"
+    _write_vocal_in_hats_stem(stem, mix)
+    out = tmp_path / "out.wav"
+    sr = 48000
+    # 120 BPM: one beat = 0.5 s. Beats 2..4 starting at source offset 0.5 s => 1.5 s .. 2.5 s.
+    receipt = stem_sculpt_windows(
+        source_path=str(mix),
+        stem_path=str(stem),
+        output_path=str(out),
+        windows=[{"start_beat": 2.0, "end_beat": 4.0, "attenuation": 0.5, "fade_sec": 0.02}],
+        bpm=120.0,
+        source_start_sec=0.5,
+        compensatory_gain_db=3.0,
+        dub_throws=[{"capture_start_sec": 1.2, "capture_end_sec": 1.4, "delay_sec": 0.75,
+                     "feedback": 0.5, "wet_gain": 0.5, "bandpass_hz": [300.0, 2000.0]}],
+    )
+    win = receipt["parameters"]["windows"][0]
+    assert (win["mapping"], win["start_frame"], win["end_frame"]) == ("beats", int(1.5 * sr), int(2.5 * sr))
+    throw = receipt["parameters"]["dub_throws"][0]
+    assert throw["repeats"] >= 3
+    assert throw["landing_spans"][0]["start_frame"] == round(1.2 * sr) + round(0.75 * sr)
+    # Dub repeats land outside the sculpt window yet inside declared modified regions.
+    assert receipt["outside_window_max_abs_diff"] == 0.0
+    before, _ = sf.read(str(stem), dtype="float64", always_2d=True)
+    after, _ = sf.read(str(out), dtype="float64", always_2d=True)
+    landing = throw["landing_spans"][0]
+    assert np.max(np.abs(after[landing["start_frame"]:landing["end_frame"]] - before[landing["start_frame"]:landing["end_frame"]])) > 0.001
+    # Frames before the capture (and before the first window) are untouched.
+    assert np.array_equal(after[: int(1.2 * sr)], before[: int(1.2 * sr)])
+
+
+def test_stem_sculpt_windows_validation_and_fresh_output_contract(tmp_path: Path):
+    stem, mix = tmp_path / "stem.wav", tmp_path / "mix.wav"
+    _write_vocal_in_hats_stem(stem, mix, dur_sec=2.0)
+    ok_window = {"start_sec": 0.5, "end_sec": 1.0, "attenuation": 1.0, "fade_sec": 0.01}
+    base = {"source_path": str(mix), "stem_path": str(stem)}
+    existing = tmp_path / "exists.wav"
+    existing.write_bytes(b"keep")
+    with pytest.raises(PocketError, match="already exists"):
+        stem_sculpt_windows(output_path=str(existing), windows=[ok_window], **base)
+    assert existing.read_bytes() == b"keep"
+    with pytest.raises(PocketError, match="already exists"):
+        stem_sculpt_windows(output_path=str(stem), windows=[ok_window], **base)
+    cases = [
+        ([], "nonempty"),
+        ([{"start_sec": 0.5}], "both start_sec and end_sec"),
+        ([{"start_beat": 1.0, "end_beat": 2.0}], "require bpm"),
+        ([{"start_sec": 0.5, "end_sec": 5.0}], "within the stem"),
+        ([{"start_sec": 0.5, "end_sec": 1.0, "attenuation": 1.5}], "attenuation"),
+        ([{"start_sec": 0.5, "end_sec": 0.52, "fade_sec": 0.05}], "fade_sec"),
+        ([ok_window, {"start_sec": 0.9, "end_sec": 1.2}], "overlap"),
+        ([{**ok_window, "bogus": 1}], "unsupported keys"),
+    ]
+    for index, (windows, match) in enumerate(cases):
+        with pytest.raises(PocketError, match=match):
+            stem_sculpt_windows(output_path=str(tmp_path / f"bad{index}.wav"), windows=windows, **base)
+        assert not (tmp_path / f"bad{index}.wav").exists()
+    for index, band in enumerate([(100.0,), (500.0, 400.0), (0.0, 24000.0)]):
+        with pytest.raises(PocketError):
+            stem_sculpt_windows(output_path=str(tmp_path / f"band{index}.wav"), windows=[ok_window], band_hz=band, **base)
+
+    short = tmp_path / "short.wav"
+    sf.write(str(short), np.zeros((1000, 2)), 48000, subtype="PCM_24")
+    with pytest.raises(PocketError, match="share sample rate and frame count"):
+        stem_sculpt_windows(source_path=str(mix), stem_path=str(short), output_path=str(tmp_path / "x.wav"),
+                            windows=[ok_window])
+
+    loud = tmp_path / "loud.wav"
+    sf.write(str(loud), np.full((96000, 2), 0.9), 48000, subtype="PCM_24")
+    with pytest.raises(PocketError, match="clip"):
+        stem_sculpt_windows(source_path=str(loud), stem_path=str(loud), output_path=str(tmp_path / "clip.wav"),
+                            windows=[ok_window], compensatory_gain_db=12.0)
+    assert not (tmp_path / "clip.wav").exists()
+
+
+def test_stem_sculpt_windows_and_fission_cli_mcp_and_capability_parity(tmp_path: Path):
+    import subprocess
+
+    from pocket_music.capabilities import PUBLIC_CAPABILITIES
+    from pocket_music.mcp_server import build_server
+
+    names = {row[0] for row in PUBLIC_CAPABILITIES}
+    assert {"stem_separate_fission", "stem_sculpt_windows"} <= names
+    tools = set(build_server()._tool_manager._tools.keys())
+    assert {"stem_separate_fission", "stem_sculpt_windows"} <= tools
+
+    stem, mix = tmp_path / "stem.wav", tmp_path / "mix.wav"
+    _write_vocal_in_hats_stem(stem, mix, dur_sec=2.0)
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    spec = {"source_path": str(mix), "stem_path": str(stem), "output_path": str(tmp_path / "cli.wav"),
+            "windows": [{"start_sec": 0.5, "end_sec": 1.5, "attenuation": 1.0, "fade_sec": 0.02}],
+            "band_hz": [0, 3200]}
+    spec_path = tmp_path / "sculpt.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    proc = subprocess.run([sys.executable, "-m", "pocket_music.cli", "stem-sculpt-windows", "--spec", str(spec_path)],
+                          env=env, capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    cli_receipt = json.loads(proc.stdout)
+    library = stem_sculpt_windows(**{**spec, "output_path": str(tmp_path / "lib.wav")})
+    assert cli_receipt["output"]["sha256"] == library["output"]["sha256"]
+    assert cli_receipt["outside_window_max_abs_diff"] == library["outside_window_max_abs_diff"] == 0.0
+
+    ckpt = tmp_path / "weights"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text("{}", encoding="utf-8")
+    fission_spec = tmp_path / "fission.json"
+    fission_spec.write_text(json.dumps({"source_path": str(mix), "executable_path": sys.executable,
+                                        "checkpoint_path": str(ckpt),
+                                        "output_dir": str(tmp_path / "fission_out")}), encoding="utf-8")
+    refused = subprocess.run(
+        [sys.executable, "-m", "pocket_music.cli", "stem-separate-fission", "--spec", str(fission_spec)],
+        env=env, capture_output=True, text=True, timeout=60, check=False)
+    # Output directory is a spec argument for capability commands, like stem-separate-sam.
+    assert refused.returncode == 0, refused.stderr
+    refusal = json.loads(refused.stdout)
+    assert refusal["schema"] == FISSION_SCHEMA
+    assert refusal["kind"] == "capability_refusal"
+    assert not (tmp_path / "fission_out").exists()
+
+
+class _FakeTensor:
+    """Minimal numpy-backed stand-in for the torch tensor surface used by the runner."""
+
+    def __init__(self, array, dtype="float32"):
+        self.array = np.asarray(array)
+        self.dtype = dtype
+
+    def to(self, dtype=None):
+        return _FakeTensor(self.array, dtype or self.dtype)
+
+    def detach(self):
+        return self
+
+    def cpu(self):
+        return self
+
+    def float(self):
+        return _FakeTensor(self.array.astype(np.float32), "float32")
+
+    def numpy(self):
+        return self.array
+
+
+def test_run_fission_chunks_long_input_through_model_surface(tmp_path: Path, monkeypatch):
+    import types
+
+    runner = _load_fission_runner()
+    rate = 1000
+    audio = np.random.default_rng(3).standard_normal((2, 9_500)).astype(np.float32)
+    seen_lengths: list[int] = []
+
+    class _FakeSeparator:
+        @classmethod
+        def from_pretrained(cls, model_name, **kwargs):
+            assert kwargs["dtype"] == "bfloat16" and kwargs["device"] == "mps"
+            return cls()
+
+        def separate(self, tensor, sr):
+            seen_lengths.append(tensor.array.shape[1])
+            half = tensor.array * 0.5
+            return {"vocals": _FakeTensor(half, "bfloat16"), "other": _FakeTensor(half, "bfloat16")}
+
+    fake_torch = types.SimpleNamespace(
+        float32="float32",
+        bfloat16="bfloat16",
+        from_numpy=lambda arr: _FakeTensor(arr),
+        mps=types.SimpleNamespace(synchronize=lambda: None, empty_cache=lambda: None),
+    )
+    fake_fission = types.SimpleNamespace(
+        StemSeparator=_FakeSeparator, load_audio=lambda path: (_FakeTensor(audio), rate)
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "stem_fission", fake_fission)
+
+    stems, _wav_t, sr, quality, dtype_label, chunking = runner._run_fission(
+        checkpoint_path=tmp_path,
+        input_wav_path=tmp_path / "unused.wav",
+        model_name="v1-Small",
+        quality=None,
+        requested_stems=None,
+        device_used="mps",
+        dtype_pref="auto",
+        chunk_seconds=4.0,
+        overlap_seconds=1.0,
+    )
+    assert dtype_label == "bfloat16" and quality == "medium" and sr == rate
+    assert chunking["enabled"] is True and chunking["chunks"] == len(seen_lengths) >= 3
+    assert max(seen_lengths) <= 4000
+    assert stems["vocals"].array.shape == audio.shape
+    assert np.max(np.abs(stems["vocals"].array + stems["other"].array - audio)) < 1e-5
+    assert os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] == "1"
