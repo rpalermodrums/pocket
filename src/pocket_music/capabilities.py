@@ -119,8 +119,10 @@ PUBLIC_CAPABILITIES = (
     ('check_seam_energy', 'set_delivery', 'set', 'check_seam_energy', True, 'Preflight source RMS energy across planned transition seams and aux weave host windows to catch quiet intros or breakdowns before rendering.'),
     ('set_export_deliverables', 'set_delivery', 'set', 'export_deliverables', False, 'Package post-render DJ set deliverables (.cue, _TRACKLIST.md, per-slot body RMS summary, and optional FLAC/320k MP3 encoding).'),
     ('stem_extract_eq', 'stem_isolation', 'audio', 'stem_extract_eq', False, 'Carve a clean stem via deterministic Mid/Side focus and Butterworth EQ with sealed acoustic receipts (zero-artifact default).'),
-    ('stem_model_inspect', 'stem_isolation', 'audio', 'stem_model_inspect', True, 'Inspect a local SAM Audio (strongly recommended) or custom stem-separation runtime and checkpoint offline.'),
-    ('stem_separate_sam', 'stem_isolation', 'audio', 'stem_separate_sam', False, 'Separate target and residual stems using Meta SAM Audio (recommended) or a custom local adapter with reconstruction auditing.'),
+    ('stem_model_inspect', 'stem_isolation', 'audio', 'stem_model_inspect', True, 'Inspect a local SAM Audio, Stem Fission (facebook/stem-fission), or custom stem-separation runtime and checkpoint offline.'),
+    ('stem_separate_sam', 'stem_isolation', 'audio', 'stem_separate_sam', False, 'Separate target and residual stems using Meta SAM Audio, Stem Fission, or a custom local adapter with reconstruction auditing.'),
+    ('stem_separate_fission', 'stem_isolation', 'audio', 'stem_separate_fission', False, 'Separate multi-stem audio (vocals, drums, bass, other or dereverb) in a single pass using Meta Stem Fission offline with reconstruction auditing.'),
+    ('stem_sculpt_windows', 'stem_isolation', 'audio', 'stem_sculpt_windows', False, 'Phase-exact, window-bounded stem sculpting: zero-phase sub-band subtraction with raised-cosine fades, optional compensatory gain and dub throws, leaving untouched regions byte-identical with a sealed continuity receipt.'),
     ('chalk_separate', 'chalk', 'chalk', 'chalk_separate', False, 'Separate multi-part audio into labeled stems via SAM Audio (peel/hybrid/parallel) or explicit opt-in deterministic HPSS+register with hallucination gating and AURAL stem manifests.'),
     ('chalk_transcribe', 'chalk', 'chalk', 'chalk_transcribe', False, 'Transcribe single-mix or multi-track audio into an immutable AURAL edition with raw note hypotheses, cross-stem bleed arbitration, tuning offset and quantized multi-staff draft notation.'),
     ('chalk_inspect', 'chalk', 'chalk', 'chalk_inspect', True, 'Read-only inspection of a Chalk transcription edition: parts, roles, clefs, tuning offset, bleed ledger, conflicts and quantization residuals.'),
@@ -277,6 +279,8 @@ _HANDLE_FAMILIES = {
     'stem_extract_eq': ((), ('pocket.stem-extract/v1',)),
     'stem_model_inspect': ((), ()),
     'stem_separate_sam': ((), ('pocket.stem-separation/v1',)),
+    'stem_separate_fission': ((), ('pocket.stem-fission/v1',)),
+    'stem_sculpt_windows': ((), ('pocket.stem-sculpt/v1',)),
     'chalk_separate': ((), ('pocket.chalk-separation/v1', 'pocket.aural-stems/v1')),
     'chalk_transcribe': (('pocket.aural/v1',), ('pocket.chalk-transcription/v1',)),
     'chalk_inspect': (('pocket.aural/v1',), ()),
@@ -527,10 +531,19 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
         if name == 'stem_extract_eq':
             profile = 'deterministic-eq-ms-stem-carving/v1'
             prerequisites = ['Local source audio file and fresh output_path; deterministic Mid/Side and Butterworth EQ carving with optional AURAL or direct-PCM transient snap']
-        if name in ('stem_model_inspect', 'stem_separate_sam'):
-            profile = 'sam_audio_v1/custom_subprocess_v1'
+        if name == 'stem_sculpt_windows':
+            profile = 'zero-phase-band-subtract-raised-cosine/v1'
+            prerequisites = ['Local source mix and same-length stem audio files (same sample rate, no resampling) and a fresh output_path; deterministic DSP, no models or network']
+        if name in ('stem_model_inspect', 'stem_separate_sam', 'stem_separate_fission'):
+            profile = (
+                'stem_fission_v1/custom_subprocess_v1'
+                if name == 'stem_separate_fission'
+                else 'sam_audio_v1/stem_fission_v1/custom_subprocess_v1'
+            )
             if name == 'stem_model_inspect':
-                prerequisites = ['Explicit local Python executable and checkpoint path (sam_audio_v1 runs isolated mlx_audio/PyTorch preflight probe; custom_subprocess_v1 requires custom_runner_path); offline only, no downloads or DAW']
+                prerequisites = ['Explicit local Python executable and checkpoint path (sam_audio_v1 and stem_fission_v1 run isolated preflight probes; custom_subprocess_v1 requires custom_runner_path); offline only, no downloads or DAW']
+            elif name == 'stem_separate_fission':
+                prerequisites = ['Explicit isolated Python executable with stem-fission/PyTorch, offline weights_dir checkpoint path/SHA-256, fresh output_dir and source audio; isolated preflight returns structured refusal when unavailable']
             else:
                 prerequisites = ['Explicit local Python executable, checkpoint path/SHA-256, fresh output_dir and source audio; isolated Metal/MLX preflight returns structured refusal on crash; optional trim_and_polish keeps raw stems untouched']
             side_effects += ['owned_local_model_process']
@@ -710,6 +723,8 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
                                        'stem_extract_eq': 'pocket.stem-extract/v1',
                                        'stem_model_inspect': 'pocket.stem-model-inspect/v1',
                                        'stem_separate_sam': 'pocket.stem-separation/v1',
+                                       'stem_separate_fission': 'pocket.stem-fission/v1',
+                                       'stem_sculpt_windows': 'pocket.stem-sculpt/v1',
                                        'aural_compare_editions': 'pocket.aural-compare/v1',
                                        'aural_to_material': 'pocket.operation-receipt/v1',
                                        'material_to_aural_score': 'pocket.material-to-aural-score/v1',

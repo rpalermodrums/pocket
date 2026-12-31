@@ -4,6 +4,11 @@ Notable changes to Pocket, newest first. Package versions and the versions of se
 
 ## Unreleased
 
+### Added
+
+- **Stem Fission multi-stem separation (`stem_separate_fission`):** Single-pass vocals/drums/bass/other (or dereverb) separation through the isolated offline `stem_fission_v1` runner with `bfloat16` on Metal, `PYTORCH_ENABLE_MPS_FALLBACK=1`, and chunked raised-cosine overlap-add (`chunk_seconds`, `overlap_seconds`) that preserves exact frame length. Also available through `stem_model_inspect`, `chalk_separate(mode="fission")`, the CLI and MCP.
+- **Phase-exact phrase and sub-band stem sculpting (`stem_sculpt_windows`):** Zero-phase band subtraction inside raised-cosine windows (seconds or beat-mapped), optional compensatory gain and dub throws, with a sealed `pocket.stem-sculpt/v1` receipt reporting `outside_window_max_abs_diff`, `window_rms_delta_db` and per-window continuity.
+
 ## 0.6.0: Multi-Scale Zoom-Out, Portal Warps, Five-Axis Render Audit & Jazz Crossover
 
 Tagged `v0.6.0` ([0.6 release notes](docs/releases/0.6.0.md)). Expands Pocket to **176 strict public capabilities** across **23 domains** and **236 registered `pocket-mcp` tools** (`100%` parity across Python, `pocket` CLI, `pocket-mcp`, and `pocket clasp`), while preserving all existing compatibility aliases and `v1`/`v2`/`v3` serialized schemas.

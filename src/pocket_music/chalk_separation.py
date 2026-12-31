@@ -21,10 +21,10 @@ from scipy.signal import butter, istft, sosfiltfilt, stft
 from .assets import identify_audio, sha256_file
 from .chalk_dsp import NoteCandidate
 from .errors import PocketError
-from .stem_isolation import stem_model_inspect, stem_separate_sam
+from .stem_isolation import stem_model_inspect, stem_separate_fission, stem_separate_sam
 
 MULTIPART_SCHEMA = "pocket.chalk-separation/v1"
-SUPPORTED_MODES = ("sam", "deterministic_hpss_register", "deterministic_hpss_stereo_register")
+SUPPORTED_MODES = ("sam", "fission", "deterministic_hpss_register", "deterministic_hpss_stereo_register")
 SUPPORTED_SAM_STRATEGIES = ("peel", "hybrid", "parallel")
 _PART_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
 
@@ -306,6 +306,9 @@ def chalk_separate(
     gate_hallucinations: bool = True,
     bass_crossover_hz: float = 170.0,
     timeout_sec: int = 300,
+    model_name: str = "v1-Small",
+    quality: str | None = None,
+    dtype: str = "auto",
 ) -> dict[str, Any]:
     """Separate a multi-part recording into labeled stems using SAM Audio (peel/hybrid/parallel) or opt-in HPSS."""
     if mode not in SUPPORTED_MODES:
@@ -519,6 +522,155 @@ def chalk_separate(
             "output_dir": str(dst),
             "stems_manifest_path": str(manifest_p),
             "stems": stem_entries,
+            "unassigned_residual": None,
+            "fallback_applied": False,
+        }
+        (dst / "receipt.json").write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+        return out
+
+    if mode == "fission":
+        if not executable_path or not checkpoint_path:
+            raise PocketError("mode='fission' requires explicit executable_path and checkpoint_path")
+        fission_adapter = "custom_subprocess_v1" if custom_runner_path is not None else "stem_fission_v1"
+        inspect = stem_model_inspect(
+            executable_path=executable_path,
+            checkpoint_path=checkpoint_path,
+            adapter=fission_adapter,
+            custom_runner_path=custom_runner_path,
+            expected_checkpoint_sha256=expected_checkpoint_sha256,
+            device=device,
+        )
+        if not inspect.get("available"):
+            return {
+                "schema": MULTIPART_SCHEMA,
+                "kind": "capability_refusal",
+                "available": False,
+                "status": inspect.get("status", "unavailable"),
+                "mode": "fission",
+                "strategy": "single_pass",
+                "adapter": fission_adapter,
+                "error": inspect.get("error") or "Stem Fission runtime unavailable",
+                "preflight": inspect.get("preflight"),
+                "source": {
+                    "path": str(src),
+                    "sha256": asset["sha256"],
+                    "sample_rate": sr,
+                    "start_frame": start_frame,
+                    "end_frame": stop,
+                    "frames": stop - start_frame,
+                },
+                "stems": [],
+                "fallback_applied": False,
+                "interpretation_note": (
+                    "Stem Fission multi-part separation unavailable; no deterministic HPSS/EQ fallback was implicitly applied."
+                ),
+            }
+        dst.mkdir(parents=True, exist_ok=False)
+        raw_dir = dst / "fission_stems"
+        gated_dir = dst / "gated_stems"
+        gated_dir.mkdir()
+        frec = stem_separate_fission(
+            source_path=str(src),
+            output_dir=str(raw_dir),
+            executable_path=executable_path,
+            checkpoint_path=checkpoint_path,
+            model_name=model_name,
+            quality=quality,
+            dtype=dtype,
+            start_frame=start_frame,
+            end_frame=stop,
+            expected_checkpoint_sha256=expected_checkpoint_sha256,
+            device=device,
+            timeout_sec=timeout_sec,
+            custom_runner_path=custom_runner_path,
+        )
+        if not frec.get("available"):
+            raise PocketError(f"Stem Fission separation failed: {frec.get('error', 'unavailable')}")
+
+        role_meta = {
+            "drums": ("Drum Kit", "drums", "percussion", 0),
+            "bass": ("Bass", "bass", "bass", 32),
+            "other": ("Harmony / Other", "harmony", "treble", 0),
+            "vocals": ("Vocals", "melody", "treble", 52),
+            "reverb": ("Reverb", "harmony", "treble", 89),
+        }
+        stem_entries = []
+        manifest_stems = []
+        for sid, sinfo in frec["outputs"].items():
+            label_s, role_s, clef_s, prog_s = role_meta.get(sid, (sid.title(), "pitched", "treble", 0))
+            raw_path = Path(sinfo["path"])
+            t_pcm, t_sr = sf.read(str(raw_path), dtype="float64", always_2d=True)
+            h_flags: list[dict[str, Any]] = []
+            active_path = raw_path
+            active_sha = sinfo["sha256"]
+            if gate_hallucinations and t_sr == sr:
+                gated_pcm, h_flags = gate_silent_hallucinations(t_pcm, mix_pcm, sr)
+                if h_flags:
+                    g_path = gated_dir / f"{sid}.wav"
+                    sf.write(str(g_path), gated_pcm.astype(np.float32), t_sr, subtype="PCM_24")
+                    active_path = g_path
+                    active_sha = sha256_file(g_path)
+                    t_pcm = gated_pcm
+            rms = float(np.sqrt(np.mean(t_pcm * t_pcm))) if t_pcm.size else 0.0
+            stem_entries.append({
+                "id": sid,
+                "name": label_s,
+                "role": role_s,
+                "clef": clef_s,
+                "midi_program": prog_s,
+                "raw_path": str(raw_path),
+                "raw_sha256": sinfo["sha256"],
+                "path": str(active_path),
+                "sha256": active_sha,
+                "frames": len(t_pcm),
+                "sample_rate": t_sr,
+                "origin_frame": start_frame,
+                "rms_dbfs": round(20.0 * math.log10(max(rms, 1e-12)), 3),
+                "hallucination_flags": h_flags,
+            })
+            manifest_stems.append({
+                "id": sid,
+                "label": label_s,
+                "role": role_s,
+                "kind": "separation_estimate",
+                "separation_method": f"stem_fission/{frec.get('model_name', model_name)}",
+                "origin": f"Stem Fission model={frec.get('model_name', model_name)} stem={sid}",
+                "instrument": label_s,
+                "origin_frame": start_frame,
+                "path": str(active_path.relative_to(dst).as_posix()),
+                "sha256": active_sha,
+            })
+
+        manifest = {
+            "schema": "pocket.aural-stems/v1",
+            "source_sha256": asset["sha256"],
+            "sample_rate": sr,
+            "alignment_producer": f"pocket.chalk.separate/fission:{frec.get('model_name', model_name)}",
+            "stems": manifest_stems,
+        }
+        manifest_p = dst / "stems_manifest.json"
+        manifest_p.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        out = {
+            "schema": MULTIPART_SCHEMA,
+            "available": True,
+            "status": "ok",
+            "mode": "fission",
+            "strategy": "single_pass",
+            "adapter": fission_adapter,
+            "model_name": frec.get("model_name", model_name),
+            "device_used": frec.get("device_used"),
+            "source": {
+                "path": str(src),
+                "sha256": asset["sha256"],
+                "sample_rate": sr,
+                "start_frame": start_frame,
+                "end_frame": stop,
+                "frames": stop - start_frame,
+            },
+            "output_dir": str(dst),
+            "stems_manifest_path": str(manifest_p),
+            "stems": stem_entries,
+            "leakage_audit": frec.get("leakage_audit"),
             "unassigned_residual": None,
             "fallback_applied": False,
         }
