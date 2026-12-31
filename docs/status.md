@@ -94,7 +94,7 @@ the [offline Live set builder and audition review](set-builder.md)
 (`set_build_als`, `build_portal_speed_invariant_warps`,
 `measure_perceptual_slot_loudness`, `check_seam_energy`, `set_audition_plan`,
 `set_audition_review`, `audit_complex_set_execution`, `set_render_audit`,
-`verify_render_delivery`, `set_export_deliverables`) and experimental
+`set_master_render`, `verify_render_delivery`, `set_export_deliverables`) and experimental
 [Shuttle](shuttle.md) support crate planning, DJ-set construction and live
 selection, alongside optional [recording acquisition](acquisition.md),
 [Spotify](spotify-bridge.md) and [music embeddings](music-embeddings.md)

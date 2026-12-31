@@ -111,6 +111,7 @@ PUBLIC_CAPABILITIES = (
     ('set_audition_plan', 'set_audition', 'set', 'audition_plan', False, 'Extract transition audition windows from a build_manifest.json and emit a handoff batch manifest for Live exports or opt-in rough previews.'),
     ('set_audition_review', 'set_audition', 'set', 'audition_review', False, 'Run single-hash multi-cue physical transition diagnostics and optional branch diffs while keeping human verdicts strictly separate.'),
     ('set_render_audit', 'set_render_audit', 'set', 'render_audit', True, 'Run 5-axis post-render DJ set audit (half-beats, beat-1 claps, phrasing, weaves, mix levels) with rhythm-profile-aware grading and reviewable trim proposals.'),
+    ('set_master_render', 'set_mastering', 'set', 'master_render', False, 'Master a stereo set render into a new file: 28 Hz subsonic HPF, Mid/Side soundstage EQ with mono-PA correlation check, high-passed-sidechain VCA glue, K-weighted LUFS targeting and a 4x true-peak limiter; returns a measured receipt.'),
     ('validate_als_integrity', 'thread', 'set', 'validate_als_integrity', True, 'Validate Live 12 .als XML structural integrity gates (non-leaf Value, unique IDs, Pointee headroom, media, overlaps & solo-body filter drift).'),
     ('verify_render_delivery', 'set_audition', 'set', 'verify_render_delivery', True, 'Verify delivery-grade rendered audio start-to-EOF for peak headroom, silence gaps, 32-bit 2 GiB FLAC safety, and optional CoreAudio tail-seek.'),
     ('audit_transition_structure', 'set_audition', 'set', 'audit_transition_structure', True, 'Preflight per-bar transition source energy for delayed incoming drops, outgoing late-overlap surges, and upper-register (>5 kHz) hat competition.'),
@@ -267,6 +268,7 @@ _HANDLE_FAMILIES = {
     'set_audition_plan': ((), ('pocket.set-audition-plan/v1',)),
     'set_audition_review': ((), ('pocket.set-audition-review/v1',)),
     'set_render_audit': ((), ('pocket.set-render-audit/v1',)),
+    'set_master_render': ((), ('pocket.set-master/v1',)),
     'validate_als_integrity': ((), ()),
     'verify_render_delivery': ((), ()),
     'audit_transition_structure': ((), ()),
@@ -572,6 +574,9 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
         if name == 'set_render_audit':
             profile = 'five-axis-set-render-audit/v1'
             prerequisites = ['Existing build_dir (build_manifest.json), audition_dir (audition_plan.json), and rendered full_set_render.wav; read-only physical audit and reviewable trim proposals (optional fresh json_out_path never overwrites)']
+        if name == 'set_master_render':
+            profile = 'club-mid-side-master/v1'
+            prerequisites = ['Existing stereo source render (WAV/FLAC) and a fresh output_path (.wav or .flac); writes a new mastered file and measured receipt, never overwrites the source or an existing output, and returns no listening verdict']
         if name == 'validate_als_integrity':
             profile = 'live-12-als-integrity/v1'
             prerequisites = ['Existing saved Ableton Live .als file; read-only verification of Gates 1-4 (XML containers, unique list IDs, Pointee headroom, media & overlaps)']
@@ -695,6 +700,7 @@ def capabilities_list(domain: str | None = None, operation: str | None = None,
                                        'set_build_als': 'pocket.set-build/v1',
                                        'set_audition_plan': 'pocket.set-audition-plan/v1',
                                        'set_render_audit': 'pocket.set-render-audit/v1',
+                                       'set_master_render': 'pocket.set-master/v1',
                                        'measure_perceptual_slot_loudness': 'pocket.perceptual-slot-loudness/v1',
                                        'set_audition_review': 'pocket.set-audition-review/v1',
                                        'validate_als_integrity': 'pocket.als-integrity/v1',

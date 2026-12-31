@@ -157,6 +157,129 @@ def _safe_sf_read(path: Path, *, start: int | None = None, stop: int | None = No
     return pcm
 
 
+SECTION_SHIFT_MIN_BEATS = 0.40
+SECTION_SHIFT_MAX_BEATS = 0.60
+ENDING_TAIL_WINDOW_SEC = 2.0
+ENDING_FINAL_WINDOW_SEC = 0.25
+ENDING_CUTOFF_RMS_DB = -45.0
+AUX_CONCURRENCY_LIMIT = 2
+AUX_DUCK_MIDS_DB_LIMIT = -1.2
+
+
+def _wrap_beat_phase(x: float) -> float:
+    """Wrap a beat-phase difference into [-0.5, 0.5)."""
+    return float((x + 0.5) % 1.0 - 0.5)
+
+
+def _flux_phase(b: np.ndarray, w: np.ndarray) -> tuple[float | None, float, float]:
+    """Weighted circular-mean beat phase (beats in [-0.5, 0.5)), coherence R and total weight."""
+    tot = float(np.sum(w))
+    if b.size == 0 or tot <= 1e-18:
+        return None, 0.0, tot
+    z = np.sum(w * np.exp(2j * np.pi * b)) / tot
+    return float(np.angle(z) / (2.0 * np.pi)), float(abs(z)), tot
+
+
+def _section_phase_report(b_rel: np.ndarray, f_punch: np.ndarray, f_hat: np.ndarray, dur_b: float, spb: float) -> dict[str, Any]:
+    """Compare beat phase in the opening vs closing quartile of a slot (kick flux, hat flux fallback)."""
+    q = dur_b / 4.0
+    open_m = (b_rel >= 0.0) & (b_rel < q)
+    close_m = (b_rel >= dur_b - q) & (b_rel < dur_b)
+    report: dict[str, Any] = {"evaluated": False, "shifted": False}
+    for name, flux in (("kick", f_punch), ("upbeat", f_hat)):
+        w = flux**2
+        p_o, r_o, t_o = _flux_phase(b_rel[open_m], w[open_m])
+        p_c, r_c, t_c = _flux_phase(b_rel[close_m], w[close_m])
+        if p_o is None or p_c is None or min(r_o, r_c) < 0.30:
+            continue
+        per_o, per_c = t_o / max(q, 1e-9), t_c / max(q, 1e-9)
+        if min(per_o, per_c) < 0.1 * max(per_o, per_c):
+            continue
+        delta = _wrap_beat_phase(p_c - p_o)
+        shifted = bool(SECTION_SHIFT_MIN_BEATS <= abs(delta) <= SECTION_SHIFT_MAX_BEATS)
+        report = {
+            "evaluated": True,
+            "shifted": shifted,
+            "source": name,
+            "open_phase_beats": round(p_o, 3),
+            "close_phase_beats": round(p_c, 3),
+            "open_coherence": round(r_o, 2),
+            "close_coherence": round(r_c, 2),
+            "delta_beats": round(delta, 3),
+            "delta_ms": round(delta * spb * 1000.0, 1),
+        }
+        if shifted:
+            win_b, ref = 4.0, per_o
+            boundary = None
+            step = 1.0
+            s0 = 0.0
+            while s0 + win_b <= dur_b:
+                m = (b_rel >= s0) & (b_rel < s0 + win_b)
+                p_w, r_w, t_w = _flux_phase(b_rel[m], w[m])
+                if (p_w is not None and r_w >= 0.5 and t_w / win_b >= 0.5 * ref
+                        and abs(_wrap_beat_phase(p_w - p_o)) > 0.25):
+                    boundary = int(round(s0))
+                    break
+                s0 += step
+            if boundary is None:
+                boundary = int(round(dur_b / 2.0))
+            report["boundary_beat_approx"] = boundary
+            report["warp_prescription"] = {
+                "auto_applied": False,
+                "note": "Four slot-relative warp markers that re-anchor the post-shift section by the measured offset; "
+                        "verify by ear and with a re-render audit before applying.",
+                "markers": [
+                    {"source_beat": float(boundary - 8), "target_beat": float(boundary - 8), "role": "pre_anchor"},
+                    {"source_beat": float(boundary), "target_beat": float(boundary), "role": "last_aligned_beat"},
+                    {"source_beat": round(boundary + 1.0 + delta, 3), "target_beat": float(boundary + 1), "role": "absorb_shift"},
+                    {"source_beat": round(boundary + 9.0 + delta, 3), "target_beat": float(boundary + 9), "role": "post_anchor"},
+                ],
+            }
+        break
+    return report
+
+
+def _aux_vocal_mud_report(aux_clips: list[Any], body_b0: float, body_b1: float) -> dict[str, Any]:
+    """Peak aux concurrency and deepest main-mid duck overlapping one primary body window."""
+    spans: list[tuple[float, float, str, float | None]] = []
+    for a in aux_clips:
+        if not isinstance(a, dict) or a.get("arr_start_beat") is None or a.get("arr_end_beat") is None:
+            continue
+        lo = max(float(a["arr_start_beat"]), body_b0)
+        hi = min(float(a["arr_end_beat"]), body_b1)
+        if hi - lo < 1.0:
+            continue
+        duck = a.get("duck_main_mids_db")
+        spans.append((lo, hi, str(a.get("lane", "aux")), float(duck) if isinstance(duck, (int, float)) else None))
+    peak = 0
+    for lo, _, _, _ in spans:
+        peak = max(peak, sum(1 for l2, h2, _, _ in spans if l2 <= lo + 1e-9 < h2 - 1e-9))
+    ducks = [d for *_, d in spans if d is not None]
+    deepest = min(ducks) if ducks else None
+    risky_concurrency = peak >= AUX_CONCURRENCY_LIMIT
+    risky_duck = deepest is not None and deepest <= AUX_DUCK_MIDS_DB_LIMIT
+    return {
+        "max_concurrent_aux": peak,
+        "deepest_duck_main_mids_db": deepest,
+        "lanes": sorted({lane for _, _, lane, _ in spans}),
+        "at_risk": bool(risky_concurrency or risky_duck),
+        "reasons": [r for r, ok in (("concurrent_aux", risky_concurrency), ("duck_main_mids_db", risky_duck)) if ok],
+    }
+
+
+def _ending_report(full_mono: np.ndarray, sr: int) -> dict[str, Any]:
+    n_tail = min(full_mono.size, round(ENDING_TAIL_WINDOW_SEC * sr))
+    n_fin = min(full_mono.size, round(ENDING_FINAL_WINDOW_SEC * sr))
+    final_rms = _rms_db(full_mono[full_mono.size - n_fin :]) if n_fin else -120.0
+    tail_rms = _rms_db(full_mono[full_mono.size - n_tail :]) if n_tail else -120.0
+    return {
+        "tail_window_sec": ENDING_TAIL_WINDOW_SEC,
+        "tail_rms_dbfs": round(tail_rms, 2),
+        "final_0p25s_rms_dbfs": round(final_rms, 2),
+        "abrupt_cutoff": bool(final_rms > ENDING_CUTOFF_RMS_DB),
+    }
+
+
 def analyze_clip_grid(
     audio_path: Path | str,
     start_s: float,
@@ -164,6 +287,7 @@ def analyze_clip_grid(
     native_bpm: float,
     wms: list[list[float]] | None,
     lsb: float,
+    section_phase: bool = False,
 ) -> dict[str, Any]:
     """Measure 16th-note kick/hat phase bins, fine kick drift, clap parity, and drops."""
     audio_path = Path(audio_path)
@@ -313,7 +437,7 @@ def analyze_clip_grid(
                 }
             )
 
-    return {
+    result_grid: dict[str, Any] = {
         "punch_peak_bin": punch_peak_bin,
         "sub_peak_bin": sub_peak_bin,
         "hat_peak_bin": hat_peak_bin,
@@ -332,6 +456,9 @@ def analyze_clip_grid(
         "twostep_bar1_locked": twostep_bar1_locked,
         "drops": drops[:6],
     }
+    if section_phase:
+        result_grid["section_phase"] = _section_phase_report(b_rel, f_punch, f_hat, dur_b, spb)
+    return result_grid
 
 
 def propose_phase_trims(audit_report: dict[str, Any]) -> list[dict[str, Any]]:
@@ -380,6 +507,9 @@ def set_render_audit(
     rhythm_profile: str = "four_on_floor",
     slot_rhythm_profiles: dict[str, str] | None = None,
     json_out_path: str | None = None,
+    check_section_phase: bool = True,
+    check_ending: bool = True,
+    check_aux_clutter: bool = True,
 ) -> dict[str, Any]:
     """Run a 5-axis post-render DJ set audit on a rendered master WAV.
 
@@ -394,6 +524,14 @@ def set_render_audit(
     ``halftime_beat3``, ``auto``, or ``ambient_coda``. Optional
     ``slot_rhythm_profiles`` maps 1-based slot index strings (e.g.
     ``{"16": "ambient_coda"}``) to per-slot overrides.
+
+    Three advisory-only dancefloor diagnostics are on by default and can be
+    switched off individually: ``check_section_phase`` (``SECTION_PHASE_SHIFT``,
+    an 8th-note beat-phase change between a slot's opening and closing quartile,
+    with a proposed 4-marker warp prescription), ``check_ending`` (
+    ``ABRUPT_ENDING_CUTOFF``, the master still audible in its last 0.25 s) and
+    ``check_aux_clutter`` (``AUX_VOCAL_MUD_RISK``, concurrent aux clips or deep
+    ``duck_main_mids_db`` over a primary body window). They never add hard flags.
     """
     if rhythm_profile not in VALID_RHYTHM_PROFILES:
         raise PocketError(
@@ -521,7 +659,7 @@ def set_render_audit(
         body_pk = _peak_db(seg)
         body_sub_rms = _rms_db(seg_sub)
 
-        g = analyze_clip_grid(src_file, rend_st, dur_b, nbpm, wms, lsb)
+        g = analyze_clip_grid(src_file, rend_st, dur_b, nbpm, wms, lsb, section_phase=check_section_phase and prof != "ambient_coda")
         flags: list[str] = []
         if abs(drift_ms) > 15.0:
             flags.append(f"START_DRIFT={drift_ms:+.1f}ms")
@@ -562,6 +700,25 @@ def set_render_audit(
                 flags.append(f"DROPS_OFF16={[d['beat'] for d in off16[:3]]}")
                 advisory_flags.append(f"S{idx:02d} {label}: DROPS_OFF16={[d['beat'] for d in off16[:3]]}")
 
+        sec = g.get("section_phase") if "error" not in g else None
+        if sec and sec.get("shifted"):
+            flags.append(f"SECTION_PHASE_SHIFT({sec['delta_beats']:+.2f}b,{sec['delta_ms']:+.1f}ms)")
+            advisory_flags.append(
+                f"S{idx:02d} {label}: SECTION_PHASE_SHIFT open={sec['open_phase_beats']:+.2f}b "
+                f"close={sec['close_phase_beats']:+.2f}b delta={sec['delta_beats']:+.2f}b ({sec['delta_ms']:+.1f}ms, {sec['source']}); "
+                f"propose 4 warp markers near beat {sec['boundary_beat_approx']} (see tracks[].grid.section_phase.warp_prescription)"
+            )
+        aux_mud = None
+        if check_aux_clutter:
+            aux_mud = _aux_vocal_mud_report(bm.get("aux_clips") or [], body_b0, body_b1)
+            if aux_mud["at_risk"]:
+                duck_txt = aux_mud["deepest_duck_main_mids_db"]
+                flags.append(f"AUX_VOCAL_MUD_RISK(concurrent_aux={aux_mud['max_concurrent_aux']},duck_main_mids_db={duck_txt})")
+                advisory_flags.append(
+                    f"S{idx:02d} {label}: AUX_VOCAL_MUD_RISK concurrent_aux={aux_mud['max_concurrent_aux']} "
+                    f"deepest_duck_main_mids_db={duck_txt} lanes={aux_mud['lanes']}; thin the aux layers or soften the main-mid duck over the vocal"
+                )
+
         if arr_s % 16 != 0:
             flags.append(f"ARR_MOD16={arr_s % 16:.0f}")
             hard_flags.append(f"S{idx:02d} {label}: ARR_MOD16={arr_s % 16:.0f}")
@@ -580,6 +737,7 @@ def set_render_audit(
                 "body_sub_rms": round(body_sub_rms, 2),
                 "grid": g,
                 "flags": flags,
+                **({"aux_vocal_mud": aux_mud} if aux_mud is not None else {}),
             }
         )
 
@@ -865,6 +1023,15 @@ def set_render_audit(
             }
         )
 
+    ending = None
+    if check_ending:
+        ending = _ending_report(full_mono, sr)
+        if ending["abrupt_cutoff"]:
+            advisory_flags.append(
+                f"ABRUPT_ENDING_CUTOFF(final_0.25s_rms={ending['final_0p25s_rms_dbfs']:.1f}dBFS>{ENDING_CUTOFF_RMS_DB:.0f}dBFS); "
+                "the master is cut off mid-phrase instead of decaying to silence; add a tail or a clean fade"
+            )
+
     result: dict[str, Any] = {
         "schema": SCHEMA,
         "wav_path": str(resolved_wav),
@@ -888,6 +1055,8 @@ def set_render_audit(
         "aux": aux_results,
         "musical_verdict": None,
     }
+    if ending is not None:
+        result["ending"] = ending
     result["proposed_trims"] = propose_phase_trims(result)
 
     if out_p is not None:

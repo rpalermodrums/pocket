@@ -337,7 +337,7 @@ def build_server(error_format=None):
                                   'create_aural_record_bag', 'resample_audio', 'warp_audio',
                                   'warp_slice_with_quantized_preroll', 'prepare_pitch_locked_slot_media',
                                   'set_build_als',
-                                  'set_audition_plan', 'set_audition_review',
+                                  'set_audition_plan', 'set_audition_review', 'set_master_render',
                                   'stem_extract_eq', 'stem_separate_sam',
                                   'chalk_separate', 'chalk_transcribe', 'chalk_export', 'chalk_promote'} and (module != 'shuttle' or read_only or name == 'shuttle_act')
         server.add_tool(_compact_response(function, _STRICT_INPUT_OVERRIDES.get(name)),

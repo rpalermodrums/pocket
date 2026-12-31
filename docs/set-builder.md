@@ -193,7 +193,33 @@ review = set_audition_review(
   rhythm-profile-aware grading (`four_on_floor`, `auto`, `broken_2step`,
   `halftime_beat3`, `amen_jungle`, `ambient_beatless` and per-slot
   `slot_rhythm_profiles`) and emits reviewable `phase_trim_ms` / `beat_shift`
-  proposals without mutating audio.
+  proposals without mutating audio. Three advisory-only dancefloor checks are
+  on by default (each has a `check_*` switch): **`SECTION_PHASE_SHIFT`**
+  compares the kick (or upbeat) beat phase in a slot's opening and closing
+  quartile and, when they differ by about an eighth note (`0.40–0.60` beats,
+  such as an extra half-beat inside a breakdown), reports the offset in beats
+  and milliseconds with a proposed four-marker warp prescription (never
+  applied); **`ABRUPT_ENDING_CUTOFF`** flags a master that is still above
+  `-45 dBFS` RMS in its final `0.25 s`; and **`AUX_VOCAL_MUD_RISK`** flags two
+  or more concurrent `aux_clips`, or a `duck_main_mids_db` of `-1.2` or deeper,
+  over a primary slot's body window.
+- **`set_master_render`** (`pocket.set-master/v1`): Writes a **new** club-mastered
+  file from one stereo render (it never overwrites the source or an existing
+  output). The chain is a `28 Hz` 4th-order subsonic high-pass; Mid/Side
+  soundstage EQ (Mid low-punch peak near `54 Hz`, mud and box cuts near
+  `255` / `430 Hz`, presence lift near `2.75 kHz`; Side mono-sub high-pass at
+  `125 Hz`, mud cut near `310 Hz`, air shelf near `7.5 kHz`, and a small width
+  trim) with a mono-PA correlation check (`min_mono_correlation`; the side is
+  narrowed by up to `6 dB` if needed); glue compression whose detector is
+  high-passed (`sidechain_hpf_hz`, default `135`) so sub-bass kicks do not pump
+  the vocals; then K-weighted (BS.1770) loudness targeting (`target_lufs`,
+  default `-8.75`), a soft-knee shaver and a 4x-oversampled lookahead true-peak
+  limiter (`ceiling_dbtp`, default `-1.0`) with an optional cosine
+  `tail_fade_sec`. The receipt reports `in_lufs`, `out_lufs`, `avg_vca_gr_db`,
+  `max_vca_gr_db`, `max_tp_lim_gr_db`, `out_peak_dbtp`, `crest_db`,
+  `mono_correlation_min` and a `pumping_warning` when the glue exceeds `4 dB`
+  of gain reduction. These are measurements of the output file, not a listening
+  verdict.
 - **`set_export_deliverables`** (`pocket.set-deliverables/v1`): Packages
   non-overwriting post-render deliverables from `build_manifest.json` and
   `audition_plan.json` into a fresh `output_dir` — writing a sample-aligned
