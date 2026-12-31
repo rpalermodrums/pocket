@@ -4,6 +4,11 @@ Notable changes to Pocket, newest first. Package versions and the versions of se
 
 ## Unreleased
 
+### Added
+
+- **Club mastering (`set_master_render`, `pocket.set-master/v1`):** Writes a new mastered file from a stereo set render with a 28 Hz subsonic high-pass, Mid/Side soundstage EQ and mono-PA correlation guard, a glue VCA whose detector is high-passed (`sidechain_hpf_hz`, default 135) so sub-bass kicks do not pump vocals, K-weighted loudness targeting and a 4x-oversampled lookahead true-peak limiter. Never overwrites its source or an existing output.
+- **Dancefloor diagnostics in `set_render_audit`:** advisory `SECTION_PHASE_SHIFT` (eighth-note beat-phase change between a slot's opening and closing quartile, with a proposed warp prescription), `ABRUPT_ENDING_CUTOFF` (master still audible in its final 0.25 s) and `AUX_VOCAL_MUD_RISK` (concurrent aux clips or deep `duck_main_mids_db` over a body window). Each can be turned off with a `check_*` argument; existing flags and hard-flag counts are unchanged.
+
 ## 0.6.0: Multi-Scale Zoom-Out, Portal Warps, Five-Axis Render Audit & Jazz Crossover
 
 Tagged `v0.6.0` ([0.6 release notes](docs/releases/0.6.0.md)). Expands Pocket to **176 strict public capabilities** across **23 domains** and **236 registered `pocket-mcp` tools** (`100%` parity across Python, `pocket` CLI, `pocket-mcp`, and `pocket clasp`), while preserving all existing compatibility aliases and `v1`/`v2`/`v3` serialized schemas.
