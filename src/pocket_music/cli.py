@@ -247,6 +247,35 @@ def parser() -> argparse.ArgumentParser:
                        help="Include bearer_token and agent_token in the startup JSON line")
     clasp.add_argument("--enable-test-tap", action="store_true",
                        help="Serve opt-in /clasp/v1/test-tap-worklet.js AudioWorklet diagnostic tap for automated browser tests")
+    studio = commands.add_parser(
+        "studio",
+        help="Launch Pocket Studio (Clasp + micro-apps + browser) for a music folder; Ctrl-C stops it",
+    )
+    studio.add_argument(
+        "workspace_paths",
+        nargs="*",
+        help="Music or project folder(s) to open (optional on macOS: opens a Finder folder picker when omitted)",
+    )
+    studio.add_argument(
+        "--workspace",
+        action="append",
+        dest="workspaces",
+        default=[],
+        help="Additional authorized workspace as PATH, ALIAS=PATH or ALIAS=PATH:ro (repeatable)",
+    )
+    studio.add_argument(
+        "--app",
+        help="Open directly to a specific micro-app (e.g. set-audit, pad-kit, aural-lens)",
+    )
+    studio.add_argument("--port", type=int, default=0, help="Loopback port on 127.0.0.1; 0 chooses a free port")
+    studio.add_argument("--read-only", action="store_true", help="Allow only read-only providers through the gateway")
+    studio.add_argument("--app-dir", action="append", dest="app_dirs", default=[],
+                        help="Mount a local static micro-app as <app_id>=<directory> (repeatable)")
+    studio.add_argument("--apps-dir", action="append", dest="apps_dirs", default=[],
+                        help="Directory of micro-apps (auto-discovers POCKET_APPS_DIR or sibling pocket-apps/apps if omitted)")
+    studio.add_argument("--no-browser", action="store_true", help="Do not open the browser automatically")
+    studio.add_argument("--state-file", default="~/.pocket/studio.json",
+                        help="Write active studio session discovery JSON here (pass '' to disable)")
     return root
 
 
@@ -304,6 +333,20 @@ def _dispatch(args: argparse.Namespace):
             enable_test_tap=args.enable_test_tap,
         )
         return None
+    if args.command == "studio":
+        from .studio import start_studio
+        combined_workspaces = [*args.workspace_paths, *args.workspaces]
+        start_studio(
+            combined_workspaces,
+            app=args.app,
+            port=args.port,
+            read_only=args.read_only,
+            app_dirs=args.app_dirs,
+            apps_dirs=args.apps_dirs,
+            no_browser=args.no_browser,
+            state_file=args.state_file,
+        )
+        return None
     if args.command == "identify":
         return identify_audio(args.path)
     if args.command == "peek":
@@ -351,7 +394,7 @@ def _dispatch(args: argparse.Namespace):
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
-        artifact_output = (args.command in {"stitch", "thread-export", "workspace", "practice-review", "clasp", "baste-device"} or
+        artifact_output = (args.command in {"stitch", "thread-export", "workspace", "practice-review", "clasp", "studio", "baste-device"} or
                            (args.command in _SPEC_OPERATIONS and
                             _SPEC_OPERATIONS[args.command][args.action][2] is not None))
         response_path = None if artifact_output else getattr(args, "output", None)
